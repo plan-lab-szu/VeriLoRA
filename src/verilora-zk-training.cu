@@ -259,6 +259,14 @@ void prove_commitment_opening(const Commitment& generators,
     timer.stop();
 }
 
+void absorb_commitment(const std::string& tag,
+                       const G1TensorJacobian& commitment) {
+    proof_transcript_absorb("commitment.label", tag);
+    proof_transcript_absorb_uint("commitment.rows", commitment.size);
+    for (uint row = 0; row < commitment.size; ++row)
+        proof_transcript_absorb_g1("commitment.row", commitment(row));
+}
+
 void prove_add(const FrTensor& out, const FrTensor& a, const FrTensor& b,
                const std::string& tag) {
     proof_transcript_absorb("relation", tag + "/add");
@@ -1130,12 +1138,30 @@ int run(uint batch, uint seq) {
     metrics.setup += elapsed(start);
     sample_gpu(metrics);
 
+    start = Clock::now();
+    Commitment gen_grad = Commitment::random(RANK * D);
+    Commitment gen_activation = Commitment::random(seq * D);
+    Commitment gen_low_rank = Commitment::random(seq * RANK);
+    G1TensorJacobian com_a = gen_grad.commit_rows(wa, 1, RANK * D);
+    G1TensorJacobian com_b = gen_grad.commit_rows(wb, 1, RANK * D);
+    if (commitment_tamper_is("weight-a")) tamper_commitment(com_a);
+    if (commitment_tamper_is("weight-b")) tamper_commitment(com_b);
+    absorb_commitment("A", com_a);
+    absorb_commitment("B", com_b);
+    metrics.commitment += elapsed(start);
+
     // Forward: RMSNorm -> Q/K/V(+LoRA) -> RoPE -> causal Softmax -> O proj.
     FrTensor inv1(tokens);
     start = Clock::now();
     FrTensor n1 = rms_forward(x, gamma1, tokens, inv1);
     if (nonlinear_tamper_is("rms-forward")) tamper_first_host(n1);
     metrics.fw_witness += elapsed(start);
+    start = Clock::now();
+    G1TensorJacobian com_x = gen_activation.commit_rows(
+        n1, batch, seq * D);
+    if (commitment_tamper_is("activation-x")) tamper_commitment(com_x);
+    absorb_commitment("normalized-input", com_x);
+    metrics.commitment += elapsed(start);
     start = Clock::now();
     prove_rms_forward(x, gamma1, inv1, n1, tokens, u16_range,
                       metrics, "rms1");
@@ -1147,6 +1173,12 @@ int run(uint batch, uint seq) {
     FrTensor vbase = matmul_rescaled(n1, wv, tokens, D, D, rs, metrics, true, "Vbase");
     FrTensor at = wa.transpose(RANK, D);
     FrTensor l = matmul_rescaled(n1, at, tokens, D, RANK, rs, metrics, true, "LoRA-L");
+    start = Clock::now();
+    G1TensorJacobian com_z = gen_low_rank.commit_rows(
+        l, batch, seq * RANK);
+    if (commitment_tamper_is("low-rank-z")) tamper_commitment(com_z);
+    absorb_commitment("low-rank-activation", com_z);
+    metrics.commitment += elapsed(start);
     FrTensor bt = wb.transpose(D, RANK);
     FrTensor delta = matmul_rescaled(l, bt, tokens, RANK, D, rs, metrics, true, "LoRA-delta");
     start = Clock::now();
@@ -1343,6 +1375,12 @@ int run(uint batch, uint seq) {
         }
     }
     start = Clock::now();
+    G1TensorJacobian com_g = gen_activation.commit_rows(
+        gv, batch, seq * D);
+    if (commitment_tamper_is("activation-g")) tamper_commitment(com_g);
+    absorb_commitment("V-gradient", com_g);
+    metrics.commitment += elapsed(start);
+    start = Clock::now();
     FrTensor gq = rope(gqr, tokens, true);
     FrTensor gk = rope(gkr, tokens, true);
     metrics.bw_witness += elapsed(start);
@@ -1358,11 +1396,27 @@ int run(uint batch, uint seq) {
     FrTensor gvt = gv.transpose(tokens, D);
     FrTensor db = matmul_rescaled(gvt, l, D, tokens, RANK, rs,
                                   metrics, false, "dB");
+    start = Clock::now();
+    G1TensorJacobian com_db = gen_grad.commit_rows(db, 1, RANK * D);
+    if (commitment_tamper_is("gradient-b")) tamper_commitment(com_db);
+    absorb_commitment("dB", com_db);
+    metrics.commitment += elapsed(start);
     FrTensor dl = matmul_rescaled(gv, wb, tokens, D, RANK, rs,
                                   metrics, false, "dL");
+    start = Clock::now();
+    G1TensorJacobian com_h = gen_low_rank.commit_rows(
+        dl, batch, seq * RANK);
+    if (commitment_tamper_is("low-rank-h")) tamper_commitment(com_h);
+    absorb_commitment("low-rank-gradient", com_h);
+    metrics.commitment += elapsed(start);
     FrTensor dlt = dl.transpose(tokens, RANK);
     FrTensor da = matmul_rescaled(dlt, n1, RANK, tokens, D, rs,
                                   metrics, false, "dA");
+    start = Clock::now();
+    G1TensorJacobian com_da = gen_grad.commit_rows(da, 1, RANK * D);
+    if (commitment_tamper_is("gradient-a")) tamper_commitment(com_da);
+    absorb_commitment("dA", com_da);
+    metrics.commitment += elapsed(start);
     FrTensor wq_t = wq.transpose(D, D);
     FrTensor wk_t = wk.transpose(D, D);
     FrTensor wv_t = wv.transpose(D, D);
@@ -1407,6 +1461,12 @@ int run(uint batch, uint seq) {
     metrics.update_proof += elapsed(start);
     FrTensor step_a = rs(lr_a_raw);
     start = Clock::now();
+    G1TensorJacobian com_step_a = gen_grad.commit_rows(
+        step_a, 1, RANK * D);
+    if (commitment_tamper_is("step-a")) tamper_commitment(com_step_a);
+    absorb_commitment("step-A", com_step_a);
+    metrics.commitment += elapsed(start);
+    start = Clock::now();
     rs.prove(lr_a_raw, step_a);
     metrics.update_proof += elapsed(start);
 
@@ -1416,12 +1476,30 @@ int run(uint batch, uint seq) {
     metrics.update_proof += elapsed(start);
     FrTensor step_b = rs(lr_b_raw);
     start = Clock::now();
+    G1TensorJacobian com_step_b = gen_grad.commit_rows(
+        step_b, 1, RANK * D);
+    if (commitment_tamper_is("step-b")) tamper_commitment(com_step_b);
+    absorb_commitment("step-B", com_step_b);
+    metrics.commitment += elapsed(start);
+    start = Clock::now();
     rs.prove(lr_b_raw, step_b);
     metrics.update_proof += elapsed(start);
 
     FrTensor wa_next = wa - step_a;
     FrTensor wb_next = wb - step_b;
     if (std::getenv("VERILORA_UPDATE_TAMPER")) tamper_first_host(wa_next);
+    start = Clock::now();
+    G1TensorJacobian com_a_next = gen_grad.commit_rows(
+        wa_next, 1, RANK * D);
+    G1TensorJacobian com_b_next = gen_grad.commit_rows(
+        wb_next, 1, RANK * D);
+    if (commitment_tamper_is("weight-a-next"))
+        tamper_commitment(com_a_next);
+    if (commitment_tamper_is("weight-b-next"))
+        tamper_commitment(com_b_next);
+    absorb_commitment("A-next", com_a_next);
+    absorb_commitment("B-next", com_b_next);
+    metrics.commitment += elapsed(start);
     const auto ua = random_vec(ceilLog2(wa.size));
     const auto ub = random_vec(ceilLog2(wb.size));
     start = Clock::now();
@@ -1433,45 +1511,6 @@ int run(uint batch, uint seq) {
     metrics.update = elapsed(update_start);
     capture_immediate_verify(verify_cursor, metrics.update_verify,
                              metrics.update_verify_checks);
-
-    // Bind the trainable parameters, their gradients, update steps, updated
-    // parameters, and the low-rank forward/backward witnesses.
-    start = Clock::now();
-    Commitment gen_grad = Commitment::random(RANK * D);
-    Commitment gen_activation = Commitment::random(seq * D);
-    Commitment gen_low_rank = Commitment::random(seq * RANK);
-    G1TensorJacobian com_a = gen_grad.commit_rows(wa, 1, RANK * D);
-    G1TensorJacobian com_b = gen_grad.commit_rows(wb, 1, RANK * D);
-    G1TensorJacobian com_da = gen_grad.commit_rows(da, 1, RANK * D);
-    G1TensorJacobian com_db = gen_grad.commit_rows(db, 1, RANK * D);
-    G1TensorJacobian com_step_a = gen_grad.commit_rows(step_a, 1, RANK * D);
-    G1TensorJacobian com_step_b = gen_grad.commit_rows(step_b, 1, RANK * D);
-    G1TensorJacobian com_a_next = gen_grad.commit_rows(
-        wa_next, 1, RANK * D);
-    G1TensorJacobian com_b_next = gen_grad.commit_rows(
-        wb_next, 1, RANK * D);
-    G1TensorJacobian com_x = gen_activation.commit_rows(
-        n1, batch, seq * D);
-    G1TensorJacobian com_g = gen_activation.commit_rows(
-        gv, batch, seq * D);
-    G1TensorJacobian com_z = gen_low_rank.commit_rows(
-        l, batch, seq * RANK);
-    G1TensorJacobian com_h = gen_low_rank.commit_rows(
-        dl, batch, seq * RANK);
-
-    if (commitment_tamper_is("weight-a")) tamper_commitment(com_a);
-    if (commitment_tamper_is("weight-b")) tamper_commitment(com_b);
-    if (commitment_tamper_is("gradient-a")) tamper_commitment(com_da);
-    if (commitment_tamper_is("gradient-b")) tamper_commitment(com_db);
-    if (commitment_tamper_is("step-a")) tamper_commitment(com_step_a);
-    if (commitment_tamper_is("step-b")) tamper_commitment(com_step_b);
-    if (commitment_tamper_is("weight-a-next")) tamper_commitment(com_a_next);
-    if (commitment_tamper_is("weight-b-next")) tamper_commitment(com_b_next);
-    if (commitment_tamper_is("activation-x")) tamper_commitment(com_x);
-    if (commitment_tamper_is("activation-g")) tamper_commitment(com_g);
-    if (commitment_tamper_is("low-rank-z")) tamper_commitment(com_z);
-    if (commitment_tamper_is("low-rank-h")) tamper_commitment(com_h);
-    metrics.commitment = elapsed(start);
 
     start = Clock::now();
     prove_commitment_opening(gen_grad, wa, com_a, 1, RANK * D,
