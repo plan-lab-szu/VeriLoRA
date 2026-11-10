@@ -42,6 +42,16 @@ assert prover_digest.group(1) == verifier_digest.group(1)
 print("HADAMARD_FILE_ACCEPT", verifier_digest.group(1))
 print("HADAMARD_FILE_DETERMINISM_ACCEPT")
 
+noncanonical_dir = OUTPUT / "noncanonical"
+shutil.copytree(first_dir, noncanonical_dir, dirs_exist_ok=True)
+rounds_path = noncanonical_dir / "rounds.proof"
+invalid_rounds = bytearray(rounds_path.read_bytes())
+invalid_rounds[16:48] = b"\xff" * 32
+rounds_path.write_bytes(invalid_rounds)
+rejected = invoke(VERIFIER, noncanonical_dir)
+assert rejected.returncode == 2 and "non-canonical scalar field element" in rejected.stdout
+print("HADAMARD_FILE_NONCANONICAL_REJECT")
+
 cases = (("round", "rounds.proof", 16),
          ("final-claim", "rounds.proof",
           len((first_dir / "rounds.proof").read_bytes()) - 32),

@@ -9,6 +9,8 @@ All integers are unsigned little-endian 32-bit values. An `Fr` has eight limbs.
 A Jacobian `G1` point has `x`, `y`, and `z` coordinates, each with twelve limbs.
 No structure padding is written. The verifier rejects truncated files, extra
 bytes, unsupported versions and out-of-range section lengths.
+It also rejects scalar and base-field coordinates that are not canonical
+integers below their respective moduli.
 
 | File | Bytes in order |
 |---|---|

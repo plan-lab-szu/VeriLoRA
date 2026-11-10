@@ -1,4 +1,5 @@
 #include "opening-file.cuh"
+#include "proof-file-validation.cuh"
 
 #include <array>
 #include <fstream>
@@ -46,6 +47,7 @@ void write_fr(std::ostream& out, const Fr_t& value) {
 Fr_t read_fr(std::istream& in) {
     Fr_t value{};
     for (unsigned i = 0; i < 8; ++i) value.val[i] = read_u32(in);
+    proof_file_validation::require_canonical(value);
     return value;
 }
 
@@ -56,6 +58,7 @@ void write_fp(std::ostream& out, const Fp_t& value) {
 Fp_t read_fp(std::istream& in) {
     Fp_t value{};
     for (unsigned i = 0; i < 12; ++i) value.val[i] = read_u32(in);
+    proof_file_validation::require_canonical(value);
     return value;
 }
 

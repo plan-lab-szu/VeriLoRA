@@ -39,6 +39,8 @@ $(TRAIN_OBJ): src/tlookup.cuh src/zk-relations.cuh
 $(BUILD_DIR)/tlookup.o: src/tlookup.cuh
 $(BUILD_DIR)/proof-transcript.o: src/sha256.hpp
 
+$(OPENING_FILE_OBJ) $(HADAMARD_FILE_OBJ) $(LOOKUP_FILE_OBJ): src/proof-file-validation.cuh
+
 .PHONY: all clean test check
 
 all: $(TARGET)

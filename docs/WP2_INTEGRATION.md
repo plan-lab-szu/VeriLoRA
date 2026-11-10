@@ -53,6 +53,7 @@ yet satisfy the whole-step verifier acceptance gate.
 The current public generator scalars reveal the discrete-log relationships
 between generators. Until generators with unknown relationships are used, the
 curve commitments cannot support a computational binding claim. The file
-readers also need canonical field encodings and curve/subgroup checks before
-accepting untrusted points. These limits apply to the standalone relation
+readers now reject non-canonical scalar and base-field encodings. Curve and
+subgroup checks are still needed before accepting untrusted points. These
+limits apply to the standalone relation
 programs as well as to a future whole-step verifier.

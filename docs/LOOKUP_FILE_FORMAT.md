@@ -12,6 +12,7 @@ contiguous range beginning at the lower bound. The verifier takes the expected
 range from its caller (`EXPECTED_LOW EXPECTED_SIZE`) and rejects a proof whose
 embedded range differs. The caller must obtain these parameters from the
 statement it intends to check, rather than from the proof directory.
+Readers reject non-canonical scalar and base-field encodings.
 
 `query.public`, `inverse-query.public`, and `multiplicity.public` use the
 versioned opening public format. Their matching `.proof` files contain the
@@ -36,4 +37,4 @@ This exercises one standalone range lookup. The training trace does not yet
 contain these lookup commitments and openings, so its lookup relations are
 not independently verified. The current public generator scalars reveal
 their discrete-log relationships, and readers do not yet validate curve
-subgroup membership or canonical field encodings.
+subgroup membership.

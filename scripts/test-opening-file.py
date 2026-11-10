@@ -40,6 +40,22 @@ assert verifier_digest and prover_digest.group(1) == verifier_digest.group(1)
 print("OPENING_FILE_ACCEPT", verifier_digest.group(1))
 print("OPENING_FILE_DETERMINISM_ACCEPT")
 
+noncanonical_claim = bytearray(proof_a.read_bytes())
+noncanonical_claim[8:40] = b"\xff" * 32
+noncanonical_claim_file = OUTPUT / "noncanonical-claim.proof"
+noncanonical_claim_file.write_bytes(noncanonical_claim)
+rejected = invoke(VERIFIER, public_a, noncanonical_claim_file)
+assert rejected.returncode == 2 and "non-canonical scalar field element" in rejected.stdout
+print("OPENING_FILE_NONCANONICAL_SCALAR_REJECT")
+
+noncanonical_point = bytearray(public_a.read_bytes())
+noncanonical_point[16:64] = b"\xff" * 48
+noncanonical_point_file = OUTPUT / "noncanonical-point.public"
+noncanonical_point_file.write_bytes(noncanonical_point)
+rejected = invoke(VERIFIER, noncanonical_point_file, proof_a)
+assert rejected.returncode == 2 and "non-canonical base field element" in rejected.stdout
+print("OPENING_FILE_NONCANONICAL_BASE_REJECT")
+
 original = proof_a.read_bytes()
 for label, offset in (("claim", 8), ("proof-element", len(original) - 144)):
     altered = bytearray(original)

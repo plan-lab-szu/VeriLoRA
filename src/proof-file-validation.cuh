@@ -1,0 +1,45 @@
+#ifndef PROOF_FILE_VALIDATION_CUH
+#define PROOF_FILE_VALIDATION_CUH
+
+#include "fr-tensor.cuh"
+#include "g1-tensor.cuh"
+
+#include <cstdint>
+#include <stdexcept>
+
+namespace proof_file_validation {
+
+template <std::size_t N>
+bool below_modulus(const unsigned int (&limbs)[N],
+                   const std::uint32_t (&modulus)[N]) {
+    for (std::size_t i = N; i != 0; --i) {
+        if (limbs[i - 1] < modulus[i - 1]) return true;
+        if (limbs[i - 1] > modulus[i - 1]) return false;
+    }
+    return false;
+}
+
+// Host-side copies of the moduli in bls12-381.cu for file decoding only.
+static const std::uint32_t scalar_modulus[8] = {
+    1U, 4294967295U, 4294859774U, 1404937218U,
+    161601541U, 859428872U, 698187080U, 1944954707U
+};
+static const std::uint32_t base_modulus[12] = {
+    4294945451U, 3120496639U, 2975072255U, 514588670U,
+    4138792484U, 1731252896U, 4085584575U, 1685539716U,
+    1129032919U, 1260103606U, 964683418U, 436277738U
+};
+
+inline void require_canonical(const Fr_t& value) {
+    if (!below_modulus(value.val, scalar_modulus))
+        throw std::runtime_error("non-canonical scalar field element");
+}
+
+inline void require_canonical(const Fp_t& value) {
+    if (!below_modulus(value.val, base_modulus))
+        throw std::runtime_error("non-canonical base field element");
+}
+
+}  // namespace proof_file_validation
+
+#endif

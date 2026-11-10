@@ -13,6 +13,7 @@ byte, `size` and `round_count` as little-endian `uint32`, then three `Fr`
 coefficients per round and one final `Fr` claim. Each `Fr` is eight
 little-endian `uint32` limbs. The relation size must be a power of two, and
 the number of rounds must equal `log2(size)`.
+Readers reject non-canonical scalar and base-field encodings.
 
 Both processes use the `verilora-hadamard-file-v1` transcript domain. After
 absorbing the three commitments, they derive the output evaluation point.

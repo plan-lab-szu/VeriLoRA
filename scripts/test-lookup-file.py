@@ -43,6 +43,16 @@ assert prover_digest.group(1) == verifier_digest.group(1)
 print("LOOKUP_FILE_ACCEPT", verifier_digest.group(1))
 print("LOOKUP_FILE_DETERMINISM_ACCEPT")
 
+noncanonical_dir = OUTPUT / "noncanonical"
+shutil.copytree(first_dir, noncanonical_dir, dirs_exist_ok=True)
+rounds_path = noncanonical_dir / "rounds.proof"
+invalid_rounds = bytearray(rounds_path.read_bytes())
+invalid_rounds[24:56] = b"\xff" * 32
+rounds_path.write_bytes(invalid_rounds)
+rejected = invoke(VERIFIER, noncanonical_dir, "0", "4")
+assert rejected.returncode == 2 and "non-canonical scalar field element" in rejected.stdout
+print("LOOKUP_FILE_NONCANONICAL_REJECT")
+
 for low, size in (("1", "4"), ("0", "8")):
     rejected = invoke(VERIFIER, first_dir, low, size)
     assert rejected.returncode == 2 and "LOOKUP_FILE_REJECT" in rejected.stdout
