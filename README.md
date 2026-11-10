@@ -102,9 +102,9 @@ VERILORA_MODEL_DIGEST=<64-hex-digest> \
 当前 transcript 吸收矩阵与 Hadamard sumcheck 的轮多项式及终值、lookup 的
 查询/输出摘要、multiplicity、轮多项式和终值、rescale 的商余摘要与随机点求值、
 线性/加法/转置/RoPE/更新随机点求值，以及现有 12 个曲线承诺和打开证明元素。
-现有承诺在张量可用时尽早吸收；若张量由“生成并立即证明”的复合函数返回，
-该承诺仍晚于函数内部的挑战。基础权重与所有中间张量也尚无可供独立 verifier
-检查的前置承诺，所以 WP1 的全消息绑定目标尚未完成。
+现有 12 个曲线承诺在对应张量的关系挑战前吸收。基础权重与其余中间张量
+尚无可供独立 verifier 检查的前置曲线承诺，所以 WP1 的全消息绑定目标
+尚未完成。
 
 因此本目录证明的是所列训练关系的可验证执行，不应表述为完整零知识协议。
 更详细的关系映射见 [docs/ZK_TRAINING_SCOPE.md](docs/ZK_TRAINING_SCOPE.md)。

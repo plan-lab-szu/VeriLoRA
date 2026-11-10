@@ -16,7 +16,9 @@
 #include <cstdlib>
 #include <iomanip>
 #include <fstream>
+#include <functional>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1025,13 +1027,21 @@ FrTensor lookup_map(tLookupRangeMapping& lookup, const FrTensor& input,
 FrTensor matmul_rescaled(const FrTensor& a, const FrTensor& b,
                          uint m, uint k, uint n, Rescaling& rs,
                          Metrics& metrics, bool forward,
-                         const std::string& tag) {
+                         const std::string& tag,
+                         const std::function<void(const FrTensor&)>&
+                             before_proof = {}) {
     double& witness = forward ? metrics.fw_witness : metrics.bw_witness;
     double& proof = forward ? metrics.fw_proof : metrics.bw_proof;
     auto start = Clock::now();
     FrTensor raw = FrTensor::matmul(a, b, m, k, n);
     witness += elapsed(start);
-    FrTensor out = rescale(rs, raw, witness, proof);
+    start = Clock::now();
+    FrTensor out = rs(raw);
+    witness += elapsed(start);
+    if (before_proof) before_proof(out);
+    start = Clock::now();
+    rs.prove(raw, out);
+    proof += elapsed(start);
     start = Clock::now();
     prove_matmul(a, b, raw, m, k, n, metrics, tag);
     proof += elapsed(start);
@@ -1187,13 +1197,17 @@ int run(uint batch, uint seq) {
     FrTensor k = matmul_rescaled(n1, wk, tokens, D, D, rs, metrics, true, "K");
     FrTensor vbase = matmul_rescaled(n1, wv, tokens, D, D, rs, metrics, true, "Vbase");
     FrTensor at = wa.transpose(RANK, D);
-    FrTensor l = matmul_rescaled(n1, at, tokens, D, RANK, rs, metrics, true, "LoRA-L");
-    start = Clock::now();
-    G1TensorJacobian com_z = gen_low_rank.commit_rows(
-        l, batch, seq * RANK);
-    if (commitment_tamper_is("low-rank-z")) tamper_commitment(com_z);
-    absorb_commitment("low-rank-activation", com_z);
-    metrics.commitment += elapsed(start);
+    std::unique_ptr<G1TensorJacobian> com_z;
+    FrTensor l = matmul_rescaled(n1, at, tokens, D, RANK, rs, metrics,
+        true, "LoRA-L", [&](const FrTensor& output) {
+            const auto commitment_start = Clock::now();
+            com_z.reset(new G1TensorJacobian(gen_low_rank.commit_rows(
+                output, batch, seq * RANK)));
+            if (commitment_tamper_is("low-rank-z"))
+                tamper_commitment(*com_z);
+            absorb_commitment("low-rank-activation", *com_z);
+            metrics.commitment += elapsed(commitment_start);
+        });
     FrTensor bt = wb.transpose(D, RANK);
     FrTensor delta = matmul_rescaled(l, bt, tokens, RANK, D, rs, metrics, true, "LoRA-delta");
     start = Clock::now();
@@ -1409,29 +1423,40 @@ int run(uint batch, uint seq) {
 
     // V-LoRA gradients and all projection contributions to the layer input.
     FrTensor gvt = gv.transpose(tokens, D);
+    std::unique_ptr<G1TensorJacobian> com_db;
     FrTensor db = matmul_rescaled(gvt, l, D, tokens, RANK, rs,
-                                  metrics, false, "dB");
-    start = Clock::now();
-    G1TensorJacobian com_db = gen_grad.commit_rows(db, 1, RANK * D);
-    if (commitment_tamper_is("gradient-b")) tamper_commitment(com_db);
-    absorb_commitment("dB", com_db);
-    metrics.commitment += elapsed(start);
+        metrics, false, "dB", [&](const FrTensor& output) {
+            const auto commitment_start = Clock::now();
+            com_db.reset(new G1TensorJacobian(gen_grad.commit_rows(
+                output, 1, RANK * D)));
+            if (commitment_tamper_is("gradient-b"))
+                tamper_commitment(*com_db);
+            absorb_commitment("dB", *com_db);
+            metrics.commitment += elapsed(commitment_start);
+        });
+    std::unique_ptr<G1TensorJacobian> com_h;
     FrTensor dl = matmul_rescaled(gv, wb, tokens, D, RANK, rs,
-                                  metrics, false, "dL");
-    start = Clock::now();
-    G1TensorJacobian com_h = gen_low_rank.commit_rows(
-        dl, batch, seq * RANK);
-    if (commitment_tamper_is("low-rank-h")) tamper_commitment(com_h);
-    absorb_commitment("low-rank-gradient", com_h);
-    metrics.commitment += elapsed(start);
+        metrics, false, "dL", [&](const FrTensor& output) {
+            const auto commitment_start = Clock::now();
+            com_h.reset(new G1TensorJacobian(gen_low_rank.commit_rows(
+                output, batch, seq * RANK)));
+            if (commitment_tamper_is("low-rank-h"))
+                tamper_commitment(*com_h);
+            absorb_commitment("low-rank-gradient", *com_h);
+            metrics.commitment += elapsed(commitment_start);
+        });
     FrTensor dlt = dl.transpose(tokens, RANK);
+    std::unique_ptr<G1TensorJacobian> com_da;
     FrTensor da = matmul_rescaled(dlt, n1, RANK, tokens, D, rs,
-                                  metrics, false, "dA");
-    start = Clock::now();
-    G1TensorJacobian com_da = gen_grad.commit_rows(da, 1, RANK * D);
-    if (commitment_tamper_is("gradient-a")) tamper_commitment(com_da);
-    absorb_commitment("dA", com_da);
-    metrics.commitment += elapsed(start);
+        metrics, false, "dA", [&](const FrTensor& output) {
+            const auto commitment_start = Clock::now();
+            com_da.reset(new G1TensorJacobian(gen_grad.commit_rows(
+                output, 1, RANK * D)));
+            if (commitment_tamper_is("gradient-a"))
+                tamper_commitment(*com_da);
+            absorb_commitment("dA", *com_da);
+            metrics.commitment += elapsed(commitment_start);
+        });
     FrTensor wq_t = wq.transpose(D, D);
     FrTensor wk_t = wk.transpose(D, D);
     FrTensor wv_t = wv.transpose(D, D);
@@ -1544,9 +1569,9 @@ int run(uint batch, uint seq) {
                              "A-opening");
     prove_commitment_opening(gen_grad, wb, com_b, 1, RANK * D,
                              "B-opening");
-    prove_commitment_opening(gen_grad, da, com_da, 1, RANK * D,
+    prove_commitment_opening(gen_grad, da, *com_da, 1, RANK * D,
                              "dA-opening");
-    prove_commitment_opening(gen_grad, db, com_db, 1, RANK * D,
+    prove_commitment_opening(gen_grad, db, *com_db, 1, RANK * D,
                              "dB-opening");
     prove_commitment_opening(gen_grad, step_a, com_step_a, 1, RANK * D,
                              "step-A-opening");
@@ -1560,9 +1585,9 @@ int run(uint batch, uint seq) {
                              "normalized-input-opening");
     prove_commitment_opening(gen_activation, gv, com_g, batch, seq * D,
                              "V-gradient-opening");
-    prove_commitment_opening(gen_low_rank, l, com_z, batch, seq * RANK,
+    prove_commitment_opening(gen_low_rank, l, *com_z, batch, seq * RANK,
                              "low-rank-activation-opening");
-    prove_commitment_opening(gen_low_rank, dl, com_h, batch, seq * RANK,
+    prove_commitment_opening(gen_low_rank, dl, *com_h, batch, seq * RANK,
                              "low-rank-gradient-opening");
     metrics.opening = elapsed(start);
     capture_immediate_verify(verify_cursor, metrics.opening_verify,
