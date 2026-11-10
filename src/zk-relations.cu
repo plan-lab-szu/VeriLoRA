@@ -66,6 +66,8 @@ void zkrel_prove_linear_equal(const FrTensor& left,
         throw std::runtime_error(tag + ": shape mismatch");
     proof_transcript_absorb("relation", tag + "/linear-equal");
     proof_transcript_absorb_uint("relation.size", left.size);
+    proof_transcript_absorb_tensor("linear.left", left);
+    proof_transcript_absorb_tensor("linear.right", right);
     const auto u = random_vec(ceilLog2(left.size));
     const Fr_t left_claim = left(u);
     const Fr_t right_claim = right(u);
@@ -86,6 +88,9 @@ void zkrel_prove_hadamard(const FrTensor& out,
         throw std::runtime_error(tag + ": shape mismatch");
     proof_transcript_absorb("relation", tag + "/hadamard");
     proof_transcript_absorb_uint("relation.size", out.size);
+    proof_transcript_absorb_tensor("hadamard.output", out);
+    proof_transcript_absorb_tensor("hadamard.left", left);
+    proof_transcript_absorb_tensor("hadamard.right", right);
     FrTensor out_padded = pad_power_two_at_least_two(out);
     FrTensor left_padded = pad_power_two_at_least_two(left);
     FrTensor right_padded = pad_power_two_at_least_two(right);

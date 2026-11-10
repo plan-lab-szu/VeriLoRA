@@ -189,6 +189,9 @@ void prove_matmul(const FrTensor& a, const FrTensor& b, const FrTensor& c,
     proof_transcript_absorb_uint("matmul.n", n);
     if (a.size != m * k || b.size != k * n || c.size != m * n)
         throw std::runtime_error(tag + ": matrix shape mismatch");
+    proof_transcript_absorb_tensor("matmul.left", a);
+    proof_transcript_absorb_tensor("matmul.right", b);
+    proof_transcript_absorb_tensor("matmul.output", c);
     try {
         zkFC relation(k, n, b);
         relation.prove(a, c);
@@ -226,6 +229,8 @@ void prove_scalar_mul(const FrTensor& raw, const FrTensor& input,
                       uint multiplier, const std::string& tag) {
     proof_transcript_absorb("relation", tag + "/scalar-mul");
     proof_transcript_absorb_uint("scalar-mul.multiplier", multiplier);
+    proof_transcript_absorb_tensor("scalar-mul.input", input);
+    proof_transcript_absorb_tensor("scalar-mul.output", raw);
     ImmediateVerifyTimer timer;
     FrTensor expected = input * Fr_t{multiplier, 0, 0, 0, 0, 0, 0, 0};
     require_tensor_equal(raw, expected, tag);
@@ -272,6 +277,9 @@ void absorb_commitment(const std::string& tag,
 void prove_add(const FrTensor& out, const FrTensor& a, const FrTensor& b,
                const std::string& tag) {
     proof_transcript_absorb("relation", tag + "/add");
+    proof_transcript_absorb_tensor("add.output", out);
+    proof_transcript_absorb_tensor("add.left", a);
+    proof_transcript_absorb_tensor("add.right", b);
     const auto u = random_vec(ceilLog2(out.size));
     const Fr_t output_claim = out(u);
     const Fr_t left_claim = a(u);
@@ -287,6 +295,8 @@ void prove_add(const FrTensor& out, const FrTensor& a, const FrTensor& b,
 void prove_transpose(const FrTensor& a, const FrTensor& at,
                      uint rows, uint cols, const std::string& tag) {
     proof_transcript_absorb("relation", tag + "/transpose");
+    proof_transcript_absorb_tensor("transpose.input", a);
+    proof_transcript_absorb_tensor("transpose.output", at);
     const auto ur = random_vec(ceilLog2(rows));
     const auto uc = random_vec(ceilLog2(cols));
     const Fr_t input_claim = a.multi_dim_me({ur, uc}, {rows, cols});
@@ -427,6 +437,8 @@ void prove_rope(const FrTensor& input, const FrTensor& output, uint tokens,
     // partner tensor to a swap of the half-selector while preserving the
     // token/head row and the lane inside that half.
     const uint head_rows = n / HD;
+    proof_transcript_absorb_tensor("rope.input", input);
+    proof_transcript_absorb_tensor("rope.paired", paired);
     const auto head_u = random_vec(ceilLog2(head_rows));
     const Fr_t half_u = random_vec(1)[0];
     const auto lane_u = random_vec(ceilLog2(HD / 2));

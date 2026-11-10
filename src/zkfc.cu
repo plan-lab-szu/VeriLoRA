@@ -329,6 +329,9 @@ X(catTensors(Xs)), Y(catTensors(Ys)), W(catLayerWeights(layers)), b(catLayerBias
 
 void zkFCStacked::prove(vector<Polynomial>& proof) const
 {
+    proof_transcript_absorb_tensor("stacked-matmul.input", X);
+    proof_transcript_absorb_tensor("stacked-matmul.weight", W);
+    proof_transcript_absorb_tensor("stacked-matmul.output", Y);
     auto u_num = random_vec(ceilLog2(num));
     vector<Fr_t> v_num(ceilLog2(num));
     auto u_batch = random_vec(ceilLog2(batchSize));
