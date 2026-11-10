@@ -33,3 +33,17 @@ between generators, so this opening is not a computationally binding proof.
 The format also does not validate serialized points for curve membership or
 subgroup membership. These limitations must be resolved before treating the
 standalone verifier as a sound training-step verifier.
+
+The same two record types support a separate linear equality demonstration.
+It uses the `verilora-linear-file-v1` program domain, absorbs two row
+commitments, derives one challenge point, verifies both openings and compares
+their claimed evaluations. Its verifier takes four files in left-public,
+left-proof, right-public, right-proof order:
+
+```bash
+make ARCH=sm_80 test-linear-file
+./build/verilora-verify-linear results/linear-file/first-left.public \
+  results/linear-file/first-left.proof \
+  results/linear-file/first-right.public \
+  results/linear-file/first-right.proof
+```

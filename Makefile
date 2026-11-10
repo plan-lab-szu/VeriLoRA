@@ -15,6 +15,8 @@ TENSOR_BINDING_TARGET := $(BUILD_DIR)/test-tensor-binding
 OPENING_VERIFY_TARGET := $(BUILD_DIR)/verilora-verify-opening
 OPENING_FIXTURE_TARGET := $(BUILD_DIR)/write-opening-fixture
 OPENING_FILE_OBJ := $(BUILD_DIR)/opening-file.o
+LINEAR_VERIFY_TARGET := $(BUILD_DIR)/verilora-verify-linear
+LINEAR_FIXTURE_TARGET := $(BUILD_DIR)/write-linear-fixture
 .DEFAULT_GOAL := all
 
 COMMON_NAMES := bls12-381 ioutils commitment fr-tensor g1-tensor proof \
@@ -52,6 +54,12 @@ $(OPENING_VERIFY_TARGET): src/verilora-verify-opening.cu $(OPENING_FILE_OBJ) $(C
 $(OPENING_FIXTURE_TARGET): scripts/write-opening-fixture.cu $(OPENING_FILE_OBJ) $(COMMON_OBJS)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
 
+$(LINEAR_VERIFY_TARGET): src/verilora-verify-linear.cu $(OPENING_FILE_OBJ) $(COMMON_OBJS)
+	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
+
+$(LINEAR_FIXTURE_TARGET): scripts/write-linear-fixture.cu $(OPENING_FILE_OBJ) $(COMMON_OBJS)
+	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
+
 $(BUILD_DIR)/%.o: src/%.cu
 	@mkdir -p $(BUILD_DIR)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) -dc $< -o $@
@@ -78,6 +86,10 @@ test-fs-tensor-binding: $(TENSOR_BINDING_TARGET)
 .PHONY: test-opening-file
 test-opening-file: $(OPENING_VERIFY_TARGET) $(OPENING_FIXTURE_TARGET)
 	python3 scripts/test-opening-file.py
+
+.PHONY: test-linear-file
+test-linear-file: $(LINEAR_VERIFY_TARGET) $(LINEAR_FIXTURE_TARGET)
+	python3 scripts/test-linear-file.py
 
 check:
 	scripts/check-release.sh
