@@ -28,6 +28,26 @@ bool verify_lookup_terminal(
     const Fr_t& alpha, const Fr_t& beta,
     const Fr_t& inverse_size_ratio, const Fr_t& alpha_square);
 
+struct LookupProofArtifacts {
+    Fr_t multiplicity_claim{};
+    Fr_t final_claim{};
+    Fr_t terminal_a{};
+    Fr_t terminal_s{};
+    Fr_t terminal_b{};
+    Fr_t terminal_t{};
+    Fr_t terminal_m{};
+    std::vector<Fr_t> phase1_point;
+    std::vector<Fr_t> phase2_point;
+};
+
+FrTensor tlookup_inverse_tensor(const FrTensor& input, const Fr_t& beta);
+Fr_t tlookup_prove_prepared(
+    const FrTensor& a, const FrTensor& s,
+    const FrTensor& b, const FrTensor& table,
+    const FrTensor& multiplicity, const Fr_t& alpha, const Fr_t& beta,
+    const std::vector<Fr_t>& initial_point,
+    std::vector<Polynomial>& rounds, LookupProofArtifacts* artifacts);
+
 class tLookupRange: public tLookup
 {
     public:

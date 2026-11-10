@@ -106,6 +106,15 @@ KERNEL void tlookup_inv_kernel(Fr_t* in_data, Fr_t beta, Fr_t* out_data, uint N)
     }
 }
 
+FrTensor tlookup_inverse_tensor(const FrTensor& input, const Fr_t& beta) {
+    FrTensor result(input.size);
+    tlookup_inv_kernel<<<(input.size + FrNumThread - 1) / FrNumThread,
+                         FrNumThread>>>(input.gpu_data, beta,
+                                         result.gpu_data, input.size);
+    cudaDeviceSynchronize();
+    return result;
+}
+
 KERNEL void half_tensor_kernel(const Fr_t* in_data, Fr_t* first_half_data, Fr_t* second_half_data, uint N_out)
 {
     const uint tid = threadIdx.x + blockIdx.x * blockDim.x;
@@ -325,13 +334,20 @@ Polynomial tLookup_phase2_step_poly(const FrTensor& A, const FrTensor& S, const 
 
 Fr_t tLookup_phase2(const Fr_t& claim, const FrTensor& A, const FrTensor& S, const FrTensor& B, const FrTensor& T, const FrTensor& m,
     const Fr_t& alpha_, const Fr_t& beta, const Fr_t& inv_size_ratio, const Fr_t& alpha_sq, const vector<Fr_t>& u, vector<Fr_t> v2,
-    vector<Polynomial>& proof)
+    vector<Polynomial>& proof, LookupProofArtifacts* artifacts = nullptr)
 {
     if (!v2.size()) {
         if (A.size != 1 || S.size != 1 || B.size != 1 ||
             T.size != 1 || m.size != 1 || !u.empty())
             throw std::runtime_error("lookup terminal shape mismatch");
         const Fr_t a = A(0), s = S(0), b = B(0), t = T(0), count = m(0);
+        if (artifacts) {
+            artifacts->terminal_a = a;
+            artifacts->terminal_s = s;
+            artifacts->terminal_b = b;
+            artifacts->terminal_t = t;
+            artifacts->terminal_m = count;
+        }
         proof_transcript_absorb_fr("lookup.terminal-A", a);
         proof_transcript_absorb_fr("lookup.terminal-S", s);
         proof_transcript_absorb_fr("lookup.terminal-B", b);
@@ -353,6 +369,8 @@ Fr_t tLookup_phase2(const Fr_t& claim, const FrTensor& A, const FrTensor& S, con
     if (claim != p({0, 0, 0, 0, 0, 0, 0, 0}) + p({1, 0, 0, 0, 0, 0, 0, 0})) throw std::runtime_error("tLookup_phase2: claim != p(0) + p(1)");
     verify_round.stop();
     v2.back() = random_vec(1)[0];
+    if (artifacts)
+        artifacts->phase2_point[v2.size() - 1] = v2.back();
 
     tLookup_phase2_reduce_kernel<<<((A.size >> 1)+FrNumThread-1)/FrNumThread,FrNumThread>>>(
         A.gpu_data, S.gpu_data, B.gpu_data, T.gpu_data, m.gpu_data,
@@ -361,17 +379,17 @@ Fr_t tLookup_phase2(const Fr_t& claim, const FrTensor& A, const FrTensor& S, con
     );
     cudaDeviceSynchronize();
 
-    return tLookup_phase2(p(v2.back()), new_A, new_S, new_B, new_T, new_m, alpha_ * Polynomial::eq(u.back(), v2.back()), beta, inv_size_ratio, alpha_sq * Polynomial::eq(u.back(), v2.back()), {u.begin(), u.end() - 1}, {v2.begin(), v2.end() - 1}, proof);
+    return tLookup_phase2(p(v2.back()), new_A, new_S, new_B, new_T, new_m, alpha_ * Polynomial::eq(u.back(), v2.back()), beta, inv_size_ratio, alpha_sq * Polynomial::eq(u.back(), v2.back()), {u.begin(), u.end() - 1}, {v2.begin(), v2.end() - 1}, proof, artifacts);
 }
 
 Fr_t tLookup_phase1(const Fr_t& claim, const FrTensor& A, const FrTensor& S, const FrTensor& B, const FrTensor& T, const FrTensor& m,
     const Fr_t& alpha, const Fr_t& beta, const Fr_t& C, const Fr_t& inv_size_ratio, const Fr_t& alpha_sq, 
     const vector<Fr_t>& u, vector<Fr_t> v1, vector<Fr_t> v2,
-    vector<Polynomial>& proof)
+    vector<Polynomial>& proof, LookupProofArtifacts* artifacts = nullptr)
 {
     if (!v1.size())
     {
-        return tLookup_phase2(claim, A, S, B, T, m, alpha, beta, inv_size_ratio, alpha_sq, u, v2, proof);
+        return tLookup_phase2(claim, A, S, B, T, m, alpha, beta, inv_size_ratio, alpha_sq, u, v2, proof, artifacts);
     }
     else{
         auto p = tLookup_phase1_step_poly(A, S, alpha, beta, C, u);
@@ -383,16 +401,54 @@ Fr_t tLookup_phase1(const Fr_t& claim, const FrTensor& A, const FrTensor& S, con
         if (claim != p({0, 0, 0, 0, 0, 0, 0, 0}) + p({1, 0, 0, 0, 0, 0, 0, 0})) throw std::runtime_error("tLookup_phase1: claim != p(0) + p(1)");
         verify_round.stop();
         v1.back() = random_vec(1)[0];
+        if (artifacts)
+            artifacts->phase1_point[v1.size() - 1] = v1.back();
         
         tLookup_phase1_reduce_kernel<<<(A.size+FrNumThread-1)/FrNumThread,FrNumThread>>>(
             A.gpu_data, S.gpu_data, new_A.gpu_data, new_S.gpu_data, v1.back(), A.size >> 1
         );
         cudaDeviceSynchronize();
-        return tLookup_phase1(p(v1.back()), new_A, new_S, B, T, m, alpha * Polynomial::eq(u.back(), v1.back()), beta, C * TWO_INV, inv_size_ratio, alpha_sq, {u.begin(), u.end() - 1}, {v1.begin(), v1.end() - 1}, v2, proof);
+        return tLookup_phase1(p(v1.back()), new_A, new_S, B, T, m, alpha * Polynomial::eq(u.back(), v1.back()), beta, C * TWO_INV, inv_size_ratio, alpha_sq, {u.begin(), u.end() - 1}, {v1.begin(), v1.end() - 1}, v2, proof, artifacts);
     }
 }
 
 
+
+Fr_t tlookup_prove_prepared(
+    const FrTensor& A, const FrTensor& S,
+    const FrTensor& B, const FrTensor& T,
+    const FrTensor& m, const Fr_t& alpha, const Fr_t& beta,
+    const std::vector<Fr_t>& u, std::vector<Polynomial>& proof,
+    LookupProofArtifacts* artifacts) {
+    const uint D = S.size, N = T.size;
+    if (D < N || !N || (D & (D - 1)) || (N & (N - 1)) ||
+        D % N || A.size != D || B.size != N || m.size != N ||
+        u.size() != ceilLog2(D))
+        throw std::runtime_error("invalid prepared lookup shape");
+    const uint first_rounds = ceilLog2(D / N);
+    const uint second_rounds = ceilLog2(N);
+    std::vector<Fr_t> v1(first_rounds), v2(second_rounds);
+    if (artifacts) {
+        artifacts->phase1_point.resize(first_rounds);
+        artifacts->phase2_point.resize(second_rounds);
+    }
+    const Fr_t C = alpha * alpha - (B * m).sum();
+    const Fr_t alpha_sq = alpha * alpha;
+    const Fr_t claim = alpha + alpha_sq;
+    const Fr_t N_fr{N, 0, 0, 0, 0, 0, 0, 0};
+    const Fr_t D_fr{D, 0, 0, 0, 0, 0, 0, 0};
+    proof_transcript_absorb_fr("lookup.initial-claim", claim);
+    proof_transcript_absorb_fr("lookup.multiplicity-claim", C);
+    const Fr_t final_claim = tLookup_phase1(
+        claim, A, S, B, T, m, alpha, beta, C, N_fr / D_fr,
+        alpha_sq, u, v1, v2, proof, artifacts);
+    proof_transcript_absorb_fr("lookup.final-claim", final_claim);
+    if (artifacts) {
+        artifacts->multiplicity_claim = C;
+        artifacts->final_claim = final_claim;
+    }
+    return final_claim;
+}
 
 Fr_t tLookup::prove(const FrTensor& S, const FrTensor& m, const Fr_t& alpha, const Fr_t& beta, const vector<Fr_t>& u, const vector<Fr_t>& v, vector<Polynomial>& proof)
 {
@@ -439,26 +495,9 @@ Fr_t tLookup::prove(const FrTensor& S, const FrTensor& m, const Fr_t& alpha, con
     );
     cudaDeviceSynchronize();
 
-    if (u.size() != ceilLog2(D)) throw std::runtime_error("u.size() != ceilLog2(D)");
     if (v.size() != ceilLog2(D)) throw std::runtime_error("v.size() != ceilLog2(D)");
-
-    vector<Fr_t> v1 = {v.begin(), v.begin() + ceilLog2(D / N)};
-    vector<Fr_t> v2 = {v.begin() + ceilLog2(D / N), v.end()};
-
-    Fr_t C = alpha * alpha - (B * m).sum();
-    
-    Fr_t alpha_sq = alpha * alpha;
-    Fr_t claim = alpha + alpha_sq;
-    Fr_t N_Fr = {N, 0, 0, 0, 0, 0, 0, 0};
-    Fr_t D_Fr = {D, 0, 0, 0, 0, 0, 0, 0};
-
-    proof_transcript_absorb_fr("lookup.initial-claim", claim);
-    proof_transcript_absorb_fr("lookup.multiplicity-claim", C);
-    const Fr_t final_claim = tLookup_phase1(claim, A, S, B, table, m,
-        alpha, beta, C, N_Fr / D_Fr, alpha_sq, 
-        u, v1, v2, proof);
-    proof_transcript_absorb_fr("lookup.final-claim", final_claim);
-    return final_claim;
+    return tlookup_prove_prepared(A, S, B, table, m, alpha, beta,
+                                  u, proof, nullptr);
 } 
 
 KERNEL void tlookuprange_init_kernel(Fr_t* table_ptr, int low, uint len, uint table_size)

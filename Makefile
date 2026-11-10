@@ -23,6 +23,9 @@ HADAMARD_FILE_OBJ := $(BUILD_DIR)/hadamard-file.o
 TRACE_REPLAY_TARGET := $(BUILD_DIR)/verilora-replay-transcript
 TRACE_FIXTURE_TARGET := $(BUILD_DIR)/write-transcript-trace
 LOOKUP_TERMINAL_TARGET := $(BUILD_DIR)/test-lookup-terminal
+LOOKUP_VERIFY_TARGET := $(BUILD_DIR)/verilora-verify-lookup
+LOOKUP_FIXTURE_TARGET := $(BUILD_DIR)/write-lookup-fixture
+LOOKUP_FILE_OBJ := $(BUILD_DIR)/lookup-file.o
 OPENING_TRACE_OBJ := $(BUILD_DIR)/opening-trace.o
 .DEFAULT_GOAL := all
 
@@ -82,6 +85,12 @@ $(TRACE_FIXTURE_TARGET): scripts/write-transcript-trace.cu $(COMMON_OBJS)
 $(LOOKUP_TERMINAL_TARGET): scripts/test-lookup-terminal.cu $(COMMON_OBJS)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
 
+$(LOOKUP_VERIFY_TARGET): src/verilora-verify-lookup.cu $(LOOKUP_FILE_OBJ) $(OPENING_FILE_OBJ) $(COMMON_OBJS)
+	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
+
+$(LOOKUP_FIXTURE_TARGET): scripts/write-lookup-fixture.cu $(LOOKUP_FILE_OBJ) $(OPENING_FILE_OBJ) $(COMMON_OBJS)
+	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
+
 $(BUILD_DIR)/%.o: src/%.cu
 	@mkdir -p $(BUILD_DIR)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) -dc $< -o $@
@@ -124,6 +133,10 @@ test-transcript-trace: $(TRACE_REPLAY_TARGET) $(TRACE_FIXTURE_TARGET)
 .PHONY: test-lookup-terminal
 test-lookup-terminal: $(LOOKUP_TERMINAL_TARGET)
 	$(LOOKUP_TERMINAL_TARGET)
+
+.PHONY: test-lookup-file
+test-lookup-file: $(LOOKUP_VERIFY_TARGET) $(LOOKUP_FIXTURE_TARGET)
+	python3 scripts/test-lookup-file.py
 
 .PHONY: test-training-openings
 test-training-openings: $(TRACE_REPLAY_TARGET)

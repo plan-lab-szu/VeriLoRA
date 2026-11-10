@@ -1,6 +1,6 @@
 # Integrating relation proofs into one training-step proof
 
-The standalone opening, linear equality and Hadamard programs exercise
+The standalone opening, linear equality, Hadamard and range lookup programs exercise
 cross-process verification of individual relations. The training executable
 does not yet write their files. It can write a diagnostic transcript trace
 that a separate process replays, checks its twelve original commitment
@@ -18,6 +18,9 @@ public-data-only rule.
 Lookup terminal scalars now enter the trace and satisfy an in-process
 scalar-only terminal check. Their query and multiplicity values still lack
 independently checkable openings.
+The standalone range lookup uses a versioned proof file and places the
+inverse-query commitment before the aggregation challenge. It has not yet
+been connected to the training proof stream.
 
 ## Required training proof structure
 

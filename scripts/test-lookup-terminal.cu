@@ -8,7 +8,7 @@
 
 namespace {
 
-std::string prove_range() {
+std::string prove_range(bool prepared) {
     const int host_values[8] = {0, 1, 2, 3, 2, 1, 0, 3};
     FrTensor values(8, host_values);
     tLookupRange range(0, 4);
@@ -19,8 +19,30 @@ std::string prove_range() {
     const std::vector<Fr_t> point = random_vec(3);
     std::vector<Fr_t> second_point(3);
     std::vector<Polynomial> rounds;
-    range.prove(values, multiplicity, randomizers[0], randomizers[1],
-                point, second_point, rounds);
+    if (prepared) {
+        FrTensor inverse_query =
+            tlookup_inverse_tensor(values, randomizers[1]);
+        FrTensor inverse_table =
+            tlookup_inverse_tensor(range.table, randomizers[1]);
+        LookupProofArtifacts artifacts;
+        tlookup_prove_prepared(
+            inverse_query, values, inverse_table, range.table,
+            multiplicity, randomizers[0], randomizers[1], point,
+            rounds, &artifacts);
+        std::vector<Fr_t> full_point = artifacts.phase2_point;
+        full_point.insert(full_point.end(),
+                          artifacts.phase1_point.begin(),
+                          artifacts.phase1_point.end());
+        if (artifacts.terminal_a != inverse_query(full_point) ||
+            artifacts.terminal_s != values(full_point) ||
+            artifacts.terminal_b != inverse_table(artifacts.phase2_point) ||
+            artifacts.terminal_t != range.table(artifacts.phase2_point) ||
+            artifacts.terminal_m != multiplicity(artifacts.phase2_point))
+            throw std::runtime_error("prepared lookup terminal mismatch");
+    } else {
+        range.prove(values, multiplicity, randomizers[0], randomizers[1],
+                    point, second_point, rounds);
+    }
     const std::string digest = transcript.digest_hex();
     proof_transcript_deactivate();
     return digest;
@@ -29,11 +51,12 @@ std::string prove_range() {
 }  // namespace
 
 int main() {
-    const std::string first = prove_range();
+    const std::string first = prove_range(true);
     std::cout << "LOOKUP_TERMINAL_ACCEPT " << first << '\n';
-    if (first != prove_range())
+    if (first != prove_range(true) || first != prove_range(false))
         throw std::runtime_error("lookup transcript was not deterministic");
     std::cout << "LOOKUP_TERMINAL_DETERMINISM_ACCEPT\n";
+    std::cout << "LOOKUP_PREPARED_ACCEPT\n";
 
     const Fr_t zero{0, 0, 0, 0, 0, 0, 0, 0};
     const Fr_t one{1, 0, 0, 0, 0, 0, 0, 0};

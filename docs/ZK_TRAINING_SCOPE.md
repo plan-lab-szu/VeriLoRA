@@ -36,8 +36,9 @@
 - `src/proof-transcript.*`：Fiat–Shamir transcript。
 - `src/verify-timing.*`：进程内 verifier 判定计时。
 - `src/opening-file.*`、`src/verilora-verify-opening.cu`、
-  `src/verilora-verify-linear.cu`、`src/verilora-verify-hadamard.cu`：独立
-  进程验证单个多线性打开、线性相等或 Hadamard 关系；尚未覆盖整步训练证明。
+  `src/verilora-verify-linear.cu`、`src/verilora-verify-hadamard.cu`、
+  `src/verilora-verify-lookup.cu`：独立进程验证单个多线性打开、线性相等、
+  Hadamard 或 range lookup 关系；尚未覆盖整步训练证明。
   文件格式见 [OPENING_FILE_FORMAT.md](OPENING_FILE_FORMAT.md) 与
   [HADAMARD_FILE_FORMAT.md](HADAMARD_FILE_FORMAT.md)。
 
