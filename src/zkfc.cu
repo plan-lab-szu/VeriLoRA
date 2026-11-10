@@ -159,8 +159,12 @@ Fr_t zkip_round(const Fr_t& claim, const FrTensor& a, const FrTensor& b,
     if (!forged_once && std::getenv("VERILORA_PREDICTED_CHALLENGE_TAMPER")) {
         forged_once = true;
         const Fr_t predicted = u[remaining - 1];
-        Polynomial forged({TEMP_ZERO, predicted,
-                           -(TEMP_ONE + predicted), TEMP_ONE});
+        const Fr_t half_denominator = predicted + predicted - TEMP_ONE;
+        if (half_denominator == TEMP_ZERO)
+            throw std::runtime_error("predicted challenge has exceptional value");
+        const Fr_t k = -(predicted * (predicted - TEMP_ONE)) /
+            half_denominator;
+        Polynomial forged({-k, -TEMP_ONE + k + k, TEMP_ONE});
         p += forged;
     }
     proof.push_back(p);
