@@ -54,11 +54,17 @@ public:
     void on_challenge(const std::string& request,
                       const std::vector<Fr_t>& values);
     void finish(const OpeningTraceVerifier& openings) const;
+    std::size_t verified_count() const { return proof_elements_.size(); }
 
 private:
     bool update_seen_ = false;
     bool proofs_started_ = false;
     std::uint32_t width_ = 0;
+    std::uint32_t learning_rate_ = 0;
+    std::string pending_scalar_role_;
+    std::map<std::string, std::uint32_t> scalar_multipliers_;
+    std::string pending_raw_commitment_;
+    std::set<std::string> raw_commitments_;
     std::vector<std::vector<Fr_t>> points_;
     std::map<std::string, std::string> claims_;
     std::map<std::string, std::uint32_t> proof_sizes_;

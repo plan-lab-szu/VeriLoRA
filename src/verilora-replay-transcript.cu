@@ -104,7 +104,8 @@ int main(int argc, char** argv) {
                     throw std::runtime_error("transcript trace has trailing bytes");
                 std::cout << (check_update
                     ? "TRANSCRIPT_UPDATE_ACCEPT openings=" +
-                        std::to_string(opening_verifier.verified_count()) +
+                        std::to_string(opening_verifier.verified_count() +
+                                       update_verifier.verified_count()) +
                         " update=1 "
                     : check_openings
                     ? "TRANSCRIPT_OPENINGS_ACCEPT openings=" +

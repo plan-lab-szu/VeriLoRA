@@ -204,9 +204,18 @@ void OpeningTraceVerifier::finish() const {
         "A", "B", "normalized-input", "low-rank-activation",
         "V-gradient", "dB", "low-rank-gradient", "dA",
         "step-A", "step-B", "A-next", "B-next"};
+    const std::set<std::string> expected_commitments = {
+        "A", "B", "normalized-input", "low-rank-activation",
+        "V-gradient", "dB", "low-rank-gradient", "dA",
+        "step-A", "step-B", "A-next", "B-next",
+        "lr-A-raw", "lr-B-raw"};
+    std::set<std::string> commitment_labels;
+    for (const auto& entry : commitments_)
+        commitment_labels.insert(entry.first);
     if (collecting_commitment_ || opening_active_ ||
         opened_ != expected_labels ||
-        opened_.size() != commitments_.size())
+        (commitment_labels != expected_labels &&
+         commitment_labels != expected_commitments))
         throw std::runtime_error("incomplete opening trace");
 }
 
@@ -219,15 +228,45 @@ void UpdateTraceVerifier::on_challenge(
 
 void UpdateTraceVerifier::on_event(const std::string& tag,
                                     const std::string& value) {
+    if (tag == "commitment.label" &&
+        (value == "lr-A-raw" || value == "lr-B-raw")) {
+        if (update_seen_ || raw_commitments_.count(value) ||
+            !pending_raw_commitment_.empty())
+            throw std::runtime_error("unexpected raw update commitment");
+        pending_raw_commitment_ = value;
+        return;
+    }
+    if (tag == "commitment.row" && !pending_raw_commitment_.empty()) {
+        raw_commitments_.insert(pending_raw_commitment_);
+        pending_raw_commitment_.clear();
+        return;
+    }
+    if (tag == "relation" &&
+        (value == "A-learning-rate/scalar-mul" ||
+         value == "B-learning-rate/scalar-mul")) {
+        pending_scalar_role_ = value.substr(0, 1);
+        return;
+    }
+    if (tag == "scalar-mul.multiplier" && !pending_scalar_role_.empty()) {
+        if (scalar_multipliers_.count(pending_scalar_role_))
+            throw std::runtime_error("duplicate learning rate multiplier");
+        scalar_multipliers_[pending_scalar_role_] = decimal(value, 1U << 20);
+        pending_scalar_role_.clear();
+        return;
+    }
     if (tag == "relation" && value == "sgd-update") {
-        if (update_seen_)
+        if (update_seen_ || !pending_scalar_role_.empty() ||
+            scalar_multipliers_.size() != 2 ||
+            !pending_raw_commitment_.empty() ||
+            raw_commitments_ !=
+                std::set<std::string>{"lr-A-raw", "lr-B-raw"})
             throw std::runtime_error("duplicate update relation");
         update_seen_ = true;
         return;
     }
     if (tag == "relation" && value == "sgd-update-openings") {
-        if (!update_seen_ || proofs_started_ || !width_ ||
-            points_.size() != 2 || claims_.size() != 6)
+        if (!update_seen_ || proofs_started_ || !width_ || !learning_rate_ ||
+            points_.size() != 2 || claims_.size() != 10)
             throw std::runtime_error("unexpected update openings");
         proofs_started_ = true;
         return;
@@ -239,8 +278,18 @@ void UpdateTraceVerifier::on_event(const std::string& tag,
         width_ = decimal(value, 1U << 20);
         return;
     }
+    if (tag == "update.learning-rate-q16") {
+        if (learning_rate_ || !width_ || !points_.empty() ||
+            !claims_.empty() || proofs_started_)
+            throw std::runtime_error("unexpected update learning rate");
+        learning_rate_ = decimal(value, 1U << 20);
+        if (learning_rate_ != 64)
+            throw std::runtime_error("unexpected update learning rate");
+        return;
+    }
     const std::set<std::string> roles = {
-        "A-next", "A-old", "A-step", "B-next", "B-old", "B-step"};
+        "A-next", "A-old", "A-step", "A-raw", "A-gradient",
+        "B-next", "B-old", "B-step", "B-raw", "B-gradient"};
     if (tag.compare(0, 15, "update.opening.") == 0) {
         if (!proofs_started_)
             throw std::runtime_error("update opening before proof section");
@@ -275,12 +324,15 @@ void UpdateTraceVerifier::on_event(const std::string& tag,
 
 void UpdateTraceVerifier::finish(const OpeningTraceVerifier& openings) const {
     const std::set<std::string> roles = {
-        "A-next", "A-old", "A-step", "B-next", "B-old", "B-step"};
+        "A-next", "A-old", "A-step", "A-raw", "A-gradient",
+        "B-next", "B-old", "B-step", "B-raw", "B-gradient"};
     std::set<std::string> claim_roles, size_roles, element_roles;
     for (const auto& entry : claims_) claim_roles.insert(entry.first);
     for (const auto& entry : proof_sizes_) size_roles.insert(entry.first);
     for (const auto& entry : proof_elements_) element_roles.insert(entry.first);
-    if (!update_seen_ || !proofs_started_ || !width_ ||
+    if (!update_seen_ || !proofs_started_ || !width_ || !learning_rate_ ||
+        scalar_multipliers_.at("A") != learning_rate_ ||
+        scalar_multipliers_.at("B") != learning_rate_ ||
         (width_ & (width_ - 1)) != 0 || points_.size() != 2 ||
         points_[0].size() != ceilLog2(width_) ||
         points_[1].size() != ceilLog2(width_) ||
@@ -290,16 +342,23 @@ void UpdateTraceVerifier::finish(const OpeningTraceVerifier& openings) const {
     const Fr_t a_next = parse_fr(claims_.at("A-next"));
     const Fr_t a_old = parse_fr(claims_.at("A-old"));
     const Fr_t a_step = parse_fr(claims_.at("A-step"));
+    const Fr_t a_raw = parse_fr(claims_.at("A-raw"));
+    const Fr_t a_gradient = parse_fr(claims_.at("A-gradient"));
     const Fr_t b_next = parse_fr(claims_.at("B-next"));
     const Fr_t b_old = parse_fr(claims_.at("B-old"));
     const Fr_t b_step = parse_fr(claims_.at("B-step"));
+    const Fr_t b_raw = parse_fr(claims_.at("B-raw"));
+    const Fr_t b_gradient = parse_fr(claims_.at("B-gradient"));
+    const Fr_t rate{learning_rate_, 0, 0, 0, 0, 0, 0, 0};
     const auto equal_fr = [](const Fr_t& left, const Fr_t& right) {
         for (unsigned i = 0; i < 8; ++i)
             if (left.val[i] != right.val[i]) return false;
         return true;
     };
     if (!equal_fr(a_next, a_old - a_step) ||
-        !equal_fr(b_next, b_old - b_step))
+        !equal_fr(b_next, b_old - b_step) ||
+        !equal_fr(a_raw, rate * a_gradient) ||
+        !equal_fr(b_raw, rate * b_gradient))
         throw std::runtime_error("update equality mismatch");
 
     const auto generator = openings.generators().find(width_);
@@ -310,7 +369,9 @@ void UpdateTraceVerifier::finish(const OpeningTraceVerifier& openings) const {
     const std::map<std::string, std::string> commitment_labels = {
         {"A-next", "A-next"}, {"A-old", "A"},
         {"A-step", "step-A"}, {"B-next", "B-next"},
-        {"B-old", "B"}, {"B-step", "step-B"}};
+        {"B-old", "B"}, {"B-step", "step-B"},
+        {"A-raw", "lr-A-raw"}, {"A-gradient", "dA"},
+        {"B-raw", "lr-B-raw"}, {"B-gradient", "dB"}};
     for (const std::string& role : roles) {
         const auto registered = openings.commitments().find(
             commitment_labels.at(role));
