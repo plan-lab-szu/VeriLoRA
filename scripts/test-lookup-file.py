@@ -15,8 +15,8 @@ VERIFIER = ROOT / "build" / "verilora-verify-lookup"
 DIGEST = re.compile(r"transcript_digest=(0x[0-9a-f]{64})")
 
 
-def invoke(executable, directory):
-    return subprocess.run([str(executable), str(directory)], cwd=ROOT,
+def invoke(executable, directory, *arguments):
+    return subprocess.run([str(executable), str(directory), *arguments], cwd=ROOT,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, timeout=120)
 
@@ -33,7 +33,7 @@ filenames = ("rounds.proof", "query.public", "query.proof",
              "multiplicity.public", "multiplicity.proof")
 assert all((first_dir / name).read_bytes() == (second_dir / name).read_bytes()
            for name in filenames)
-accepted = invoke(VERIFIER, first_dir)
+accepted = invoke(VERIFIER, first_dir, "0", "4")
 assert accepted.returncode == 0 and "LOOKUP_FILE_ACCEPT" in accepted.stdout, \
     accepted.stdout
 prover_digest = DIGEST.search(first.stdout)
@@ -43,8 +43,14 @@ assert prover_digest.group(1) == verifier_digest.group(1)
 print("LOOKUP_FILE_ACCEPT", verifier_digest.group(1))
 print("LOOKUP_FILE_DETERMINISM_ACCEPT")
 
+for low, size in (("1", "4"), ("0", "8")):
+    rejected = invoke(VERIFIER, first_dir, low, size)
+    assert rejected.returncode == 2 and "LOOKUP_FILE_REJECT" in rejected.stdout
+    print("LOOKUP_FILE_PUBLIC_RANGE_REJECT", low, size)
+
 rounds_size = len((first_dir / "rounds.proof").read_bytes())
-cases = (("round", "rounds.proof", 24),
+cases = (("range-low", "rounds.proof", 16),
+         ("round", "rounds.proof", 24),
          ("multiplicity-claim", "rounds.proof", rounds_size - 224),
          ("final-claim", "rounds.proof", rounds_size - 192),
          ("terminal", "rounds.proof", rounds_size - 160),
@@ -61,7 +67,7 @@ for label, filename, offset in cases:
     altered = bytearray(target.read_bytes())
     altered[offset] ^= 1
     target.write_bytes(altered)
-    rejected = invoke(VERIFIER, tampered_dir)
+    rejected = invoke(VERIFIER, tampered_dir, "0", "4")
     assert rejected.returncode == 2 and "LOOKUP_FILE_REJECT" in rejected.stdout, \
         (label, rejected.returncode, rejected.stdout)
     print("LOOKUP_FILE_TAMPER_REJECT", label)
@@ -70,6 +76,6 @@ truncated_dir = OUTPUT / "truncated"
 shutil.copytree(first_dir, truncated_dir, dirs_exist_ok=True)
 rounds_path = truncated_dir / "rounds.proof"
 rounds_path.write_bytes(rounds_path.read_bytes()[:-1])
-rejected = invoke(VERIFIER, truncated_dir)
+rejected = invoke(VERIFIER, truncated_dir, "0", "4")
 assert rejected.returncode == 2 and "LOOKUP_FILE_REJECT" in rejected.stdout
 print("LOOKUP_FILE_TRUNCATION_REJECT")

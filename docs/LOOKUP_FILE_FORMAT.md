@@ -8,7 +8,10 @@ multiplicity claim, final claim, and five terminal elements in order
 `A, S, B, T, m`. A field element is eight little-endian 32-bit limbs.
 The reader rejects invalid dimensions, versions, truncation, and trailing
 bytes. Query and table sizes are powers of two, and the table is the public
-contiguous range beginning at the lower bound.
+contiguous range beginning at the lower bound. The verifier takes the expected
+range from its caller (`EXPECTED_LOW EXPECTED_SIZE`) and rejects a proof whose
+embedded range differs. The caller must obtain these parameters from the
+statement it intends to check, rather than from the proof directory.
 
 `query.public`, `inverse-query.public`, and `multiplicity.public` use the
 versioned opening public format. Their matching `.proof` files contain the
@@ -26,6 +29,7 @@ file reading through the verdict.
 
 ```bash
 make ARCH=sm_80 test-lookup-file
+./build/verilora-verify-lookup results/lookup-file/first 0 4
 ```
 
 This exercises one standalone range lookup. The training trace does not yet

@@ -4,7 +4,9 @@
 #include "tlookup.cuh"
 
 #include <chrono>
+#include <cstdint>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -33,18 +35,41 @@ bool check_opening(const Commitment& generators,
                                       proof.claim, proof.elements);
 }
 
+std::int32_t parse_low(const std::string& text) {
+    std::size_t end = 0;
+    const long long value = std::stoll(text, &end, 10);
+    if (end != text.size() ||
+        value < std::numeric_limits<std::int32_t>::min() ||
+        value > std::numeric_limits<std::int32_t>::max())
+        throw std::runtime_error("invalid expected range lower bound");
+    return static_cast<std::int32_t>(value);
+}
+
+std::uint32_t parse_size(const std::string& text) {
+    std::size_t end = 0;
+    const unsigned long long value = std::stoull(text, &end, 10);
+    if (end != text.size() || value > (1U << 16) || value < 2)
+        throw std::runtime_error("invalid expected range size");
+    return static_cast<std::uint32_t>(value);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        std::cerr << "usage: verilora-verify-lookup DIRECTORY\n";
+    if (argc != 4) {
+        std::cerr << "usage: verilora-verify-lookup DIRECTORY EXPECTED_LOW EXPECTED_SIZE\n";
         return 2;
     }
     const auto start = std::chrono::steady_clock::now();
     try {
         const std::string dir = argv[1];
+        const std::int32_t expected_low = parse_low(argv[2]);
+        const std::uint32_t expected_size = parse_size(argv[3]);
         const LookupProofFile rounds =
             read_lookup_proof_file(dir + "/rounds.proof");
+        if (rounds.table_low != expected_low ||
+            rounds.table_size != expected_size)
+            throw std::runtime_error("lookup public range mismatch");
         const OpeningPublicFile query =
             read_opening_public_file(dir + "/query.public");
         const OpeningPublicFile inverse =
