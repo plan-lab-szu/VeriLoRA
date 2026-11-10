@@ -61,10 +61,11 @@ private:
     bool proofs_started_ = false;
     std::uint32_t width_ = 0;
     std::uint32_t learning_rate_ = 0;
+    std::uint32_t rescale_factor_ = 0;
     std::string pending_scalar_role_;
     std::map<std::string, std::uint32_t> scalar_multipliers_;
-    std::string pending_raw_commitment_;
-    std::set<std::string> raw_commitments_;
+    std::string pending_update_commitment_;
+    std::set<std::string> update_commitments_;
     std::vector<std::vector<Fr_t>> points_;
     std::map<std::string, std::string> claims_;
     std::map<std::string, std::uint32_t> proof_sizes_;

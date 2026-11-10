@@ -15,12 +15,14 @@ matrix, lookup, rescaling or other training relations.
 
 With `--check-update`, it performs those twelve checks and also checks the SGD
 update at two transcript-derived points. For each LoRA matrix it verifies
-openings of the old parameter, update step, new parameter, gradient and raw
-learning-rate product against their recorded commitments. It checks
-`new = old - step` and `raw = learning_rate * gradient` in the field. These
-ten additional openings are recorded after the existing twelve. It does not
-establish that `step = rescale(raw)`, and it remains subject to the commitment
-binding limitation below.
+openings of the old parameter, update step, new parameter, gradient, raw
+learning-rate product and rescaling remainder against their recorded
+commitments. It checks `new = old - step`, `raw = learning_rate * gradient`
+and `raw = 65536 * step + remainder` in the field. These twelve additional
+openings are recorded after the existing twelve. The replayer does not check
+that the remainder lies in the rounding interval, so it does not establish
+the full `step = rescale(raw)` relation. The commitment binding limitation
+below also applies.
 
 The binary format starts with six ASCII bytes `VLTRCE`, version byte `1`, a
 zero byte and a 64-byte lowercase hexadecimal initial transcript state. Each

@@ -1540,11 +1540,15 @@ int run(uint batch, uint seq, const std::string& trace_path) {
     prove_scalar_mul(lr_a_raw, da, LR_Q, "A-learning-rate");
     metrics.update_proof += elapsed(start);
     FrTensor step_a = rs(lr_a_raw);
+    FrTensor rem_a(*rs.rem_tensor_ptr);
     start = Clock::now();
     G1TensorJacobian com_step_a = gen_grad.commit_rows(
         step_a, 1, RANK * D);
+    G1TensorJacobian com_rem_a = gen_grad.commit_rows(
+        rem_a, 1, RANK * D);
     if (commitment_tamper_is("step-a")) tamper_commitment(com_step_a);
     absorb_commitment("step-A", com_step_a);
+    absorb_commitment("remainder-A", com_rem_a);
     metrics.commitment += elapsed(start);
     start = Clock::now();
     rs.prove(lr_a_raw, step_a);
@@ -1560,11 +1564,15 @@ int run(uint batch, uint seq, const std::string& trace_path) {
     prove_scalar_mul(lr_b_raw, db, LR_Q, "B-learning-rate");
     metrics.update_proof += elapsed(start);
     FrTensor step_b = rs(lr_b_raw);
+    FrTensor rem_b(*rs.rem_tensor_ptr);
     start = Clock::now();
     G1TensorJacobian com_step_b = gen_grad.commit_rows(
         step_b, 1, RANK * D);
+    G1TensorJacobian com_rem_b = gen_grad.commit_rows(
+        rem_b, 1, RANK * D);
     if (commitment_tamper_is("step-b")) tamper_commitment(com_step_b);
     absorb_commitment("step-B", com_step_b);
+    absorb_commitment("remainder-B", com_rem_b);
     metrics.commitment += elapsed(start);
     start = Clock::now();
     rs.prove(lr_b_raw, step_b);
@@ -1588,6 +1596,7 @@ int run(uint batch, uint seq, const std::string& trace_path) {
     proof_transcript_absorb("relation", "sgd-update");
     proof_transcript_absorb_uint("update.width", wa.size);
     proof_transcript_absorb_uint("update.learning-rate-q16", LR_Q);
+    proof_transcript_absorb_uint("update.rescale-factor", Q);
     const auto ua = random_vec(ceilLog2(wa.size));
     const auto ub = random_vec(ceilLog2(wb.size));
     start = Clock::now();
@@ -1596,21 +1605,25 @@ int run(uint batch, uint seq, const std::string& trace_path) {
     const Fr_t step_a_claim = step_a(ua);
     const Fr_t raw_a_claim = lr_a_raw(ua);
     const Fr_t gradient_a_claim = da(ua);
+    const Fr_t remainder_a_claim = rem_a(ua);
     const Fr_t next_b_claim = wb_next(ub);
     const Fr_t old_b_claim = wb(ub);
     const Fr_t step_b_claim = step_b(ub);
     const Fr_t raw_b_claim = lr_b_raw(ub);
     const Fr_t gradient_b_claim = db(ub);
+    const Fr_t remainder_b_claim = rem_b(ub);
     proof_transcript_absorb_fr("update.A-next-claim", next_a_claim);
     proof_transcript_absorb_fr("update.A-old-claim", old_a_claim);
     proof_transcript_absorb_fr("update.A-step-claim", step_a_claim);
     proof_transcript_absorb_fr("update.A-raw-claim", raw_a_claim);
     proof_transcript_absorb_fr("update.A-gradient-claim", gradient_a_claim);
+    proof_transcript_absorb_fr("update.A-remainder-claim", remainder_a_claim);
     proof_transcript_absorb_fr("update.B-next-claim", next_b_claim);
     proof_transcript_absorb_fr("update.B-old-claim", old_b_claim);
     proof_transcript_absorb_fr("update.B-step-claim", step_b_claim);
     proof_transcript_absorb_fr("update.B-raw-claim", raw_b_claim);
     proof_transcript_absorb_fr("update.B-gradient-claim", gradient_b_claim);
+    proof_transcript_absorb_fr("update.B-remainder-claim", remainder_b_claim);
     ImmediateVerifyTimer update_timer;
     require_equal(next_a_claim, old_a_claim - step_a_claim, "A-update");
     require_equal(next_b_claim, old_b_claim - step_b_claim, "B-update");
@@ -1619,7 +1632,12 @@ int run(uint batch, uint seq, const std::string& trace_path) {
                   "A-learning-rate");
     require_equal(raw_b_claim, lr_field * gradient_b_claim,
                   "B-learning-rate");
-    update_timer.stop(4);
+    const Fr_t scale_field{Q, 0, 0, 0, 0, 0, 0, 0};
+    require_equal(raw_a_claim, scale_field * step_a_claim +
+                  remainder_a_claim, "A-rescale");
+    require_equal(raw_b_claim, scale_field * step_b_claim +
+                  remainder_b_claim, "B-rescale");
+    update_timer.stop(6);
     metrics.update_proof += elapsed(start);
     metrics.update = elapsed(update_start);
     capture_immediate_verify(verify_cursor, metrics.update_verify,
@@ -1661,6 +1679,8 @@ int run(uint batch, uint seq, const std::string& trace_path) {
                                raw_a_claim, "A-raw");
     prove_update_claim_opening(gen_grad, da, *com_da, ua,
                                gradient_a_claim, "A-gradient");
+    prove_update_claim_opening(gen_grad, rem_a, com_rem_a, ua,
+                               remainder_a_claim, "A-remainder");
     prove_update_claim_opening(gen_grad, wb_next, com_b_next, ub,
                                next_b_claim, "B-next");
     prove_update_claim_opening(gen_grad, wb, com_b, ub,
@@ -1671,6 +1691,8 @@ int run(uint batch, uint seq, const std::string& trace_path) {
                                raw_b_claim, "B-raw");
     prove_update_claim_opening(gen_grad, db, *com_db, ub,
                                gradient_b_claim, "B-gradient");
+    prove_update_claim_opening(gen_grad, rem_b, com_rem_b, ub,
+                               remainder_b_claim, "B-remainder");
     metrics.opening = elapsed(start);
     capture_immediate_verify(verify_cursor, metrics.opening_verify,
                              metrics.opening_verify_checks);
@@ -1724,7 +1746,7 @@ int run(uint batch, uint seq, const std::string& trace_path) {
                       ? model_digest : "unspecified")
               << " optimizer=sgd"
               << " learning_rate_q16=" << LR_Q
-              << " commitment_openings_verified=22"
+              << " commitment_openings_verified=24"
               << " challenge_source=sha256-fiat-shamir"
               << " verification_mode=immediate-verify"
               << " independent_verifier=false"

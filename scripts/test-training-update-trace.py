@@ -41,11 +41,11 @@ if len(sys.argv) != 2:
 source = pathlib.Path(sys.argv[1])
 control = invoke(source, "--check-update")
 assert control.returncode == 0 and \
-    "TRANSCRIPT_UPDATE_ACCEPT openings=22 update=1" in control.stdout, \
+    "TRANSCRIPT_UPDATE_ACCEPT openings=24 update=1" in control.stdout, \
     control.stdout
 print("TRAINING_UPDATE_ACCEPT")
 
-for role in ("B-step", "B-gradient"):
+for role in ("B-step", "B-gradient", "B-remainder"):
     data = bytearray(source.read_bytes())
     last_element = None
     for tag, start, end in records(data):
