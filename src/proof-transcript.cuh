@@ -15,6 +15,8 @@ struct ProofTranscript {
     std::string state_hex;
 
     ProofTranscript();
+    void start_trace(const std::string& path);
+    void finish_trace();
     void absorb(const std::string& tag, const std::string& value);
     void absorb_uint(const std::string& tag, uint value);
     void absorb_fr(const std::string& tag, const Fr_t& value);

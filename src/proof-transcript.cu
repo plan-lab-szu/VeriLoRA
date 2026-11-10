@@ -4,12 +4,15 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <fstream>
 #include <sstream>
 #include <stdexcept>
 
 namespace {
 
 ProofTranscript* active_transcript = nullptr;
+ProofTranscript* trace_owner = nullptr;
+std::ofstream trace_file;
 std::uint64_t challenge_counter = 0;
 
 std::string sha256_hex(const std::string& input) {
@@ -94,9 +97,50 @@ ProofTranscript::ProofTranscript()
     if (root && *root) absorb("verilora.fs_root", std::string(root));
 }
 
+void ProofTranscript::start_trace(const std::string& path) {
+    if (trace_owner || path.empty())
+        throw std::runtime_error("invalid transcript trace path");
+    trace_file.open(path, std::ios::binary | std::ios::trunc);
+    if (!trace_file)
+        throw std::runtime_error("transcript trace could not be created");
+    const unsigned char magic[8] = {'V', 'L', 'T', 'R', 'C', 'E', 1, 0};
+    trace_file.write(reinterpret_cast<const char*>(magic), sizeof(magic));
+    trace_file.write(state_hex.data(), state_hex.size());
+    if (!trace_file)
+        throw std::runtime_error("transcript trace header write failed");
+    trace_owner = this;
+}
+
+void ProofTranscript::finish_trace() {
+    if (!trace_owner) return;
+    if (trace_owner != this)
+        throw std::runtime_error("different transcript owns trace");
+    trace_file.put(static_cast<char>(255));
+    trace_file.write(state_hex.data(), state_hex.size());
+    trace_file.close();
+    trace_owner = nullptr;
+    if (!trace_file)
+        throw std::runtime_error("transcript trace footer write failed");
+}
+
 void ProofTranscript::absorb(const std::string& tag,
                              const std::string& value) {
     state_hex = sha256_hex(state_hex + "|absorb|" + tag + "|" + value);
+    if (trace_owner == this) {
+        if (tag.size() > 1024 || value.size() > (1U << 20))
+            throw std::runtime_error("transcript trace event too large");
+        trace_file.put(static_cast<char>(1));
+        const std::uint32_t lengths[2] = {
+            static_cast<std::uint32_t>(tag.size()),
+            static_cast<std::uint32_t>(value.size())};
+        for (std::uint32_t length : lengths)
+            for (unsigned i = 0; i < 4; ++i)
+                trace_file.put(static_cast<char>(length >> (8 * i)));
+        trace_file.write(tag.data(), tag.size());
+        trace_file.write(value.data(), value.size());
+        if (!trace_file)
+            throw std::runtime_error("transcript trace event write failed");
+    }
 }
 
 void ProofTranscript::absorb_uint(const std::string& tag, uint value) {

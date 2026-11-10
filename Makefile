@@ -20,6 +20,9 @@ LINEAR_FIXTURE_TARGET := $(BUILD_DIR)/write-linear-fixture
 HADAMARD_VERIFY_TARGET := $(BUILD_DIR)/verilora-verify-hadamard
 HADAMARD_FIXTURE_TARGET := $(BUILD_DIR)/write-hadamard-fixture
 HADAMARD_FILE_OBJ := $(BUILD_DIR)/hadamard-file.o
+TRACE_REPLAY_TARGET := $(BUILD_DIR)/verilora-replay-transcript
+TRACE_FIXTURE_TARGET := $(BUILD_DIR)/write-transcript-trace
+OPENING_TRACE_OBJ := $(BUILD_DIR)/opening-trace.o
 .DEFAULT_GOAL := all
 
 COMMON_NAMES := bls12-381 ioutils commitment fr-tensor g1-tensor proof \
@@ -69,6 +72,12 @@ $(HADAMARD_VERIFY_TARGET): src/verilora-verify-hadamard.cu $(HADAMARD_FILE_OBJ) 
 $(HADAMARD_FIXTURE_TARGET): scripts/write-hadamard-fixture.cu $(HADAMARD_FILE_OBJ) $(OPENING_FILE_OBJ) $(COMMON_OBJS)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
 
+$(TRACE_REPLAY_TARGET): src/verilora-replay-transcript.cu $(OPENING_TRACE_OBJ) $(COMMON_OBJS)
+	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
+
+$(TRACE_FIXTURE_TARGET): scripts/write-transcript-trace.cu $(COMMON_OBJS)
+	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
+
 $(BUILD_DIR)/%.o: src/%.cu
 	@mkdir -p $(BUILD_DIR)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) -dc $< -o $@
@@ -103,6 +112,14 @@ test-linear-file: $(LINEAR_VERIFY_TARGET) $(LINEAR_FIXTURE_TARGET)
 .PHONY: test-hadamard-file
 test-hadamard-file: $(HADAMARD_VERIFY_TARGET) $(HADAMARD_FIXTURE_TARGET)
 	python3 scripts/test-hadamard-file.py
+
+.PHONY: test-transcript-trace
+test-transcript-trace: $(TRACE_REPLAY_TARGET) $(TRACE_FIXTURE_TARGET)
+	python3 scripts/test-transcript-trace.py
+
+.PHONY: test-training-openings
+test-training-openings: $(TRACE_REPLAY_TARGET)
+	python3 scripts/test-training-opening-trace.py results/training-b1.trace
 
 check:
 	scripts/check-release.sh

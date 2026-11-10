@@ -21,6 +21,7 @@
 |---|---|
 | 单层前向、反向和 SGD 更新 | 进程内实现 |
 | Fiat–Shamir 消息绑定 | 部分实现；关系张量摘要、轮消息与求值已吸收，独立可检查的承诺仍未覆盖所有张量 |
+| Transcript 记录 | 可选导出与跨进程重放；可独立检查现有 12 个打开，记录不是整步训练证明 |
 | 独立 verifier 与 proof 序列化 | 多线性打开、线性相等与 Hadamard 关系可跨进程验证；完整训练步未实现 |
 | 计算绑定承诺 | 未实现独立生成器的安全设置 |
 | 零知识 | 未实现 |
@@ -53,6 +54,16 @@ VERILORA_ZK_TRAINING_ACCEPT
 ```bash
 ./build/verilora-zk-training 2 64
 ```
+
+可选导出 transcript 记录供独立进程重放（这不是完整 proof）：
+
+```bash
+./build/verilora-zk-training 1 64 --trace results/training-b1.trace
+./build/verilora-replay-transcript results/training-b1.trace
+./build/verilora-replay-transcript results/training-b1.trace --check-openings
+```
+
+格式和验证边界见 [docs/TRANSCRIPT_TRACE_FORMAT.md](docs/TRANSCRIPT_TRACE_FORMAT.md)。
 
 ## 静态发布检查
 

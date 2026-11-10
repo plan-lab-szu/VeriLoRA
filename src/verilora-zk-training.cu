@@ -1075,7 +1075,7 @@ FrTensor hadamard_rescaled(const FrTensor& a, const FrTensor& b,
     return out;
 }
 
-int run(uint batch, uint seq) {
+int run(uint batch, uint seq, const std::string& trace_path) {
     if ((batch != 1 && batch != 2) || seq != 64)
         throw std::runtime_error("supported configurations are B=1/2, S=64");
     const uint tokens = batch * seq;
@@ -1087,6 +1087,7 @@ int run(uint batch, uint seq) {
         real_weights ? std::string(q16_weight_dir_env) : std::string();
     Metrics metrics;
     ProofTranscript transcript;
+    if (!trace_path.empty()) transcript.start_trace(trace_path);
     transcript.absorb("program", "verilora-zk-training");
     transcript.absorb_uint("batch", batch);
     transcript.absorb_uint("seq", seq);
@@ -1612,6 +1613,7 @@ int run(uint batch, uint seq) {
     transcript.absorb_uint("summary.verify-checks",
                            immediate_verify_stats().checks);
     const std::string transcript_digest = transcript.digest_hex();
+    transcript.finish_trace();
     const double total = elapsed(total_start);
     std::cout << std::fixed << std::setprecision(6)
               << "VERILORA_ZK_TRAINING_ACCEPT"
@@ -1658,6 +1660,8 @@ int run(uint batch, uint seq) {
               << " verification_mode=immediate-verify"
               << " independent_verifier=false"
               << " proof_serialized=false"
+              << " transcript_trace_serialized="
+              << (trace_path.empty() ? "false" : "true")
               << " transcript_digest=" << transcript_digest
               << " peak_gpu_mib=" << (metrics.peak_gpu / 1048576.0)
               << std::endl;
@@ -1669,11 +1673,13 @@ int run(uint batch, uint seq) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 3)
+        if (argc != 3 &&
+            !(argc == 5 && std::string(argv[3]) == "--trace"))
             throw std::runtime_error(
-                "usage: verilora-zk-training BATCH SEQ");
+                "usage: verilora-zk-training BATCH SEQ [--trace PATH]");
         return run(static_cast<uint>(std::stoul(argv[1])),
-                   static_cast<uint>(std::stoul(argv[2])));
+                   static_cast<uint>(std::stoul(argv[2])),
+                   argc == 5 ? std::string(argv[4]) : std::string());
     } catch (const std::exception& error) {
         std::cerr << "VERILORA_ZK_TRAINING_REJECT " << error.what()
                   << std::endl;
