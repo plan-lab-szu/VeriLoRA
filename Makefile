@@ -12,6 +12,9 @@ GUARD_TARGET := $(BUILD_DIR)/test-random-vec-guard
 BINDING_TARGET := $(BUILD_DIR)/test-transcript-binding
 FORGERY_TARGET := $(BUILD_DIR)/test-sumcheck-forgery
 TENSOR_BINDING_TARGET := $(BUILD_DIR)/test-tensor-binding
+OPENING_VERIFY_TARGET := $(BUILD_DIR)/verilora-verify-opening
+OPENING_FIXTURE_TARGET := $(BUILD_DIR)/write-opening-fixture
+OPENING_FILE_OBJ := $(BUILD_DIR)/opening-file.o
 .DEFAULT_GOAL := all
 
 COMMON_NAMES := bls12-381 ioutils commitment fr-tensor g1-tensor proof \
@@ -43,6 +46,12 @@ $(FORGERY_TARGET): scripts/test-sumcheck-forgery.cu $(COMMON_OBJS)
 $(TENSOR_BINDING_TARGET): scripts/test-tensor-binding.cu $(COMMON_OBJS)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
 
+$(OPENING_VERIFY_TARGET): src/verilora-verify-opening.cu $(OPENING_FILE_OBJ) $(COMMON_OBJS)
+	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
+
+$(OPENING_FIXTURE_TARGET): scripts/write-opening-fixture.cu $(OPENING_FILE_OBJ) $(COMMON_OBJS)
+	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
+
 $(BUILD_DIR)/%.o: src/%.cu
 	@mkdir -p $(BUILD_DIR)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) -dc $< -o $@
@@ -65,6 +74,10 @@ test-fs-forgery: $(FORGERY_TARGET)
 .PHONY: test-fs-tensor-binding
 test-fs-tensor-binding: $(TENSOR_BINDING_TARGET)
 	$(TENSOR_BINDING_TARGET)
+
+.PHONY: test-opening-file
+test-opening-file: $(OPENING_VERIFY_TARGET) $(OPENING_FIXTURE_TARGET)
+	python3 scripts/test-opening-file.py
 
 check:
 	scripts/check-release.sh
