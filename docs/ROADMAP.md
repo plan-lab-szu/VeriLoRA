@@ -11,7 +11,7 @@ performance work comes afterwards.
 | Single transformer layer (RMSNorm, attention with RoPE and causal softmax, SwiGLU), forward and backward | implemented; only layer 0 or synthetic weights of LLaMA-7B shape |
 | LoRA `dA`/`dB`, SGD update with fixed-point rescaling | implemented |
 | Fiat-Shamir transcript | **partial**: relation tensor digests, round polynomials, claims and current commitments are absorbed before their challenges; many tensors still lack independently checkable commitments (WP1) |
-| Independent verifier | **partial**: standalone multilinear opening, linear equality and Hadamard relations verify from versioned files across processes; the training step still checks its own witnesses |
+| Independent verifier | **partial**: standalone multilinear opening, linear equality and Hadamard relations verify from versioned files across processes; the training step still checks its own witnesses (see `WP2_INTEGRATION.md`) |
 | Multiple layers | **missing** |
 | Zero-knowledge | **missing**: commitments have no blinding factor, sumchecks have no mask |
 | Tamper tests | 6 cases, all rejected; they alter prover-side values, not proof bytes |
