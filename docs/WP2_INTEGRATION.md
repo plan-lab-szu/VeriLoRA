@@ -15,6 +15,9 @@ in-process SHA-256 tensor digests. A verifier cannot use those digests to
 check the claimed multilinear evaluations without receiving a commitment
 opening or the tensor itself. The latter would violate the verifier's
 public-data-only rule.
+Lookup terminal scalars now enter the trace and satisfy an in-process
+scalar-only terminal check. Their query and multiplicity values still lack
+independently checkable openings.
 
 ## Required training proof structure
 

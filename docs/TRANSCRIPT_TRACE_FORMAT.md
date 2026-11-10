@@ -12,6 +12,8 @@ generator vectors from their recorded transcript challenges, matches each of
 the twelve opening commitments to its earlier commitment record, derives each
 opening point and checks its opening equation. It still does not verify the
 matrix, lookup, rescaling or other training relations.
+Lookup terminal scalars are recorded and checked inside the training process;
+the replayer does not yet bind them to query and multiplicity commitments.
 
 With `--check-update`, it performs those twelve checks and also checks the SGD
 update at two transcript-derived points. For each LoRA matrix it verifies

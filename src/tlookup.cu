@@ -3,6 +3,16 @@
 #include "verify-timing.cuh"
 #include "proof.cuh"
 
+bool verify_lookup_terminal(
+    const Fr_t& claim, const Fr_t& a, const Fr_t& s,
+    const Fr_t& b, const Fr_t& t, const Fr_t& m,
+    const Fr_t& alpha, const Fr_t& beta,
+    const Fr_t& inverse_size_ratio, const Fr_t& alpha_square) {
+    return claim == alpha * a * (s + beta) +
+        inverse_size_ratio * alpha_square * b * (t + beta) +
+        a - inverse_size_ratio * m * b;
+}
+
 // Some utils
 
 
@@ -317,7 +327,23 @@ Fr_t tLookup_phase2(const Fr_t& claim, const FrTensor& A, const FrTensor& S, con
     const Fr_t& alpha_, const Fr_t& beta, const Fr_t& inv_size_ratio, const Fr_t& alpha_sq, const vector<Fr_t>& u, vector<Fr_t> v2,
     vector<Polynomial>& proof)
 {
-    if (!v2.size()) return claim;
+    if (!v2.size()) {
+        if (A.size != 1 || S.size != 1 || B.size != 1 ||
+            T.size != 1 || m.size != 1 || !u.empty())
+            throw std::runtime_error("lookup terminal shape mismatch");
+        const Fr_t a = A(0), s = S(0), b = B(0), t = T(0), count = m(0);
+        proof_transcript_absorb_fr("lookup.terminal-A", a);
+        proof_transcript_absorb_fr("lookup.terminal-S", s);
+        proof_transcript_absorb_fr("lookup.terminal-B", b);
+        proof_transcript_absorb_fr("lookup.terminal-T", t);
+        proof_transcript_absorb_fr("lookup.terminal-m", count);
+        ImmediateVerifyTimer terminal_timer;
+        if (!verify_lookup_terminal(claim, a, s, b, t, count, alpha_, beta,
+                                    inv_size_ratio, alpha_sq))
+            throw std::runtime_error("lookup terminal claim mismatch");
+        terminal_timer.stop();
+        return claim;
+    }
     auto p = tLookup_phase2_step_poly(A, S, B, T, m, alpha_, beta, inv_size_ratio, alpha_sq, u);
     proof.push_back(p);
     proof_transcript_absorb_poly("lookup.phase2.round", p);

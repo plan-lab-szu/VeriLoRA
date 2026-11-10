@@ -21,6 +21,13 @@ class tLookup
      const vector<Fr_t>& u, const vector<Fr_t>& v, vector<Polynomial>& proof);
 };
 
+// Checks the terminal polynomial identity using only scalar proof messages.
+bool verify_lookup_terminal(
+    const Fr_t& claim, const Fr_t& a, const Fr_t& s,
+    const Fr_t& b, const Fr_t& t, const Fr_t& m,
+    const Fr_t& alpha, const Fr_t& beta,
+    const Fr_t& inverse_size_ratio, const Fr_t& alpha_square);
+
 class tLookupRange: public tLookup
 {
     public:

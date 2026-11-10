@@ -114,7 +114,7 @@ VERILORA_MODEL_DIGEST=<64-hex-digest> \
 
 当前 transcript 在矩阵、Hadamard、线性、加法、转置、RoPE 等关系的首个挑战前
 吸收相关张量的 SHA-256 摘要；还吸收矩阵与 Hadamard sumcheck 的轮多项式及终值、lookup 的
-查询/输出摘要、multiplicity、轮多项式和终值、rescale 的商余摘要与随机点求值、
+查询/输出摘要、multiplicity、轮多项式和终点标量、rescale 的商余摘要与随机点求值、
 线性/加法/转置/RoPE/更新随机点求值，以及现有 16 个曲线承诺和 24 份打开证明。
 这些曲线承诺在对应张量的关系挑战前吸收。基础权重与其余中间张量
 仅有进程内计算的摘要，尚无可供独立 verifier 检查的前置曲线承诺；因此

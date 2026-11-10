@@ -48,6 +48,8 @@ Transcript 已吸收轮多项式、lookup 消息、rescale 商余、随机点求
 独立重放器可检查这些打开、SGD 的 `next = old - step`、
 `raw = learning_rate * gradient` 和 `raw = 65536 * step + remainder` 等式。
 余数范围仍未独立验证，因此不能声称已验证完整重缩放关系。
+Lookup 终点的五个标量已写入 transcript，并由只读取标量的函数检查终点等式；
+独立重放器仍未把这些标量与查询、multiplicity 的承诺打开绑定。
 矩阵、Hadamard、线性、加法、转置、RoPE 关系的张量 SHA-256 摘要也在首个
 挑战之前吸收。基础权重和其余中间张量尚未具备独立可检查的前置曲线承诺；
 这些进程内摘要不构成独立 verifier 的证明输入。
