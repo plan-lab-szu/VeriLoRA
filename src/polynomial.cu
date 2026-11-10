@@ -319,6 +319,14 @@ int Polynomial::getDegree() const {
     return degree_;
 }
 
+vector<Fr_t> Polynomial::coefficients() const {
+    vector<Fr_t> out(degree_ + 1);
+    if (cudaMemcpy(out.data(), coefficients_, out.size() * sizeof(Fr_t),
+                   cudaMemcpyDeviceToHost) != cudaSuccess)
+        throw std::runtime_error("polynomial coefficient copy failed");
+    return out;
+}
+
 void Polynomial::setCoefficients(int degree, Fr_t* coefficients){
     if (coefficients_ != nullptr) {
         cudaFree(coefficients_);

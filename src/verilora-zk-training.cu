@@ -246,6 +246,10 @@ void prove_commitment_opening(const Commitment& generators,
     std::vector<G1Jacobian_t> proof;
     const auto opened = prove_multilinear_opening(
         generators, tensor, commitment, point, proof);
+    proof_transcript_absorb_fr("opening.claim", opened);
+    proof_transcript_absorb_uint("opening.proof-size", proof.size());
+    for (const G1Jacobian_t& element : proof)
+        proof_transcript_absorb_g1("opening.proof-element", element);
     const auto expected = tensor.multi_dim_me({ur, uc}, {rows, cols});
     require_equal(opened, expected, tag);
     ImmediateVerifyTimer timer;
@@ -843,12 +847,14 @@ SoftmaxResult causal_softmax(const FrTensor& score, uint seq,
                  seq, seq, 1, metrics, "softmax/max-one-per-row");
     zkrel_prove_linear_equal(selector_rows, constant_tensor(seq, 1),
         metrics.nonlinear_stats, "softmax/max-one-per-row-value");
+    proof_transcript_absorb_tensor("softmax.lookup-multiplicity",
+                                   mapped_pair.second);
     const auto challenges = random_vec(3);
     std::vector<Polynomial> lookup_proof;
     exp_lookup.prove(out.shifted, out.mapped, mapped_pair.second,
                      challenges[0], challenges[1], challenges[2],
                      random_vec(ceilLog2(out.shifted.size)),
-                     random_vec(ceilLog2(out.shifted.size)), lookup_proof);
+                     std::vector<Fr_t>(ceilLog2(out.shifted.size)), lookup_proof);
     zkrel_prove_hadamard(out.exp_values, out.mapped, out.mask,
         metrics.nonlinear_stats, "softmax/exp-mask");
 
@@ -980,12 +986,14 @@ FrTensor lookup_map(tLookupRangeMapping& lookup, const FrTensor& input,
     auto result = lookup_with_context(lookup, input, tag + "/lookup");
     witness += elapsed(start);
     start = Clock::now();
+    proof_transcript_absorb_tensor(tag + "/lookup-multiplicity",
+                                   result.second);
     const auto challenges = random_vec(3);
     std::vector<Polynomial> polys;
     lookup.prove(input, result.first, result.second,
                  challenges[0], challenges[1], challenges[2],
                  random_vec(ceilLog2(input.size)),
-                 random_vec(ceilLog2(input.size)), polys);
+                 std::vector<Fr_t>(ceilLog2(input.size)), polys);
     proof += elapsed(start);
     (void)tag;
     return result.first;

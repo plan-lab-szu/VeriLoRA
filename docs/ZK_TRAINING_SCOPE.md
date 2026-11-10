@@ -23,7 +23,7 @@
 | C2 | 注意力、RMSNorm、RoPE、Softmax、SwiGLU 的前向关系一致 | 同一主程序的 forward 段 | 矩阵/Hadamard Sumcheck、Lookup、Rescale、MLE |
 | C3 | 反向传播产生与前向图一致的 `dA/dB` | 同一主程序的 backward 段 | 矩阵/Hadamard Sumcheck、Lookup、Rescale、MLE |
 | C4 | SGD 更新满足 `A_next=A-rescale(lr*dA)` 与 `B_next=B-rescale(lr*dB)` | 同一主程序的 update 段 | 标量乘法检查、Rescale 商余证明、随机点 MLE |
-| C5 | 参数、梯度、更新步、新参数和低秩 witness 绑定到承诺 | 同一主程序的 commitment/opening 段 | multilinear commitment opening |
+| C5 | 参数、梯度、更新步、新参数和低秩 witness 的当前承诺及打开关系（生成器尚不具计算绑定保证） | 同一主程序的 commitment/opening 段 | multilinear commitment opening |
 
 ## 文件职责
 
@@ -35,6 +35,9 @@
 - `src/commitment.*`、`src/multilinear-opening.*`：张量承诺与多线性打开。
 - `src/proof-transcript.*`：Fiat–Shamir transcript。
 - `src/verify-timing.*`：进程内 verifier 判定计时。
+
+当前承诺生成器可由公开标量重现，生成器之间的离散对数关系可知；
+因此现有承诺不能作为独立生成器的计算绑定承诺来主张安全性。
 
 ## 明确不在本目录中的组件
 

@@ -60,9 +60,9 @@ class zkFCStacked {
 // TODO: move this to somewhere else
 // KERNEL void float_to_Fr_kernel(float* fs, Fr_t* frs, uint fs_num_window, uint frs_num_window, uint fs_window_size, uint frs_window_size);
 
-Fr_t zkip(const Fr_t& claim, const FrTensor& a, const FrTensor& b, const vector<Fr_t>& u, vector<Polynomial>& proof);
+Fr_t zkip(const Fr_t& claim, const FrTensor& a, const FrTensor& b, vector<Fr_t>& u, vector<Polynomial>& proof);
 
-Fr_t zkip_stacked(const Fr_t& claim, const FrTensor& A, const FrTensor& B, const vector<Fr_t>& uN, const vector<Fr_t>& uD, const vector<Fr_t> vN, uint N, uint D, vector<Polynomial>& proof);
+Fr_t zkip_stacked(const Fr_t& claim, const FrTensor& A, const FrTensor& B, const vector<Fr_t>& uN, vector<Fr_t>& uD, vector<Fr_t>& vN, uint N, uint D, vector<Polynomial>& proof);
 
 
 #endif  // ZKFC_CUH

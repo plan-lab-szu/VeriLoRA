@@ -1,9 +1,12 @@
 #include "commitment.cuh"
+#include "proof-transcript.cuh"
 
 Commitment Commitment::random(uint size)
 {
     Commitment out(size, G1Jacobian_generator);
-    out *= FrTensor::random(size);
+    const std::vector<Fr_t> scalars =
+        proof_transcript_challenge_vec("commitment.public-generators", size);
+    out *= FrTensor(size, scalars.data());
     return out; 
 }
 

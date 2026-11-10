@@ -1,5 +1,8 @@
 #include "zkfc.cuh"
+#include "proof-transcript.cuh"
 #include "verify-timing.cuh"
+
+#include <cstdlib>
 
 
 
@@ -64,7 +67,6 @@ vector<Claim> zkFC::prove(const FrTensor& X, const FrTensor& Y) const
     if (has_bias) throw std::runtime_error("Cleaned-up version not implemented for zkFC with bias. Use zkFCStacked instead.");
     uint batchSize = X.size / inputSize;
     auto u_batch = random_vec(ceilLog2(batchSize));
-    auto u_input = random_vec(ceilLog2(inputSize));
     auto u_output = random_vec(ceilLog2(outputSize));
 
     
@@ -72,14 +74,19 @@ vector<Claim> zkFC::prove(const FrTensor& X, const FrTensor& Y) const
     ImmediateVerifyTimer output_claim_timer;
     auto claim = Y.multi_dim_me({u_batch, u_output}, {batchSize, outputSize});
     output_claim_timer.stop();
+    proof_transcript_absorb_fr("matmul.output-claim", claim);
+    vector<Fr_t> u_input(ceilLog2(inputSize));
 
     auto X_reduced = X.partial_me(u_batch, batchSize, inputSize);
     auto W_reduced = weights.partial_me(u_output, outputSize, 1); // Y_reduced: num * inputSize
     vector<Polynomial> proof;
     auto final_claim = zkip(claim, X_reduced, W_reduced, u_input, proof);
+    proof_transcript_absorb_fr("matmul.final-claim", final_claim);
     ImmediateVerifyTimer terminal_timer;
     auto claim_X = X.multi_dim_me({u_batch, u_input}, {batchSize, inputSize});
     auto claim_W = weights.multi_dim_me({u_input, u_output}, {inputSize, outputSize});
+    proof_transcript_absorb_fr("matmul.input-claim", claim_X);
+    proof_transcript_absorb_fr("matmul.weight-claim", claim_W);
     if (claim_X * claim_W != final_claim) {
         throw std::runtime_error("Claim does not match");
     }
@@ -142,19 +149,38 @@ Polynomial zkip_step_poly(const FrTensor& a, const FrTensor& b, const Fr_t& u)
     
 }
 
-Fr_t zkip(const Fr_t& claim, const FrTensor& a, const FrTensor& b, const vector<Fr_t>& u, vector<Polynomial>& proof)
+namespace {
+Fr_t zkip_round(const Fr_t& claim, const FrTensor& a, const FrTensor& b,
+                vector<Fr_t>& u, uint remaining, vector<Polynomial>& proof)
 {
-    if (!u.size()) return claim;
-    auto p = zkip_step_poly(a, b, u.back());
+    if (!remaining) return claim;
+    auto p = zkip_step_poly(a, b, u[remaining - 1]);
+    static bool forged_once = false;
+    if (!forged_once && std::getenv("VERILORA_PREDICTED_CHALLENGE_TAMPER")) {
+        forged_once = true;
+        const Fr_t predicted = u[remaining - 1];
+        Polynomial forged({TEMP_ZERO, predicted,
+                           -(TEMP_ONE + predicted), TEMP_ONE});
+        p += forged;
+    }
     proof.push_back(p);
+    proof_transcript_absorb_poly("sumcheck.inner-product.round", p);
     ImmediateVerifyTimer verify_round;
     if (claim != p(TEMP_ZERO) + p(TEMP_ONE)) throw std::runtime_error("claim != p(0) + p(1)");
     verify_round.stop();
+    u[remaining - 1] = random_vec(1)[0];
     uint N_in = a.size, N_out = (1 << ceilLog2(a.size)) >> 1;
     FrTensor new_a(N_out), new_b(N_out);
-    zkip_reduce_kernel<<<(N_out+FrNumThread-1)/FrNumThread,FrNumThread>>>(a.gpu_data, b.gpu_data, new_a.gpu_data, new_b.gpu_data, u.back(), N_in, N_out);
+    zkip_reduce_kernel<<<(N_out+FrNumThread-1)/FrNumThread,FrNumThread>>>(a.gpu_data, b.gpu_data, new_a.gpu_data, new_b.gpu_data, u[remaining - 1], N_in, N_out);
     cudaDeviceSynchronize();
-    return zkip(p(u.back()), new_a, new_b, {u.begin(), u.end()-1}, proof);
+    return zkip_round(p(u[remaining - 1]), new_a, new_b, u,
+                      remaining - 1, proof);
+}
+}  // namespace
+
+Fr_t zkip(const Fr_t& claim, const FrTensor& a, const FrTensor& b,
+          vector<Fr_t>& u, vector<Polynomial>& proof) {
+    return zkip_round(claim, a, b, u, u.size(), proof);
 }
 
 KERNEL void zkip_stacked_poly_kernel(GLOBAL Fr_t *a, GLOBAL Fr_t *b, GLOBAL Fr_t *out0, GLOBAL Fr_t *out1, GLOBAL Fr_t *out2, uint N_in, uint N_out, uint D)
@@ -218,23 +244,37 @@ Polynomial zkip_stacked_step_poly(const FrTensor& A, const FrTensor& B, const ve
     
 }
 
-Fr_t zkip_stacked(const Fr_t& claim, const FrTensor& A, const FrTensor& B, const vector<Fr_t>& uN, const vector<Fr_t>& uD, const vector<Fr_t> vN, uint N, uint D, vector<Polynomial>& proof)
+namespace {
+Fr_t zkip_stacked_round(const Fr_t& claim, const FrTensor& A,
+    const FrTensor& B, const vector<Fr_t>& uN, vector<Fr_t>& uD,
+    vector<Fr_t>& vN, uint remaining, uint N, uint D,
+    vector<Polynomial>& proof)
 {
-    if (!uN.size()) return zkip(claim, A, B, uD, proof);
-    auto p = zkip_stacked_step_poly(A, B, uN, N, D);
+    if (!remaining) return zkip(claim, A, B, uD, proof);
+    const vector<Fr_t> u_prefix(uN.begin(), uN.begin() + remaining);
+    auto p = zkip_stacked_step_poly(A, B, u_prefix, N, D);
     proof.push_back(p);
-    auto q = Polynomial::eq(uN.back()) * p;
+    proof_transcript_absorb_poly("sumcheck.stacked.round", p);
+    auto q = Polynomial::eq(uN[remaining - 1]) * p;
     ImmediateVerifyTimer verify_round;
     if (claim != q(TEMP_ZERO) + q(TEMP_ONE)) throw std::runtime_error("claim != q(0) + q(1)");
     verify_round.stop();
+    vN[remaining - 1] = random_vec(1)[0];
     uint N_out = (1 << ceilLog2(N)) >> 1;
     uint size_out = N_out * D;
     FrTensor new_A(size_out), new_B(size_out);
-    zkip_stacked_reduce_kernel<<<(size_out+FrNumThread-1)/FrNumThread,FrNumThread>>>(A.gpu_data, B.gpu_data, new_A.gpu_data, new_B.gpu_data, vN.back(), N, N_out, D);
+    zkip_stacked_reduce_kernel<<<(size_out+FrNumThread-1)/FrNumThread,FrNumThread>>>(A.gpu_data, B.gpu_data, new_A.gpu_data, new_B.gpu_data, vN[remaining - 1], N, N_out, D);
     cudaDeviceSynchronize();
-    // cout << new_A(size_out - 1) << endl;
-    // cout << new_B(size_out - 1) << endl;
-    return zkip_stacked(p(vN.back()), new_A, new_B, {uN.begin(), uN.end()-1}, uD, {vN.begin(), vN.end()-1}, N_out, D, proof);
+    return zkip_stacked_round(p(vN[remaining - 1]), new_A, new_B,
+        uN, uD, vN, remaining - 1, N_out, D, proof);
+}
+}  // namespace
+
+Fr_t zkip_stacked(const Fr_t& claim, const FrTensor& A, const FrTensor& B,
+    const vector<Fr_t>& uN, vector<Fr_t>& uD, vector<Fr_t>& vN,
+    uint N, uint D, vector<Polynomial>& proof) {
+    return zkip_stacked_round(claim, A, B, uN, uD, vN, uN.size(),
+                              N, D, proof);
 }
 
 // FrTensor catTensors(const vector<FrTensor>& vec){
@@ -286,9 +326,9 @@ X(catTensors(Xs)), Y(catTensors(Ys)), W(catLayerWeights(layers)), b(catLayerBias
 void zkFCStacked::prove(vector<Polynomial>& proof) const
 {
     auto u_num = random_vec(ceilLog2(num));
-    auto v_num = random_vec(ceilLog2(num));
+    vector<Fr_t> v_num(ceilLog2(num));
     auto u_batch = random_vec(ceilLog2(batchSize));
-    auto u_input = random_vec(ceilLog2(inputSize));
+    vector<Fr_t> u_input(ceilLog2(inputSize));
     auto u_output = random_vec(ceilLog2(outputSize));
 
     prove(u_num, v_num, u_batch, u_input, u_output, proof);
@@ -308,13 +348,19 @@ void zkFCStacked::prove(const vector<Fr_t>& u_num, const vector<Fr_t>& v_num, co
         claim = claim - broadcasting_ones(u_batch) * b.multi_dim_me({u_num, u_output}, {num, outputSize});
     }
     output_claim_timer.stop();
+    proof_transcript_absorb_fr("stacked-matmul.output-claim", claim);
 
     auto X_reduced = X.partial_me(u_batch, batchSize, inputSize);
     auto W_reduced = W.partial_me(u_output, outputSize, 1); // Y_reduced: num * inputSize
 
-    auto final_claim = zkip_stacked(claim, X_reduced, W_reduced, u_num, u_input, v_num, num, inputSize, proof);
+    vector<Fr_t> round_input = u_input;
+    vector<Fr_t> round_num = v_num;
+    auto final_claim = zkip_stacked(claim, X_reduced, W_reduced,
+                                    u_num, round_input, round_num,
+                                    num, inputSize, proof);
+    proof_transcript_absorb_fr("stacked-matmul.final-claim", final_claim);
     ImmediateVerifyTimer terminal_timer;
-    auto opening = X.multi_dim_me({v_num, u_batch, u_input}, {num, batchSize, inputSize}) * W.multi_dim_me({v_num, u_input, u_output}, {num, inputSize, outputSize});
+    auto opening = X.multi_dim_me({round_num, u_batch, round_input}, {num, batchSize, inputSize}) * W.multi_dim_me({round_num, round_input, u_output}, {num, inputSize, outputSize});
     if (final_claim != opening) throw std::runtime_error("final claim != opening");
     terminal_timer.stop();
 }

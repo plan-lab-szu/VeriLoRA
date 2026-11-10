@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+class Polynomial;
+
 // SHA-256 Fiat-Shamir transcript shared by all relation checks.
 struct ProofTranscript {
     std::string state_hex;
@@ -29,6 +31,10 @@ void proof_transcript_absorb_uint(const std::string& tag, uint value);
 void proof_transcript_absorb_fr(const std::string& tag, const Fr_t& value);
 void proof_transcript_absorb_g1(const std::string& tag,
                              const G1Jacobian_t& value);
+void proof_transcript_absorb_poly(const std::string& tag,
+                                 const Polynomial& value);
+void proof_transcript_absorb_tensor(const std::string& tag,
+                                   const FrTensor& value);
 std::vector<Fr_t> proof_transcript_challenge_vec(const std::string& tag,
                                               uint len);
 

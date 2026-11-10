@@ -39,10 +39,16 @@ done
 bash -n scripts/*.sh
 make -n >/dev/null
 
-if rg -n -i \
-  --glob '!check-release.sh' \
-  '(VERILORA_GHOST|VERILORA_NOISE|VERILORA_T19|inverse-cdf|box.muller|clip_target|noise_sampler|dp_against_verifier|task[-_ ]?d|\bt5\b|vericert|zkghost)' \
-  src Makefile scripts; then
+privacy_pattern='(VERILORA_GHOST|VERILORA_NOISE|VERILORA_T19|inverse-cdf|box.muller|clip_target|noise_sampler|dp_against_verifier|task[-_ ]?d|\bt5\b|vericert|zkghost)'
+if command -v rg >/dev/null 2>&1; then
+  privacy_matches=$(rg -n -i --glob '!check-release.sh' "$privacy_pattern" \
+    src Makefile scripts || true)
+else
+  privacy_matches=$(grep -RniIE --exclude=check-release.sh \
+    "$privacy_pattern" src Makefile scripts || true)
+fi
+if [[ -n "$privacy_matches" ]]; then
+  printf '%s\n' "$privacy_matches"
   echo "excluded privacy-training implementation or legacy name found" >&2
   exit 1
 fi
@@ -53,10 +59,17 @@ if find . -type f \( -name '*.zip' -o -name '*.docx' -o -name '*.pdf' \
   exit 1
 fi
 
-if rg -n -I -i --hidden --glob '!.git/**' \
-  --glob '!check-release.sh' \
-  '(/Users/[^/[:space:]]+/|/home/[^/[:space:]]+/|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})' \
-  .; then
+identity_pattern='(/Users/[^/[:space:]]+/|/home/[^/[:space:]]+/|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})'
+if command -v rg >/dev/null 2>&1; then
+  identity_matches=$(rg -n -I -i --hidden --glob '!.git/**' \
+    --glob '!check-release.sh' "$identity_pattern" . || true)
+else
+  identity_matches=$(grep -RniIE --exclude=check-release.sh \
+    --exclude-dir=.git --exclude-dir=_local --exclude-dir=build \
+    --exclude-dir=results "$identity_pattern" . || true)
+fi
+if [[ -n "$identity_matches" ]]; then
+  printf '%s\n' "$identity_matches"
   echo "identity-bearing path or email found" >&2
   exit 1
 fi

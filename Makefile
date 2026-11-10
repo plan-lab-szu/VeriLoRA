@@ -8,6 +8,8 @@ INCLUDES := -Isrc
 
 BUILD_DIR := build
 TARGET := $(BUILD_DIR)/verilora-zk-training
+GUARD_TARGET := $(BUILD_DIR)/test-random-vec-guard
+BINDING_TARGET := $(BUILD_DIR)/test-transcript-binding
 .DEFAULT_GOAL := all
 
 COMMON_NAMES := bls12-381 ioutils commitment fr-tensor g1-tensor proof \
@@ -18,13 +20,20 @@ TRAIN_OBJ := $(BUILD_DIR)/verilora-zk-training.o
 
 $(TRAIN_OBJ): src/tlookup.cuh src/zk-relations.cuh
 $(BUILD_DIR)/tlookup.o: src/tlookup.cuh
+$(BUILD_DIR)/proof-transcript.o: src/sha256.hpp
 
 .PHONY: all clean test check
 
 all: $(TARGET)
 
 $(TARGET): $(TRAIN_OBJ) $(COMMON_OBJS)
-	$(NVCC) $(NVCC_FLAGS) $^ -lcrypto -o $@
+	$(NVCC) $(NVCC_FLAGS) $^ -o $@
+
+$(GUARD_TARGET): scripts/test-random-vec-guard.cu $(COMMON_OBJS)
+	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
+
+$(BINDING_TARGET): scripts/test-transcript-binding.cu $(COMMON_OBJS)
+	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
 
 $(BUILD_DIR)/%.o: src/%.cu
 	@mkdir -p $(BUILD_DIR)
@@ -32,6 +41,14 @@ $(BUILD_DIR)/%.o: src/%.cu
 
 test: $(TARGET)
 	$(TARGET) 1 64
+
+.PHONY: test-fs-guard
+test-fs-guard: $(GUARD_TARGET)
+	$(GUARD_TARGET)
+
+.PHONY: test-fs-binding
+test-fs-binding: $(BINDING_TARGET)
+	$(BINDING_TARGET)
 
 check:
 	scripts/check-release.sh

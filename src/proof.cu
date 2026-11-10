@@ -1,4 +1,5 @@
 #include "proof.cuh"
+#include "proof-transcript.cuh"
 #include "verify-timing.cuh"
 
 void verifyWeightClaim(const Weight& w, const Claim& c)
@@ -34,7 +35,9 @@ void Fr_ip_sc(const FrTensor& a, const FrTensor& b, vector<Fr_t>::const_iterator
     if (a.size != b.size) throw std::runtime_error("Incompatible dimensions");
     if (begin >= end) {
         proof.push_back(a(0));
+        proof_transcript_absorb_fr("sumcheck.inner-product.final-a", proof.back());
         proof.push_back(b(0));
+        proof_transcript_absorb_fr("sumcheck.inner-product.final-b", proof.back());
         return;
     }
 
@@ -44,8 +47,11 @@ void Fr_ip_sc(const FrTensor& a, const FrTensor& b, vector<Fr_t>::const_iterator
     Fr_ip_sc_step<<<(out_size+FrNumThread-1)/FrNumThread,FrNumThread>>>(a.gpu_data, b.gpu_data, out0.gpu_data, out1.gpu_data, out2.gpu_data, in_size, out_size);
     cudaDeviceSynchronize();
     proof.push_back(out0.sum());
+    proof_transcript_absorb_fr("sumcheck.inner-product.coefficient", proof.back());
     proof.push_back(out1.sum());
+    proof_transcript_absorb_fr("sumcheck.inner-product.coefficient", proof.back());
     proof.push_back(out2.sum());
+    proof_transcript_absorb_fr("sumcheck.inner-product.coefficient", proof.back());
 
     FrTensor a_new(out_size), b_new(out_size);
     Fr_me_step<<<(out_size+FrNumThread-1)/FrNumThread,FrNumThread>>>(a.gpu_data, a_new.gpu_data, *begin, in_size, out_size);
@@ -73,7 +79,9 @@ void Fr_hp_sc(const FrTensor& a, const FrTensor& b, vector<Fr_t>::const_iterator
     if (v_end - v_begin != u_end - u_begin) throw std::runtime_error("Incompatible dimensions 6");
     if (v_begin >= v_end) {
         proof.push_back(a(0));
+        proof_transcript_absorb_fr("sumcheck.hadamard.final-a", proof.back());
         proof.push_back(b(0));
+        proof_transcript_absorb_fr("sumcheck.hadamard.final-b", proof.back());
         return;
     }
 
@@ -85,8 +93,11 @@ void Fr_hp_sc(const FrTensor& a, const FrTensor& b, vector<Fr_t>::const_iterator
     vector<Fr_t> u_(u_begin + 1, u_end);
     //std::cout << u_.size() << "\t" << out0.size << "\t" << out1.size << "\t" << out2.size << std::endl;
     proof.push_back(out0(u_));
+    proof_transcript_absorb_fr("sumcheck.hadamard.coefficient", proof.back());
     proof.push_back(out1(u_));
+    proof_transcript_absorb_fr("sumcheck.hadamard.coefficient", proof.back());
     proof.push_back(out2(u_));
+    proof_transcript_absorb_fr("sumcheck.hadamard.coefficient", proof.back());
 
     FrTensor a_new(out_size), b_new(out_size);
     Fr_me_step<<<(out_size+FrNumThread-1)/FrNumThread,FrNumThread>>>(a.gpu_data, a_new.gpu_data, *v_begin, in_size, out_size);
@@ -127,6 +138,7 @@ void Fr_bin_sc(const FrTensor& a, vector<Fr_t>::const_iterator u_begin, vector<F
     if (v_end - v_begin != u_end - u_begin) throw std::runtime_error("Incompatible dimensions 6");
     if (v_begin >= v_end) {
         proof.push_back(a(0));
+        proof_transcript_absorb_fr("sumcheck.binary.final", proof.back());
         return;
     }
 
@@ -138,8 +150,11 @@ void Fr_bin_sc(const FrTensor& a, vector<Fr_t>::const_iterator u_begin, vector<F
     vector<Fr_t> u_(u_begin + 1, u_end);
     //std::cout << u_.size() << "\t" << out0.size << "\t" << out1.size << "\t" << out2.size << std::endl;
     proof.push_back(out0(u_));
+    proof_transcript_absorb_fr("sumcheck.binary.coefficient", proof.back());
     proof.push_back(out1(u_));
+    proof_transcript_absorb_fr("sumcheck.binary.coefficient", proof.back());
     proof.push_back(out2(u_));
+    proof_transcript_absorb_fr("sumcheck.binary.coefficient", proof.back());
 
     FrTensor a_new(out_size);
     Fr_me_step<<<(out_size+FrNumThread-1)/FrNumThread,FrNumThread>>>(a.gpu_data, a_new.gpu_data, *v_begin, in_size, out_size);
@@ -191,7 +206,10 @@ KERNEL void hadamard_reduce_kernel(const Fr_t* in_ptr, Fr_t v, Fr_t* out, uint N
 }
 
 // Hadamard of multiple ones, Y and Xs should have been padded if their shapes are not a multiple of 2
-Fr_t multi_hadamard_sumchecks(const Fr_t& claim, const vector<FrTensor>& Xs, const vector<Fr_t>& u, const vector<Fr_t>& v, vector<Polynomial>& proof)
+namespace {
+Fr_t multi_hadamard_round(const Fr_t& claim, const vector<FrTensor>& Xs,
+                          const vector<Fr_t>& u, vector<Fr_t>& v,
+                          uint remaining, vector<Polynomial>& proof)
 {   
     auto N = Xs[0].size;
     //ensure N is a power of 2
@@ -223,24 +241,35 @@ Fr_t multi_hadamard_sumchecks(const Fr_t& claim, const vector<FrTensor>& Xs, con
     }
 
     vector<Fr_t> coefs;
-    vector<Fr_t> u_(u.begin(), u.end() - 1);
+    vector<Fr_t> u_(u.begin(), u.begin() + remaining - 1);
     for (auto& x : out) coefs.push_back(x(u_));
     proof.push_back(Polynomial(coefs));
-    auto p = proof.back() * Polynomial::eq(u.back());
+    proof_transcript_absorb_poly("sumcheck.hadamard.round", proof.back());
+    auto p = proof.back() * Polynomial::eq(u[remaining - 1]);
 
     ImmediateVerifyTimer verify_round;
     if (claim != p({0, 0, 0, 0, 0, 0, 0, 0}) + p({1, 0, 0, 0, 0, 0, 0, 0})) throw std::runtime_error("multi_hadamard_sumchecks: claim != p(0) + p(1)");
     verify_round.stop();
 
-    auto new_claim = proof.back()(v.back());
+    v[remaining - 1] = random_vec(1)[0];
+    auto new_claim = proof.back()(v[remaining - 1]);
     vector<FrTensor> new_Xs;
     for (auto& X: Xs)
     {
         FrTensor new_X(N_out);
-        hadamard_reduce_kernel<<<(N_out+FrNumThread-1)/FrNumThread,FrNumThread>>>(X.gpu_data, v.back(), new_X.gpu_data, N_out);
+        hadamard_reduce_kernel<<<(N_out+FrNumThread-1)/FrNumThread,FrNumThread>>>(X.gpu_data, v[remaining - 1], new_X.gpu_data, N_out);
         cudaDeviceSynchronize();
         new_Xs.push_back(new_X);
     }
 
-    return multi_hadamard_sumchecks(new_claim, new_Xs, u_, {v.begin(), v.end() - 1}, proof);
+    return multi_hadamard_round(new_claim, new_Xs, u, v,
+                                remaining - 1, proof);
+}
+}  // namespace
+
+Fr_t multi_hadamard_sumchecks(const Fr_t& claim, const vector<FrTensor>& Xs,
+    const vector<Fr_t>& u, vector<Fr_t>& v, vector<Polynomial>& proof) {
+    if (u.size() != v.size())
+        throw std::runtime_error("hadamard challenge size mismatch");
+    return multi_hadamard_round(claim, Xs, u, v, u.size(), proof);
 }

@@ -87,7 +87,7 @@ void zkrel_prove_hadamard(const FrTensor& out,
     FrTensor right_padded = pad_power_two_at_least_two(right);
     const uint rounds = ceilLog2(out_padded.size);
     const auto u = random_vec(rounds);
-    const auto v = random_vec(rounds);
+    std::vector<Fr_t> v(rounds);
     std::vector<Polynomial> proof;
     const Fr_t final_claim = multi_hadamard_sumchecks(
         out_padded(u), {left_padded, right_padded}, u, v, proof);
@@ -111,11 +111,12 @@ void zkrel_prove_lookup_range(const FrTensor& values,
     proof_transcript_absorb("relation", tag + "/lookup-range");
     proof_transcript_absorb_uint("relation.size", values.size);
     FrTensor multiplicity = prep_range_with_context(range, values, tag);
+    proof_transcript_absorb_tensor("lookup.multiplicity", multiplicity);
     std::vector<Polynomial> proof;
     const auto challenges = random_vec(2);
     range.prove(values, multiplicity, challenges[0], challenges[1],
                 random_vec(ceilLog2(values.size)),
-                random_vec(ceilLog2(values.size)), proof);
+                std::vector<Fr_t>(ceilLog2(values.size)), proof);
     stats.lookup_polynomials += proof.size();
 }
 

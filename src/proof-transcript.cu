@@ -1,8 +1,9 @@
 #include "proof-transcript.cuh"
+#include "polynomial.cuh"
+#include "sha256.hpp"
 
+#include <algorithm>
 #include <cstdlib>
-#include <iomanip>
-#include <openssl/sha.h>
 #include <sstream>
 #include <stdexcept>
 
@@ -12,14 +13,7 @@ ProofTranscript* active_transcript = nullptr;
 std::uint64_t challenge_counter = 0;
 
 std::string sha256_hex(const std::string& input) {
-    unsigned char digest[SHA256_DIGEST_LENGTH];
-    SHA256(reinterpret_cast<const unsigned char*>(input.data()), input.size(),
-           digest);
-    std::ostringstream os;
-    os << std::hex << std::setfill('0');
-    for (uint i = 0; i < SHA256_DIGEST_LENGTH; ++i)
-        os << std::setw(2) << static_cast<unsigned int>(digest[i]);
-    return os.str();
+    return verilora_sha256::hex(verilora_sha256::hash(input));
 }
 
 std::string to_string_fr(const Fr_t& value) {
@@ -35,17 +29,53 @@ std::string to_string_g1(const G1Jacobian_t& value) {
 }
 
 Fr_t scalar_from_sha256_block(const std::string& input) {
-    unsigned char digest[SHA256_DIGEST_LENGTH];
-    SHA256(reinterpret_cast<const unsigned char*>(input.data()), input.size(),
-           digest);
-    Fr_t out{};
-    for (uint i = 0; i < 8; ++i) {
-        out.val[i] = static_cast<uint>(digest[4 * i]) |
-            (static_cast<uint>(digest[4 * i + 1]) << 8) |
-            (static_cast<uint>(digest[4 * i + 2]) << 16) |
-            (static_cast<uint>(digest[4 * i + 3]) << 24);
+    const auto first = verilora_sha256::hash(input + "|wide|0");
+    const auto second = verilora_sha256::hash(input + "|wide|1");
+    // Same scalar modulus as blstrs__scalar__Scalar_P, little-endian limbs.
+    const std::uint32_t modulus[8] = {1, 4294967295U, 4294859774U,
+        1404937218U, 161601541U, 859428872U, 698187080U,
+        1944954707U};
+    std::uint32_t remainder[9] = {};
+    for (unsigned block = 0; block < 2; ++block) {
+        const auto& digest = block == 0 ? first : second;
+        for (std::uint8_t byte : digest) {
+            for (int bit = 7; bit >= 0; --bit) {
+                std::uint64_t carry = (byte >> bit) & 1U;
+                for (unsigned limb = 0; limb < 9; ++limb) {
+                    const std::uint64_t shifted =
+                        (static_cast<std::uint64_t>(remainder[limb]) << 1) |
+                        carry;
+                    remainder[limb] = static_cast<std::uint32_t>(shifted);
+                    carry = shifted >> 32;
+                }
+                bool reduce = remainder[8] != 0;
+                if (!reduce) {
+                    reduce = true;
+                    for (int limb = 7; limb >= 0; --limb) {
+                        if (remainder[limb] != modulus[limb]) {
+                            reduce = remainder[limb] > modulus[limb];
+                            break;
+                        }
+                    }
+                }
+                if (reduce) {
+                    std::uint64_t borrow = 0;
+                    for (unsigned limb = 0; limb < 8; ++limb) {
+                        const std::uint64_t subtrahend =
+                            static_cast<std::uint64_t>(modulus[limb]) + borrow;
+                        const std::uint64_t old = remainder[limb];
+                        remainder[limb] = static_cast<std::uint32_t>(
+                            old - subtrahend);
+                        borrow = old < subtrahend;
+                    }
+                    remainder[8] -= static_cast<std::uint32_t>(borrow);
+                }
+            }
+        }
     }
-    out.val[7] %= 1944954707;
+    Fr_t out{};
+    for (unsigned limb = 0; limb < 8; ++limb)
+        out.val[limb] = remainder[limb];
     return out;
 }
 
@@ -127,6 +157,36 @@ void proof_transcript_absorb_fr(const std::string& tag, const Fr_t& value) {
 void proof_transcript_absorb_g1(const std::string& tag,
                              const G1Jacobian_t& value) {
     active().absorb_g1(tag, value);
+}
+
+void proof_transcript_absorb_poly(const std::string& tag,
+                                 const Polynomial& value) {
+    ProofTranscript& transcript = active();
+    transcript.absorb_uint(tag + ".degree", value.getDegree());
+    const std::vector<Fr_t> coefficients = value.coefficients();
+    for (uint i = 0; i < coefficients.size(); ++i)
+        transcript.absorb_fr(tag + ".coefficient." + std::to_string(i),
+                             coefficients[i]);
+}
+
+void proof_transcript_absorb_tensor(const std::string& tag,
+                                   const FrTensor& value) {
+    ProofTranscript& transcript = active();
+    transcript.absorb_uint(tag + ".size", value.size);
+    const uint chunk_size = 4096;
+    std::vector<Fr_t> chunk(chunk_size);
+    for (uint offset = 0; offset < value.size; offset += chunk_size) {
+        const uint count = std::min(chunk_size, value.size - offset);
+        const cudaError_t status = cudaMemcpy(
+            chunk.data(), value.gpu_data + offset, count * sizeof(Fr_t),
+            cudaMemcpyDeviceToHost);
+        if (status != cudaSuccess)
+            throw std::runtime_error("transcript tensor copy failed");
+        const std::string bytes(reinterpret_cast<const char*>(chunk.data()),
+                                count * sizeof(Fr_t));
+        transcript.absorb(tag + ".chunk." + std::to_string(offset / chunk_size),
+                          sha256_hex(bytes));
+    }
 }
 
 std::vector<Fr_t> proof_transcript_challenge_vec(const std::string& tag,

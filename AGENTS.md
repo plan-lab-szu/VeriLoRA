@@ -16,8 +16,7 @@ maps each claim to the code that implements it.
 
 ## Build and test
 
-Requires Linux x86-64, an NVIDIA GPU, CUDA/NVCC, OpenSSL `libcrypto`, GNU Make
-and ripgrep (`rg`).
+Requires Linux x86-64, an NVIDIA GPU, CUDA/NVCC, GNU Make and ripgrep (`rg`).
 
 ```bash
 make -j2 ARCH=sm_80            # A100; use sm_120 for RTX 6000 class GPUs (CUDA >= 12.8)

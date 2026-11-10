@@ -1,4 +1,5 @@
 #include "rescaling.cuh"
+#include "proof-transcript.cuh"
 #include "verify-timing.cuh"
 
 namespace {
@@ -62,15 +63,15 @@ vector<Claim> Rescaling::prove(const FrTensor& X, const FrTensor& X_)
         throw std::runtime_error("Error: the size of X and X_ should be the same.");
     }
 
-    auto u = random_vec(ceilLog2(X.size));
-    auto rand_temp = random_vec(2);
     vector<Polynomial> proof;
 
     auto rem = rem_tensor_ptr -> pad({rem_tensor_ptr -> size});
     auto lookup_rem = pad_lookup_query(rem, tl_rem.table.size, tl_rem.table(0));
-    auto lookup_u = random_vec(ceilLog2(lookup_rem.size));
-    auto lookup_v = random_vec(ceilLog2(lookup_rem.size));
     auto m = tl_rem.prep(lookup_rem);
+    proof_transcript_absorb_tensor("rescale.quotient", X_);
+    proof_transcript_absorb_tensor("rescale.remainder", rem);
+    proof_transcript_absorb_tensor("rescale.lookup-multiplicity", m);
+    auto u = random_vec(ceilLog2(X.size));
 
     // cout << X << endl;
     // cout << X_ << endl;
@@ -79,11 +80,21 @@ vector<Claim> Rescaling::prove(const FrTensor& X, const FrTensor& X_)
     // cout << tl_rem.table << endl;
     
     ImmediateVerifyTimer relation_timer;
-    if (X(u) != X_(u) * Fr_t({scaling_factor, 0, 0, 0, 0, 0, 0, 0}) + rem(u))
+    const Fr_t input_claim = X(u);
+    const Fr_t quotient_claim = X_(u);
+    const Fr_t remainder_claim = rem(u);
+    if (input_claim != quotient_claim *
+            Fr_t({scaling_factor, 0, 0, 0, 0, 0, 0, 0}) + remainder_claim)
     {
         throw std::runtime_error("Error: the rem is not correct.");
     }
     relation_timer.stop();
+    proof_transcript_absorb_fr("rescale.input-claim", input_claim);
+    proof_transcript_absorb_fr("rescale.quotient-claim", quotient_claim);
+    proof_transcript_absorb_fr("rescale.remainder-claim", remainder_claim);
+    auto rand_temp = random_vec(2);
+    auto lookup_u = random_vec(ceilLog2(lookup_rem.size));
+    vector<Fr_t> lookup_v(ceilLog2(lookup_rem.size));
     // cout << rem << endl;
     // cout << rem.sum() << endl;
     // cout << m << endl;

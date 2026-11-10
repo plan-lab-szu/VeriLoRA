@@ -1,4 +1,5 @@
 #include "tlookup.cuh"
+#include "proof-transcript.cuh"
 #include "verify-timing.cuh"
 #include "proof.cuh"
 
@@ -313,17 +314,19 @@ Polynomial tLookup_phase2_step_poly(const FrTensor& A, const FrTensor& S, const 
 }
 
 Fr_t tLookup_phase2(const Fr_t& claim, const FrTensor& A, const FrTensor& S, const FrTensor& B, const FrTensor& T, const FrTensor& m,
-    const Fr_t& alpha_, const Fr_t& beta, const Fr_t& inv_size_ratio, const Fr_t& alpha_sq, const vector<Fr_t>& u, const vector<Fr_t>& v2,
+    const Fr_t& alpha_, const Fr_t& beta, const Fr_t& inv_size_ratio, const Fr_t& alpha_sq, const vector<Fr_t>& u, vector<Fr_t> v2,
     vector<Polynomial>& proof)
 {
     if (!v2.size()) return claim;
     auto p = tLookup_phase2_step_poly(A, S, B, T, m, alpha_, beta, inv_size_ratio, alpha_sq, u);
     proof.push_back(p);
+    proof_transcript_absorb_poly("lookup.phase2.round", p);
     FrTensor new_A(A.size >> 1), new_S(S.size >> 1), new_B(B.size >> 1), new_T(T.size >> 1), new_m(m.size >> 1);
 
     ImmediateVerifyTimer verify_round;
     if (claim != p({0, 0, 0, 0, 0, 0, 0, 0}) + p({1, 0, 0, 0, 0, 0, 0, 0})) throw std::runtime_error("tLookup_phase2: claim != p(0) + p(1)");
     verify_round.stop();
+    v2.back() = random_vec(1)[0];
 
     tLookup_phase2_reduce_kernel<<<((A.size >> 1)+FrNumThread-1)/FrNumThread,FrNumThread>>>(
         A.gpu_data, S.gpu_data, B.gpu_data, T.gpu_data, m.gpu_data,
@@ -337,7 +340,7 @@ Fr_t tLookup_phase2(const Fr_t& claim, const FrTensor& A, const FrTensor& S, con
 
 Fr_t tLookup_phase1(const Fr_t& claim, const FrTensor& A, const FrTensor& S, const FrTensor& B, const FrTensor& T, const FrTensor& m,
     const Fr_t& alpha, const Fr_t& beta, const Fr_t& C, const Fr_t& inv_size_ratio, const Fr_t& alpha_sq, 
-    const vector<Fr_t>& u, const vector<Fr_t>& v1, const vector<Fr_t>& v2,
+    const vector<Fr_t>& u, vector<Fr_t> v1, vector<Fr_t> v2,
     vector<Polynomial>& proof)
 {
     if (!v1.size())
@@ -347,11 +350,13 @@ Fr_t tLookup_phase1(const Fr_t& claim, const FrTensor& A, const FrTensor& S, con
     else{
         auto p = tLookup_phase1_step_poly(A, S, alpha, beta, C, u);
         proof.push_back(p);
+        proof_transcript_absorb_poly("lookup.phase1.round", p);
         FrTensor new_A(A.size >> 1), new_S(S.size >> 1);
         
         ImmediateVerifyTimer verify_round;
         if (claim != p({0, 0, 0, 0, 0, 0, 0, 0}) + p({1, 0, 0, 0, 0, 0, 0, 0})) throw std::runtime_error("tLookup_phase1: claim != p(0) + p(1)");
         verify_round.stop();
+        v1.back() = random_vec(1)[0];
         
         tLookup_phase1_reduce_kernel<<<(A.size+FrNumThread-1)/FrNumThread,FrNumThread>>>(
             A.gpu_data, S.gpu_data, new_A.gpu_data, new_S.gpu_data, v1.back(), A.size >> 1
@@ -380,9 +385,10 @@ Fr_t tLookup::prove(const FrTensor& S, const FrTensor& m, const Fr_t& alpha, con
         tlookup_add_multiplicity_kernel<<<1, 1>>>(
             m_padded.gpu_data, 0, target_size - D);
         cudaDeviceSynchronize();
+        proof_transcript_absorb_tensor("lookup.padded-multiplicity", m_padded);
         return prove(S_padded, m_padded, alpha, beta,
                      random_vec(ceilLog2(target_size)),
-                     random_vec(ceilLog2(target_size)), proof);
+                     vector<Fr_t>(ceilLog2(target_size)), proof);
     }
 
     if (D != 1 << ceilLog2(D) || N != 1 << ceilLog2(N) || D % N != 0) {
@@ -420,9 +426,13 @@ Fr_t tLookup::prove(const FrTensor& S, const FrTensor& m, const Fr_t& alpha, con
     Fr_t N_Fr = {N, 0, 0, 0, 0, 0, 0, 0};
     Fr_t D_Fr = {D, 0, 0, 0, 0, 0, 0, 0};
 
-    return tLookup_phase1(claim, A, S, B, table, m, 
+    proof_transcript_absorb_fr("lookup.initial-claim", claim);
+    proof_transcript_absorb_fr("lookup.multiplicity-claim", C);
+    const Fr_t final_claim = tLookup_phase1(claim, A, S, B, table, m,
         alpha, beta, C, N_Fr / D_Fr, alpha_sq, 
         u, v1, v2, proof);
+    proof_transcript_absorb_fr("lookup.final-claim", final_claim);
+    return final_claim;
 } 
 
 KERNEL void tlookuprange_init_kernel(Fr_t* table_ptr, int low, uint len, uint table_size)
@@ -565,9 +575,10 @@ Fr_t tLookupRangeMapping::prove(const FrTensor& S_in, const FrTensor& S_out, con
         FrTensor m_(m);
         tlookuprange_pad_m<<<1,1>>>(m_.gpu_data, 0, target_size - D);
         cudaDeviceSynchronize();
+        proof_transcript_absorb_tensor("lookup.padded-multiplicity", m_);
         return prove(S_in_, S_out_, m_, r, alpha, beta,
                      random_vec(ceilLog2(target_size)),
-                     random_vec(ceilLog2(target_size)), proof);
+                     vector<Fr_t>(ceilLog2(target_size)), proof);
     }
 
     if (N != 1 << ceilLog2(N) || D % N != 0) {
@@ -606,9 +617,13 @@ Fr_t tLookupRangeMapping::prove(const FrTensor& S_in, const FrTensor& S_out, con
     Fr_t N_Fr = {N, 0, 0, 0, 0, 0, 0, 0};
     Fr_t D_Fr = {D, 0, 0, 0, 0, 0, 0, 0};
 
-    return tLookup_phase1(claim, A, S_com, B, T_com, m, 
+    proof_transcript_absorb_fr("lookup.initial-claim", claim);
+    proof_transcript_absorb_fr("lookup.multiplicity-claim", C);
+    const Fr_t final_claim = tLookup_phase1(claim, A, S_com, B, T_com, m,
         alpha, beta, C, N_Fr / D_Fr, alpha_sq, 
         u, v1, v2, proof);
+    proof_transcript_absorb_fr("lookup.final-claim", final_claim);
+    return final_claim;
 }
 
 Fr_t tLookupRangeMapping::prove_two_outputs(
@@ -642,11 +657,12 @@ Fr_t tLookupRangeMapping::prove_two_outputs(
         FrTensor m_(m);
         tlookuprange_pad_m<<<1,1>>>(m_.gpu_data, 0, target_size - D);
         cudaDeviceSynchronize();
+        proof_transcript_absorb_tensor("lookup.padded-multiplicity", m_);
         return prove_two_outputs(
             S_in_, S_out_first_, S_out_second_, m_, second_mapping,
             r_first, r_second, alpha, beta,
             random_vec(ceilLog2(target_size)),
-            random_vec(ceilLog2(target_size)), proof);
+            vector<Fr_t>(ceilLog2(target_size)), proof);
     }
 
     if (N != 1U << ceilLog2(N) || D % N != 0)
@@ -674,7 +690,11 @@ Fr_t tLookupRangeMapping::prove_two_outputs(
     Fr_t claim = alpha + alpha_sq;
     Fr_t N_Fr = {N, 0, 0, 0, 0, 0, 0, 0};
     Fr_t D_Fr = {D, 0, 0, 0, 0, 0, 0, 0};
-    return tLookup_phase1(
+    proof_transcript_absorb_fr("lookup.initial-claim", claim);
+    proof_transcript_absorb_fr("lookup.multiplicity-claim", C);
+    const Fr_t final_claim = tLookup_phase1(
         claim, A, S_com, B, T_com, m, alpha, beta, C,
         N_Fr / D_Fr, alpha_sq, u, v1, v2, proof);
+    proof_transcript_absorb_fr("lookup.final-claim", final_claim);
+    return final_claim;
 }

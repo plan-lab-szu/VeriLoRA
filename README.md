@@ -17,12 +17,20 @@
 矩阵关系使用 Sumcheck，逐元素乘法使用 Hadamard Sumcheck，离散非线性与
 范围关系使用 Lookup，定点除法使用商余关系，线性等式使用随机点 MLE 检查。
 
+| 能力 | 当前状态 |
+|---|---|
+| 单层前向、反向和 SGD 更新 | 进程内实现 |
+| Fiat–Shamir 消息绑定 | 部分实现；仍需逐项审计所有消息及承诺时序 |
+| 独立 verifier 与 proof 序列化 | 未实现 |
+| 计算绑定承诺 | 未实现独立生成器的安全设置 |
+| 零知识 | 未实现 |
+
 ## 系统要求
 
 - Linux x86-64
 - NVIDIA GPU 与兼容驱动
 - CUDA/NVCC
-- OpenSSL `libcrypto`
+- C++14 标准库（SHA-256 实现在 `src/sha256.hpp`，无需 OpenSSL）
 - GNU Make
 
 默认目标架构为 `sm_80`。其他 GPU 可通过 `ARCH` 覆盖。
@@ -85,7 +93,11 @@ VERILORA_MODEL_DIGEST=<64-hex-digest> \
 - prover 与 verifier 检查目前在同一进程执行；
 - proof 尚未序列化供独立 verifier 重放；
 - 当前承诺没有随机盲因子；
+- 承诺生成器由公开标量乘同一个曲线点得到，尚不具备标准独立生成器所需的绑定保证；
 - Sumcheck 没有零知识 mask。
+
+挑战标量现在由两个 SHA-256 块拼成 512 位整数再对原 BLS12-381 标量域阶取模；
+这改变挑战的抽样分布，但不改变域常量、定点尺度或 lookup 范围。
 
 因此本目录证明的是所列训练关系的可验证执行，不应表述为完整零知识协议。
 更详细的关系映射见 [docs/ZK_TRAINING_SCOPE.md](docs/ZK_TRAINING_SCOPE.md)。

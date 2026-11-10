@@ -47,6 +47,6 @@ bool operator==(const Fr_t& a, const Fr_t& b);
 bool operator!=(const Fr_t& a, const Fr_t& b);
 
 
-Fr_t multi_hadamard_sumchecks(const Fr_t& claim, const vector<FrTensor>& Xs, const vector<Fr_t>& u, const vector<Fr_t>& v, vector<Polynomial>& proof);
+Fr_t multi_hadamard_sumchecks(const Fr_t& claim, const vector<FrTensor>& Xs, const vector<Fr_t>& u, vector<Fr_t>& v, vector<Polynomial>& proof);
 
 #endif
