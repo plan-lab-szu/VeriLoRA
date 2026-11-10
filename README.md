@@ -21,7 +21,7 @@
 |---|---|
 | 单层前向、反向和 SGD 更新 | 进程内实现 |
 | Fiat–Shamir 消息绑定 | 部分实现；关系张量摘要、轮消息与求值已吸收，独立可检查的承诺仍未覆盖所有张量 |
-| Transcript 记录 | 可选导出与跨进程重放；可独立检查现有 12 个打开，记录不是整步训练证明 |
+| Transcript 记录 | 可选导出与跨进程重放；可独立检查原有 12 个打开及 SGD 更新等式的 6 个打开，记录不是整步训练证明 |
 | 独立 verifier 与 proof 序列化 | 多线性打开、线性相等与 Hadamard 关系可跨进程验证；完整训练步未实现 |
 | 计算绑定承诺 | 未实现独立生成器的安全设置 |
 | 零知识 | 未实现 |
@@ -61,6 +61,7 @@ VERILORA_ZK_TRAINING_ACCEPT
 ./build/verilora-zk-training 1 64 --trace results/training-b1.trace
 ./build/verilora-replay-transcript results/training-b1.trace
 ./build/verilora-replay-transcript results/training-b1.trace --check-openings
+./build/verilora-replay-transcript results/training-b1.trace --check-update
 ```
 
 格式和验证边界见 [docs/TRANSCRIPT_TRACE_FORMAT.md](docs/TRANSCRIPT_TRACE_FORMAT.md)。
@@ -101,7 +102,7 @@ VERILORA_MODEL_DIGEST=<64-hex-digest> \
 
 这是研究原型，而不是生产级零知识证明系统：
 
-- prover 与 verifier 检查目前在同一进程执行；
+- 大部分关系仍由同一进程检查；SGD 更新等式及 18 个打开可由独立重放器检查；
 - 完整训练步的 proof 尚未序列化供独立 verifier 重放；
 - 多线性打开、线性相等与 Hadamard 关系的单独文件格式与验证程序已实现，但尚未接入训练步证明；
 - 当前承诺没有随机盲因子；

@@ -209,3 +209,126 @@ void OpeningTraceVerifier::finish() const {
         opened_.size() != commitments_.size())
         throw std::runtime_error("incomplete opening trace");
 }
+
+void UpdateTraceVerifier::on_challenge(
+    const std::string& request, const std::vector<Fr_t>& values) {
+    if (update_seen_ && points_.size() < 2 &&
+        request.compare(0, 18, "legacy.random_vec.") == 0)
+        points_.push_back(values);
+}
+
+void UpdateTraceVerifier::on_event(const std::string& tag,
+                                    const std::string& value) {
+    if (tag == "relation" && value == "sgd-update") {
+        if (update_seen_)
+            throw std::runtime_error("duplicate update relation");
+        update_seen_ = true;
+        return;
+    }
+    if (tag == "relation" && value == "sgd-update-openings") {
+        if (!update_seen_ || proofs_started_ || !width_ ||
+            points_.size() != 2 || claims_.size() != 6)
+            throw std::runtime_error("unexpected update openings");
+        proofs_started_ = true;
+        return;
+    }
+    if (!update_seen_) return;
+    if (tag == "update.width") {
+        if (width_ || !points_.empty() || !claims_.empty() || proofs_started_)
+            throw std::runtime_error("unexpected update width");
+        width_ = decimal(value, 1U << 20);
+        return;
+    }
+    const std::set<std::string> roles = {
+        "A-next", "A-old", "A-step", "B-next", "B-old", "B-step"};
+    if (tag.compare(0, 15, "update.opening.") == 0) {
+        if (!proofs_started_)
+            throw std::runtime_error("update opening before proof section");
+        if (ends_with(tag, ".size")) {
+            const std::string role = tag.substr(15, tag.size() - 20);
+            if (!roles.count(role) || proof_sizes_.count(role))
+                throw std::runtime_error("invalid update opening size");
+            proof_sizes_[role] = decimal(value, 1024);
+        } else if (ends_with(tag, ".element")) {
+            const std::string role = tag.substr(15, tag.size() - 23);
+            if (!roles.count(role) || !proof_sizes_.count(role) ||
+                proof_elements_[role].size() >= proof_sizes_[role])
+                throw std::runtime_error("invalid update opening element");
+            proof_elements_[role].push_back(value);
+        } else {
+            throw std::runtime_error("unknown update opening message");
+        }
+        return;
+    }
+    if (tag.compare(0, 7, "update.") == 0 && ends_with(tag, "-claim")) {
+        const std::string role = tag.substr(7, tag.size() - 13);
+        if (!roles.count(role) || claims_.count(role) ||
+            points_.size() != 2 || proofs_started_)
+            throw std::runtime_error("invalid update claim");
+        parse_fr(value);
+        claims_[role] = value;
+        return;
+    }
+    if (tag.compare(0, 7, "update.") == 0)
+        throw std::runtime_error("unknown update message");
+}
+
+void UpdateTraceVerifier::finish(const OpeningTraceVerifier& openings) const {
+    const std::set<std::string> roles = {
+        "A-next", "A-old", "A-step", "B-next", "B-old", "B-step"};
+    std::set<std::string> claim_roles, size_roles, element_roles;
+    for (const auto& entry : claims_) claim_roles.insert(entry.first);
+    for (const auto& entry : proof_sizes_) size_roles.insert(entry.first);
+    for (const auto& entry : proof_elements_) element_roles.insert(entry.first);
+    if (!update_seen_ || !proofs_started_ || !width_ ||
+        (width_ & (width_ - 1)) != 0 || points_.size() != 2 ||
+        points_[0].size() != ceilLog2(width_) ||
+        points_[1].size() != ceilLog2(width_) ||
+        claim_roles != roles || size_roles != roles ||
+        element_roles != roles)
+        throw std::runtime_error("incomplete update proof");
+    const Fr_t a_next = parse_fr(claims_.at("A-next"));
+    const Fr_t a_old = parse_fr(claims_.at("A-old"));
+    const Fr_t a_step = parse_fr(claims_.at("A-step"));
+    const Fr_t b_next = parse_fr(claims_.at("B-next"));
+    const Fr_t b_old = parse_fr(claims_.at("B-old"));
+    const Fr_t b_step = parse_fr(claims_.at("B-step"));
+    const auto equal_fr = [](const Fr_t& left, const Fr_t& right) {
+        for (unsigned i = 0; i < 8; ++i)
+            if (left.val[i] != right.val[i]) return false;
+        return true;
+    };
+    if (!equal_fr(a_next, a_old - a_step) ||
+        !equal_fr(b_next, b_old - b_step))
+        throw std::runtime_error("update equality mismatch");
+
+    const auto generator = openings.generators().find(width_);
+    if (generator == openings.generators().end())
+        throw std::runtime_error("update generator is missing");
+    Commitment public_generators(width_, G1Jacobian_generator);
+    public_generators *= FrTensor(width_, generator->second.data());
+    const std::map<std::string, std::string> commitment_labels = {
+        {"A-next", "A-next"}, {"A-old", "A"},
+        {"A-step", "step-A"}, {"B-next", "B-next"},
+        {"B-old", "B"}, {"B-step", "step-B"}};
+    for (const std::string& role : roles) {
+        const auto registered = openings.commitments().find(
+            commitment_labels.at(role));
+        if (registered == openings.commitments().end() ||
+            registered->second.size() != 1)
+            throw std::runtime_error("update commitment is missing");
+        if (proof_sizes_.at(role) != 4 * ceilLog2(width_) + 1 ||
+            proof_elements_.at(role).size() != proof_sizes_.at(role))
+            throw std::runtime_error("update opening length mismatch");
+        const G1Jacobian_t commitment = parse_g1(registered->second[0]);
+        G1TensorJacobian public_commitment(1, commitment);
+        std::vector<G1Jacobian_t> proof;
+        for (const std::string& encoded : proof_elements_.at(role))
+            proof.push_back(parse_g1(encoded));
+        const std::vector<Fr_t>& point =
+            role[0] == 'A' ? points_[0] : points_[1];
+        if (!verify_multilinear_opening(public_generators,
+                public_commitment, point, parse_fr(claims_.at(role)), proof))
+            throw std::runtime_error("recorded update opening rejected");
+    }
+}

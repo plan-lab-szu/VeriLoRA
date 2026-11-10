@@ -60,11 +60,13 @@ std::string fr_text(const Fr_t& value) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const bool check_openings = argc == 3 &&
-        std::string(argv[2]) == "--check-openings";
+    const bool check_update = argc == 3 &&
+        std::string(argv[2]) == "--check-update";
+    const bool check_openings = check_update || (argc == 3 &&
+        std::string(argv[2]) == "--check-openings");
     if (argc != 2 && !check_openings) {
         std::cerr << "usage: verilora-replay-transcript TRACE "
-                     "[--check-openings]\n";
+                     "[--check-openings|--check-update]\n";
         return 2;
     }
     try {
@@ -78,6 +80,7 @@ int main(int argc, char** argv) {
         ProofTranscript transcript;
         transcript.state_hex = initial_state;
         OpeningTraceVerifier opening_verifier;
+        UpdateTraceVerifier update_verifier;
 
         enum Phase { Normal, AwaitLength, AwaitResponses } phase = Normal;
         std::string request;
@@ -92,13 +95,18 @@ int main(int argc, char** argv) {
                 if (phase != Normal)
                     throw std::runtime_error("incomplete challenge in trace");
                 if (check_openings) opening_verifier.finish();
+                if (check_update) update_verifier.finish(opening_verifier);
                 const std::string footer = read_bytes(in, 64);
                 check_hex(footer);
                 if (footer != transcript.state_hex)
                     throw std::runtime_error("transcript trace digest mismatch");
                 if (in.peek() != std::char_traits<char>::eof())
                     throw std::runtime_error("transcript trace has trailing bytes");
-                std::cout << (check_openings
+                std::cout << (check_update
+                    ? "TRANSCRIPT_UPDATE_ACCEPT openings=" +
+                        std::to_string(opening_verifier.verified_count()) +
+                        " update=1 "
+                    : check_openings
                     ? "TRANSCRIPT_OPENINGS_ACCEPT openings=" +
                         std::to_string(opening_verifier.verified_count()) + " "
                     : "TRANSCRIPT_TRACE_ACCEPT ")
@@ -129,6 +137,8 @@ int main(int argc, char** argv) {
                 expected = transcript.challenge_vec(request, count);
                 if (check_openings)
                     opening_verifier.on_challenge(request, expected);
+                if (check_update)
+                    update_verifier.on_challenge(request, expected);
                 response_index = 0;
                 phase = count ? AwaitResponses : Normal;
             } else if (tag.compare(0, 19, "challenge.response.") == 0) {
@@ -145,6 +155,7 @@ int main(int argc, char** argv) {
                 transcript.absorb(tag, value);
             }
             if (check_openings) opening_verifier.on_event(tag, value);
+            if (check_update) update_verifier.on_event(tag, value);
             ++events;
         }
     } catch (const std::exception& error) {

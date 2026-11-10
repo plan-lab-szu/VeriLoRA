@@ -3,8 +3,9 @@
 The standalone opening, linear equality and Hadamard programs exercise
 cross-process verification of individual relations. The training executable
 does not yet write their files. It can write a diagnostic transcript trace
-that a separate process replays and use that trace to check its twelve
-existing commitment openings. Other training relations remain unchecked;
+that a separate process replays, checks its twelve original commitment
+openings, and checks the SGD update equality with six additional openings.
+The update-step calculation and other training relations remain unchecked;
 see [TRANSCRIPT_TRACE_FORMAT.md](TRANSCRIPT_TRACE_FORMAT.md). Its twelve
 existing curve commitments cover
 the old and new LoRA parameters, gradients, update steps and four selected

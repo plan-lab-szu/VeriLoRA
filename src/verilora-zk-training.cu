@@ -266,6 +266,28 @@ void prove_commitment_opening(const Commitment& generators,
     timer.stop();
 }
 
+void prove_update_claim_opening(const Commitment& generators,
+                                const FrTensor& tensor,
+                                const G1TensorJacobian& commitment,
+                                const std::vector<Fr_t>& point,
+                                const Fr_t& expected,
+                                const std::string& label) {
+    std::vector<G1Jacobian_t> proof;
+    const Fr_t opened = prove_multilinear_opening(
+        generators, tensor, commitment, point, proof);
+    require_equal(opened, expected, label + "/claim");
+    proof_transcript_absorb_uint("update.opening." + label + ".size",
+                                 proof.size());
+    for (const G1Jacobian_t& element : proof)
+        proof_transcript_absorb_g1("update.opening." + label + ".element",
+                                    element);
+    ImmediateVerifyTimer timer;
+    if (!verify_multilinear_opening(
+            generators, commitment, point, expected, proof))
+        throw std::runtime_error(label + ": update opening rejected");
+    timer.stop();
+}
+
 void absorb_commitment(const std::string& tag,
                        const G1TensorJacobian& commitment) {
     proof_transcript_absorb("commitment.label", tag);
@@ -1553,6 +1575,8 @@ int run(uint batch, uint seq, const std::string& trace_path) {
     absorb_commitment("A-next", com_a_next);
     absorb_commitment("B-next", com_b_next);
     metrics.commitment += elapsed(start);
+    proof_transcript_absorb("relation", "sgd-update");
+    proof_transcript_absorb_uint("update.width", wa.size);
     const auto ua = random_vec(ceilLog2(wa.size));
     const auto ub = random_vec(ceilLog2(wb.size));
     start = Clock::now();
@@ -1602,6 +1626,19 @@ int run(uint batch, uint seq, const std::string& trace_path) {
                              "low-rank-activation-opening");
     prove_commitment_opening(gen_low_rank, dl, *com_h, batch, seq * RANK,
                              "low-rank-gradient-opening");
+    proof_transcript_absorb("relation", "sgd-update-openings");
+    prove_update_claim_opening(gen_grad, wa_next, com_a_next, ua,
+                               next_a_claim, "A-next");
+    prove_update_claim_opening(gen_grad, wa, com_a, ua,
+                               old_a_claim, "A-old");
+    prove_update_claim_opening(gen_grad, step_a, com_step_a, ua,
+                               step_a_claim, "A-step");
+    prove_update_claim_opening(gen_grad, wb_next, com_b_next, ub,
+                               next_b_claim, "B-next");
+    prove_update_claim_opening(gen_grad, wb, com_b, ub,
+                               old_b_claim, "B-old");
+    prove_update_claim_opening(gen_grad, step_b, com_step_b, ub,
+                               step_b_claim, "B-step");
     metrics.opening = elapsed(start);
     capture_immediate_verify(verify_cursor, metrics.opening_verify,
                              metrics.opening_verify_checks);
@@ -1655,7 +1692,7 @@ int run(uint batch, uint seq, const std::string& trace_path) {
                       ? model_digest : "unspecified")
               << " optimizer=sgd"
               << " learning_rate_q16=" << LR_Q
-              << " commitment_openings_verified=12"
+              << " commitment_openings_verified=18"
               << " challenge_source=sha256-fiat-shamir"
               << " verification_mode=immediate-verify"
               << " independent_verifier=false"

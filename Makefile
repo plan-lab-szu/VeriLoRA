@@ -121,6 +121,11 @@ test-transcript-trace: $(TRACE_REPLAY_TARGET) $(TRACE_FIXTURE_TARGET)
 test-training-openings: $(TRACE_REPLAY_TARGET)
 	python3 scripts/test-training-opening-trace.py results/training-b1.trace
 
+.PHONY: test-training-update
+TRAINING_UPDATE_TRACE ?= results/training-b1-update.trace
+test-training-update: $(TRACE_REPLAY_TARGET)
+	python3 scripts/test-training-update-trace.py $(TRAINING_UPDATE_TRACE)
+
 check:
 	scripts/check-release.sh
 

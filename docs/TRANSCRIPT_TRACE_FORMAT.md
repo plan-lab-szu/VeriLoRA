@@ -13,6 +13,14 @@ the twelve opening commitments to its earlier commitment record, derives each
 opening point and checks its opening equation. It still does not verify the
 matrix, lookup, rescaling or other training relations.
 
+With `--check-update`, it performs those twelve checks and also checks the SGD
+update at two transcript-derived points. For each LoRA matrix it verifies
+openings of the old parameter, update step and new parameter against their
+recorded commitments, then checks `new = old - step` in the field. These six
+additional openings are recorded after the existing twelve. This checks the
+update equality, subject to the commitment binding limitation below; it does
+not establish that the update step came from the gradients and learning rate.
+
 The binary format starts with six ASCII bytes `VLTRCE`, version byte `1`, a
 zero byte and a 64-byte lowercase hexadecimal initial transcript state. Each
 event has kind byte `1`, little-endian `uint32` tag and value lengths, then
@@ -29,10 +37,14 @@ messages, truncated records and mismatched final digests.
 ./build/verilora-zk-training 1 64 --trace results/training-b1.trace
 ./build/verilora-replay-transcript results/training-b1.trace
 ./build/verilora-replay-transcript results/training-b1.trace --check-openings
+./build/verilora-replay-transcript results/training-b1.trace --check-update
 make ARCH=sm_80 test-training-openings
+make ARCH=sm_80 test-training-update TRAINING_UPDATE_TRACE=results/training-b1.trace
 ```
 
 The trace may contain model metadata and tensor digests. It belongs under
 `results/`, which is ignored by Git. The initial state is stored in the trace
 and is not independently authenticated. A whole-step verifier must instead
 start from a defined public statement and check every typed relation record.
+The public generator scalars reveal their discrete-log relationships, so the
+current commitments do not provide a computational binding guarantee.

@@ -16,6 +16,12 @@ public:
                       const std::vector<Fr_t>& values);
     void finish() const;
     std::size_t verified_count() const { return verified_; }
+    const std::map<std::string, std::vector<std::string>>& commitments() const {
+        return commitments_;
+    }
+    const std::map<std::uint32_t, std::vector<Fr_t>>& generators() const {
+        return generators_;
+    }
 
 private:
     struct Opening {
@@ -40,6 +46,23 @@ private:
     std::size_t verified_ = 0;
 
     void verify_opening();
+};
+
+class UpdateTraceVerifier {
+public:
+    void on_event(const std::string& tag, const std::string& value);
+    void on_challenge(const std::string& request,
+                      const std::vector<Fr_t>& values);
+    void finish(const OpeningTraceVerifier& openings) const;
+
+private:
+    bool update_seen_ = false;
+    bool proofs_started_ = false;
+    std::uint32_t width_ = 0;
+    std::vector<std::vector<Fr_t>> points_;
+    std::map<std::string, std::string> claims_;
+    std::map<std::string, std::uint32_t> proof_sizes_;
+    std::map<std::string, std::vector<std::string>> proof_elements_;
 };
 
 #endif
