@@ -17,6 +17,9 @@ OPENING_FIXTURE_TARGET := $(BUILD_DIR)/write-opening-fixture
 OPENING_FILE_OBJ := $(BUILD_DIR)/opening-file.o
 LINEAR_VERIFY_TARGET := $(BUILD_DIR)/verilora-verify-linear
 LINEAR_FIXTURE_TARGET := $(BUILD_DIR)/write-linear-fixture
+HADAMARD_VERIFY_TARGET := $(BUILD_DIR)/verilora-verify-hadamard
+HADAMARD_FIXTURE_TARGET := $(BUILD_DIR)/write-hadamard-fixture
+HADAMARD_FILE_OBJ := $(BUILD_DIR)/hadamard-file.o
 .DEFAULT_GOAL := all
 
 COMMON_NAMES := bls12-381 ioutils commitment fr-tensor g1-tensor proof \
@@ -60,6 +63,12 @@ $(LINEAR_VERIFY_TARGET): src/verilora-verify-linear.cu $(OPENING_FILE_OBJ) $(COM
 $(LINEAR_FIXTURE_TARGET): scripts/write-linear-fixture.cu $(OPENING_FILE_OBJ) $(COMMON_OBJS)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
 
+$(HADAMARD_VERIFY_TARGET): src/verilora-verify-hadamard.cu $(HADAMARD_FILE_OBJ) $(OPENING_FILE_OBJ) $(COMMON_OBJS)
+	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
+
+$(HADAMARD_FIXTURE_TARGET): scripts/write-hadamard-fixture.cu $(HADAMARD_FILE_OBJ) $(OPENING_FILE_OBJ) $(COMMON_OBJS)
+	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
+
 $(BUILD_DIR)/%.o: src/%.cu
 	@mkdir -p $(BUILD_DIR)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) -dc $< -o $@
@@ -90,6 +99,10 @@ test-opening-file: $(OPENING_VERIFY_TARGET) $(OPENING_FIXTURE_TARGET)
 .PHONY: test-linear-file
 test-linear-file: $(LINEAR_VERIFY_TARGET) $(LINEAR_FIXTURE_TARGET)
 	python3 scripts/test-linear-file.py
+
+.PHONY: test-hadamard-file
+test-hadamard-file: $(HADAMARD_VERIFY_TARGET) $(HADAMARD_FIXTURE_TARGET)
+	python3 scripts/test-hadamard-file.py
 
 check:
 	scripts/check-release.sh

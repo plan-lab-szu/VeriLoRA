@@ -36,9 +36,10 @@
 - `src/proof-transcript.*`：Fiat–Shamir transcript。
 - `src/verify-timing.*`：进程内 verifier 判定计时。
 - `src/opening-file.*`、`src/verilora-verify-opening.cu`、
-  `src/verilora-verify-linear.cu`：独立进程验证单个多线性打开或线性相等
-  关系；尚未覆盖整步训练证明。文件格式见
-  [OPENING_FILE_FORMAT.md](OPENING_FILE_FORMAT.md)。
+  `src/verilora-verify-linear.cu`、`src/verilora-verify-hadamard.cu`：独立
+  进程验证单个多线性打开、线性相等或 Hadamard 关系；尚未覆盖整步训练证明。
+  文件格式见 [OPENING_FILE_FORMAT.md](OPENING_FILE_FORMAT.md) 与
+  [HADAMARD_FILE_FORMAT.md](HADAMARD_FILE_FORMAT.md)。
 
 当前承诺生成器可由公开标量重现，生成器之间的离散对数关系可知；
 因此现有承诺不能作为独立生成器的计算绑定承诺来主张安全性。
