@@ -365,6 +365,7 @@ void zkFCStacked::prove(const vector<Fr_t>& u_num, const vector<Fr_t>& v_num, co
     proof_transcript_absorb_fr("stacked-matmul.final-claim", final_claim);
     ImmediateVerifyTimer terminal_timer;
     auto opening = X.multi_dim_me({round_num, u_batch, round_input}, {num, batchSize, inputSize}) * W.multi_dim_me({round_num, round_input, u_output}, {num, inputSize, outputSize});
+    proof_transcript_absorb_fr("stacked-matmul.terminal-claim", opening);
     if (final_claim != opening) throw std::runtime_error("final claim != opening");
     terminal_timer.stop();
 }

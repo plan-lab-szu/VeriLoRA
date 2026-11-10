@@ -68,8 +68,10 @@ vector<Claim> Rescaling::prove(const FrTensor& X, const FrTensor& X_)
     auto rem = rem_tensor_ptr -> pad({rem_tensor_ptr -> size});
     auto lookup_rem = pad_lookup_query(rem, tl_rem.table.size, tl_rem.table(0));
     auto m = tl_rem.prep(lookup_rem);
+    proof_transcript_absorb_tensor("rescale.input", X);
     proof_transcript_absorb_tensor("rescale.quotient", X_);
     proof_transcript_absorb_tensor("rescale.remainder", rem);
+    proof_transcript_absorb_tensor("rescale.lookup-query", lookup_rem);
     proof_transcript_absorb_tensor("rescale.lookup-multiplicity", m);
     auto u = random_vec(ceilLog2(X.size));
 

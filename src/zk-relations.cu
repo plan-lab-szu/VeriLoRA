@@ -67,8 +67,12 @@ void zkrel_prove_linear_equal(const FrTensor& left,
     proof_transcript_absorb("relation", tag + "/linear-equal");
     proof_transcript_absorb_uint("relation.size", left.size);
     const auto u = random_vec(ceilLog2(left.size));
+    const Fr_t left_claim = left(u);
+    const Fr_t right_claim = right(u);
+    proof_transcript_absorb_fr("linear.left-claim", left_claim);
+    proof_transcript_absorb_fr("linear.right-claim", right_claim);
     ImmediateVerifyTimer timer;
-    require_fr(left(u), right(u), tag);
+    require_fr(left_claim, right_claim, tag);
     timer.stop();
     ++stats.linear_claims;
 }
@@ -89,10 +93,17 @@ void zkrel_prove_hadamard(const FrTensor& out,
     const auto u = random_vec(rounds);
     std::vector<Fr_t> v(rounds);
     std::vector<Polynomial> proof;
+    const Fr_t output_claim = out_padded(u);
+    proof_transcript_absorb_fr("hadamard.output-claim", output_claim);
     const Fr_t final_claim = multi_hadamard_sumchecks(
-        out_padded(u), {left_padded, right_padded}, u, v, proof);
+        output_claim, {left_padded, right_padded}, u, v, proof);
+    proof_transcript_absorb_fr("hadamard.final-claim", final_claim);
+    const Fr_t left_claim = left_padded(v);
+    const Fr_t right_claim = right_padded(v);
+    proof_transcript_absorb_fr("hadamard.left-claim", left_claim);
+    proof_transcript_absorb_fr("hadamard.right-claim", right_claim);
     ImmediateVerifyTimer terminal_timer;
-    require_fr(final_claim, left_padded(v) * right_padded(v),
+    require_fr(final_claim, left_claim * right_claim,
                tag + "/terminal");
     terminal_timer.stop();
     stats.hadamard_rounds += proof.size();
@@ -111,6 +122,7 @@ void zkrel_prove_lookup_range(const FrTensor& values,
     proof_transcript_absorb("relation", tag + "/lookup-range");
     proof_transcript_absorb_uint("relation.size", values.size);
     FrTensor multiplicity = prep_range_with_context(range, values, tag);
+    proof_transcript_absorb_tensor("lookup.query", values);
     proof_transcript_absorb_tensor("lookup.multiplicity", multiplicity);
     std::vector<Polynomial> proof;
     const auto challenges = random_vec(2);

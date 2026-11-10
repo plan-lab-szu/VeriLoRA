@@ -271,8 +271,14 @@ void prove_add(const FrTensor& out, const FrTensor& a, const FrTensor& b,
                const std::string& tag) {
     proof_transcript_absorb("relation", tag + "/add");
     const auto u = random_vec(ceilLog2(out.size));
+    const Fr_t output_claim = out(u);
+    const Fr_t left_claim = a(u);
+    const Fr_t right_claim = b(u);
+    proof_transcript_absorb_fr("add.output-claim", output_claim);
+    proof_transcript_absorb_fr("add.left-claim", left_claim);
+    proof_transcript_absorb_fr("add.right-claim", right_claim);
     ImmediateVerifyTimer timer;
-    require_equal(out(u), a(u) + b(u), tag);
+    require_equal(output_claim, left_claim + right_claim, tag);
     timer.stop();
 }
 
@@ -281,9 +287,13 @@ void prove_transpose(const FrTensor& a, const FrTensor& at,
     proof_transcript_absorb("relation", tag + "/transpose");
     const auto ur = random_vec(ceilLog2(rows));
     const auto uc = random_vec(ceilLog2(cols));
+    const Fr_t input_claim = a.multi_dim_me({ur, uc}, {rows, cols});
+    const Fr_t transposed_claim = at.multi_dim_me(
+        {uc, ur}, {cols, rows});
+    proof_transcript_absorb_fr("transpose.input-claim", input_claim);
+    proof_transcript_absorb_fr("transpose.output-claim", transposed_claim);
     ImmediateVerifyTimer timer;
-    require_equal(a.multi_dim_me({ur, uc}, {rows, cols}),
-                  at.multi_dim_me({uc, ur}, {cols, rows}), tag);
+    require_equal(input_claim, transposed_claim, tag);
     timer.stop();
 }
 
@@ -419,13 +429,14 @@ void prove_rope(const FrTensor& input, const FrTensor& output, uint tokens,
     const Fr_t half_u = random_vec(1)[0];
     const auto lane_u = random_vec(ceilLog2(HD / 2));
     const Fr_t one{1,0,0,0,0,0,0,0};
+    const Fr_t paired_claim = paired.multi_dim_me(
+        {head_u, {half_u}, lane_u}, {head_rows, 2, HD / 2});
+    const Fr_t input_claim = input.multi_dim_me(
+        {head_u, {one - half_u}, lane_u}, {head_rows, 2, HD / 2});
+    proof_transcript_absorb_fr("rope.paired-claim", paired_claim);
+    proof_transcript_absorb_fr("rope.input-claim", input_claim);
     ImmediateVerifyTimer pair_timer;
-    require_equal(
-        paired.multi_dim_me({head_u, {half_u}, lane_u},
-                            {head_rows, 2, HD / 2}),
-        input.multi_dim_me({head_u, {one - half_u}, lane_u},
-                           {head_rows, 2, HD / 2}),
-        tag + "/pair-permutation");
+    require_equal(paired_claim, input_claim, tag + "/pair-permutation");
     pair_timer.stop();
     ++metrics.nonlinear_stats.linear_claims;
     FrTensor left = input * a;
@@ -855,6 +866,8 @@ SoftmaxResult causal_softmax(const FrTensor& score, uint seq,
                  seq, seq, 1, metrics, "softmax/max-one-per-row");
     zkrel_prove_linear_equal(selector_rows, constant_tensor(seq, 1),
         metrics.nonlinear_stats, "softmax/max-one-per-row-value");
+    proof_transcript_absorb_tensor("softmax.lookup-query", out.shifted);
+    proof_transcript_absorb_tensor("softmax.lookup-output", out.mapped);
     proof_transcript_absorb_tensor("softmax.lookup-multiplicity",
                                    mapped_pair.second);
     const auto challenges = random_vec(3);
@@ -994,6 +1007,8 @@ FrTensor lookup_map(tLookupRangeMapping& lookup, const FrTensor& input,
     auto result = lookup_with_context(lookup, input, tag + "/lookup");
     witness += elapsed(start);
     start = Clock::now();
+    proof_transcript_absorb_tensor(tag + "/lookup-query", input);
+    proof_transcript_absorb_tensor(tag + "/lookup-output", result.first);
     proof_transcript_absorb_tensor(tag + "/lookup-multiplicity",
                                    result.second);
     const auto challenges = random_vec(3);
@@ -1503,9 +1518,21 @@ int run(uint batch, uint seq) {
     const auto ua = random_vec(ceilLog2(wa.size));
     const auto ub = random_vec(ceilLog2(wb.size));
     start = Clock::now();
+    const Fr_t next_a_claim = wa_next(ua);
+    const Fr_t old_a_claim = wa(ua);
+    const Fr_t step_a_claim = step_a(ua);
+    const Fr_t next_b_claim = wb_next(ub);
+    const Fr_t old_b_claim = wb(ub);
+    const Fr_t step_b_claim = step_b(ub);
+    proof_transcript_absorb_fr("update.A-next-claim", next_a_claim);
+    proof_transcript_absorb_fr("update.A-old-claim", old_a_claim);
+    proof_transcript_absorb_fr("update.A-step-claim", step_a_claim);
+    proof_transcript_absorb_fr("update.B-next-claim", next_b_claim);
+    proof_transcript_absorb_fr("update.B-old-claim", old_b_claim);
+    proof_transcript_absorb_fr("update.B-step-claim", step_b_claim);
     ImmediateVerifyTimer update_timer;
-    require_equal(wa_next(ua), wa(ua) - step_a(ua), "A-update");
-    require_equal(wb_next(ub), wb(ub) - step_b(ub), "B-update");
+    require_equal(next_a_claim, old_a_claim - step_a_claim, "A-update");
+    require_equal(next_b_claim, old_b_claim - step_b_claim, "B-update");
     update_timer.stop(2);
     metrics.update_proof += elapsed(start);
     metrics.update = elapsed(update_start);

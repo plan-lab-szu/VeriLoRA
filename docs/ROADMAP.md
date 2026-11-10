@@ -10,7 +10,7 @@ performance work comes afterwards.
 |---|---|
 | Single transformer layer (RMSNorm, attention with RoPE and causal softmax, SwiGLU), forward and backward | implemented; only layer 0 or synthetic weights of LLaMA-7B shape |
 | LoRA `dA`/`dB`, SGD update with fixed-point rescaling | implemented |
-| Fiat-Shamir transcript | **partial**: see WP1. Challenges depend only on relation names, sizes and some commitments; prover messages are not absorbed |
+| Fiat-Shamir transcript | **partial**: round polynomials, claims and current commitments are absorbed; some tensor commitments still occur after their first relation challenge (WP1) |
 | Independent verifier | **missing**: checks run inside the prover process on the prover's own values; proofs are not serialized |
 | Multiple layers | **missing** |
 | Zero-knowledge | **missing**: commitments have no blinding factor, sumchecks have no mask |

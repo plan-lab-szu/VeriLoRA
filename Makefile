@@ -11,6 +11,7 @@ TARGET := $(BUILD_DIR)/verilora-zk-training
 GUARD_TARGET := $(BUILD_DIR)/test-random-vec-guard
 BINDING_TARGET := $(BUILD_DIR)/test-transcript-binding
 FORGERY_TARGET := $(BUILD_DIR)/test-sumcheck-forgery
+TENSOR_BINDING_TARGET := $(BUILD_DIR)/test-tensor-binding
 .DEFAULT_GOAL := all
 
 COMMON_NAMES := bls12-381 ioutils commitment fr-tensor g1-tensor proof \
@@ -39,6 +40,9 @@ $(BINDING_TARGET): scripts/test-transcript-binding.cu $(COMMON_OBJS)
 $(FORGERY_TARGET): scripts/test-sumcheck-forgery.cu $(COMMON_OBJS)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
 
+$(TENSOR_BINDING_TARGET): scripts/test-tensor-binding.cu $(COMMON_OBJS)
+	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
+
 $(BUILD_DIR)/%.o: src/%.cu
 	@mkdir -p $(BUILD_DIR)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) -dc $< -o $@
@@ -57,6 +61,10 @@ test-fs-binding: $(BINDING_TARGET)
 .PHONY: test-fs-forgery
 test-fs-forgery: $(FORGERY_TARGET)
 	$(FORGERY_TARGET)
+
+.PHONY: test-fs-tensor-binding
+test-fs-tensor-binding: $(TENSOR_BINDING_TARGET)
+	$(TENSOR_BINDING_TARGET)
 
 check:
 	scripts/check-release.sh
