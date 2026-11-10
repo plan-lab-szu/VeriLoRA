@@ -1,0 +1,10 @@
+/build/
+/results/
+*.o
+*.d
+*.log
+*.bin
+.DS_Store
+__pycache__/
+.env
+.env.*

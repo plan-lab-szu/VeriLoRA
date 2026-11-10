@@ -1,0 +1,40 @@
+NVCC ?= nvcc
+ARCH ?= sm_80
+OPT ?= -O2
+
+CPP_STD := -std=c++14
+NVCC_FLAGS := -arch=$(ARCH) $(CPP_STD) $(OPT) -Xcompiler "-Wno-unused-result"
+INCLUDES := -Isrc
+
+BUILD_DIR := build
+TARGET := $(BUILD_DIR)/verilora-zk-training
+.DEFAULT_GOAL := all
+
+COMMON_NAMES := bls12-381 ioutils commitment fr-tensor g1-tensor proof \
+                polynomial zkfc tlookup rescaling zk-relations verify-timing \
+                proof-transcript multilinear-opening
+COMMON_OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(COMMON_NAMES)))
+TRAIN_OBJ := $(BUILD_DIR)/verilora-zk-training.o
+
+$(TRAIN_OBJ): src/tlookup.cuh src/zk-relations.cuh
+$(BUILD_DIR)/tlookup.o: src/tlookup.cuh
+
+.PHONY: all clean test check
+
+all: $(TARGET)
+
+$(TARGET): $(TRAIN_OBJ) $(COMMON_OBJS)
+	$(NVCC) $(NVCC_FLAGS) $^ -lcrypto -o $@
+
+$(BUILD_DIR)/%.o: src/%.cu
+	@mkdir -p $(BUILD_DIR)
+	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) -dc $< -o $@
+
+test: $(TARGET)
+	$(TARGET) 1 64
+
+check:
+	scripts/check-release.sh
+
+clean:
+	rm -rf $(BUILD_DIR)

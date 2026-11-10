@@ -1,0 +1,91 @@
+# VeriLoRA ZK Training
+
+本目录是从现有 CertLoRA/V-LoRA 原型中独立整理出的“可验证 LoRA 微调”实现。
+它只保留训练计算的证明链，不包含梯度裁剪、噪声采样、隐私会计或其他差分隐私组件。
+
+## 验证范围
+
+单次训练步覆盖：
+
+1. LLaMA-7B 形状单层的 RMSNorm、注意力、RoPE、causal Softmax 和 SwiGLU 前向关系；
+2. 上述算子的反向传播关系；
+3. V 投影上的 LoRA `A/B` 前向增量；
+4. LoRA 批梯度 `dA/dB`；
+5. 学习率缩放、定点重缩放与 SGD 参数更新；
+6. 旧参数、梯度、更新步、新参数及关键低秩 witness 的承诺与打开。
+
+矩阵关系使用 Sumcheck，逐元素乘法使用 Hadamard Sumcheck，离散非线性与
+范围关系使用 Lookup，定点除法使用商余关系，线性等式使用随机点 MLE 检查。
+
+## 系统要求
+
+- Linux x86-64
+- NVIDIA GPU 与兼容驱动
+- CUDA/NVCC
+- OpenSSL `libcrypto`
+- GNU Make
+
+默认目标架构为 `sm_80`。其他 GPU 可通过 `ARCH` 覆盖。
+
+## 构建与运行
+
+```bash
+make -j2
+./build/verilora-zk-training 1 64
+```
+
+成功运行必须输出：
+
+```text
+VERILORA_ZK_TRAINING_ACCEPT
+```
+
+支持的固定配置为 `B=1/2`、`S=64`、LoRA rank 8：
+
+```bash
+./build/verilora-zk-training 2 64
+```
+
+## 静态发布检查
+
+不需要 GPU：
+
+```bash
+scripts/check-release.sh
+```
+
+该检查会验证发布文件、脚本语法、Makefile 依赖图、匿名性边界，并确认目录中
+不存在差分隐私实现关键词或被排除的旧模块。
+
+## 负向测试
+
+```bash
+scripts/run-tamper-tests.sh
+```
+
+脚本注入前向、非线性、参数更新和承诺篡改。每个用例都应输出
+`VERILORA_ZK_TRAINING_REJECT` 并返回状态码 2。
+
+## 可选真实权重
+
+默认使用确定性的合成张量，不需要下载模型。若已有兼容的 Llama-2-7B
+layer-0 Q16 权重目录，可设置：
+
+```bash
+VERILORA_WEIGHT_DIR=/path/to/q16-layer0 \
+VERILORA_MODEL_REVISION=<40-hex-revision> \
+VERILORA_MODEL_DIGEST=<64-hex-digest> \
+./build/verilora-zk-training 1 64
+```
+
+## 重要边界
+
+这是研究原型，而不是生产级零知识证明系统：
+
+- prover 与 verifier 检查目前在同一进程执行；
+- proof 尚未序列化供独立 verifier 重放；
+- 当前承诺没有随机盲因子；
+- Sumcheck 没有零知识 mask。
+
+因此本目录证明的是所列训练关系的可验证执行，不应表述为完整零知识协议。
+更详细的关系映射见 [docs/ZK_TRAINING_SCOPE.md](docs/ZK_TRAINING_SCOPE.md)。
