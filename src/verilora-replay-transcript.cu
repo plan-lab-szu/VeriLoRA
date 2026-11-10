@@ -78,7 +78,8 @@ int main(int argc, char** argv) {
         const std::string initial_state = read_bytes(in, 64);
         check_hex(initial_state);
         ProofTranscript transcript;
-        transcript.state_hex = initial_state;
+        if (initial_state != transcript.state_hex)
+            throw std::runtime_error("transcript trace initial state mismatch");
         OpeningTraceVerifier opening_verifier;
         UpdateTraceVerifier update_verifier;
 

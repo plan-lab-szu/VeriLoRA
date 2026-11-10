@@ -49,7 +49,9 @@ make ARCH=sm_80 test-training-update TRAINING_UPDATE_TRACE=results/training-b1.t
 
 The trace may contain model metadata and tensor digests. It belongs under
 `results/`, which is ignored by Git. The initial state is stored in the trace
-and is not independently authenticated. A whole-step verifier must instead
-start from a defined public statement and check every typed relation record.
+and must equal the verifier's own Fiat-Shamir domain state, including its
+independently configured `VERILORA_FS_ROOT` when set. A whole-step verifier
+must also start from a defined public statement and check every typed relation
+record.
 The public generator scalars reveal their discrete-log relationships, so the
 current commitments do not provide a computational binding guarantee.

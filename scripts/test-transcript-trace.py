@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Versioned transcript trace replay, tamper rejection and determinism."""
 
+import os
 import pathlib
 import re
 import subprocess
@@ -14,10 +15,14 @@ REPLAYER = ROOT / "build" / "verilora-replay-transcript"
 DIGEST = re.compile(r"transcript_digest=(0x[0-9a-f]{64})")
 
 
-def invoke(executable, path):
+def invoke(executable, path, root=None):
+    env = os.environ.copy()
+    env.pop("VERILORA_FS_ROOT", None)
+    if root is not None:
+        env["VERILORA_FS_ROOT"] = root
     return subprocess.run([str(executable), str(path)], cwd=ROOT,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          text=True, timeout=120)
+                          text=True, timeout=120, env=env)
 
 
 first_path = OUTPUT / "first.trace"
@@ -36,6 +41,17 @@ assert prover_digest and replayer_digest
 assert prover_digest.group(1) == replayer_digest.group(1)
 print("TRANSCRIPT_TRACE_ACCEPT", replayer_digest.group(1))
 print("TRANSCRIPT_TRACE_DETERMINISM_ACCEPT")
+
+foreign_path = OUTPUT / "foreign-root.trace"
+foreign = invoke(WRITER, foreign_path, root="foreign-transcript-root")
+assert foreign.returncode == 0, foreign.stdout
+foreign_replay = invoke(REPLAYER, foreign_path, root="foreign-transcript-root")
+assert foreign_replay.returncode == 0 and \
+    "TRANSCRIPT_TRACE_ACCEPT" in foreign_replay.stdout, foreign_replay.stdout
+rejected = invoke(REPLAYER, foreign_path)
+assert rejected.returncode == 2 and \
+    "transcript trace initial state mismatch" in rejected.stdout, rejected.stdout
+print("TRANSCRIPT_TRACE_FOREIGN_ROOT_REJECT")
 
 for label, offset in (("message", original.index(b"fixed")),
                       ("footer", len(original) - 64)):
