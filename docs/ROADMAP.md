@@ -4,6 +4,10 @@ Goal: make the implementation match the protocol and security statements of the
 NDSS 2026 VeriLoRA paper. This roadmap covers correctness and completeness;
 performance work comes afterwards.
 
+For a scoped, reproducible single-step research artifact, see
+[RESEARCH_PROTOTYPE_PLAN.md](RESEARCH_PROTOTYPE_PLAN.md). It records a narrower
+target and does not replace the full roadmap below.
+
 ## Current state
 
 | Capability | Status |
