@@ -12,8 +12,18 @@
 
 namespace {
 
-static_assert(sizeof(G1Jacobian_t) == 36 * sizeof(std::uint32_t),
-              "G1Jacobian_t must be packed as 36 uint32 limbs");
+std::vector<verilora_unit::UnitMontJacobian> pack_mont_jacobian(
+    const std::vector<G1Jacobian_t>& points) {
+    std::vector<verilora_unit::UnitMontJacobian> packed(points.size());
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        for (std::size_t limb = 0; limb < 12; ++limb) {
+            packed[i].x[limb] = points[i].x.val[limb];
+            packed[i].y[limb] = points[i].y.val[limb];
+            packed[i].z[limb] = points[i].z.val[limb];
+        }
+    }
+    return packed;
+}
 
 void check_cuda(cudaError_t status, const char* operation) {
     if (status != cudaSuccess)
@@ -162,14 +172,10 @@ bool verify_multilinear_opening(
                 "verify_multilinear_opening commitment copy");
         }
         const std::vector<UnitG1Affine> com_cpu =
-            g1_batch_from_mont_jacobian_checked(
-                reinterpret_cast<const std::uint32_t*>(host_com.data()),
-                host_com.size());
+            g1_batch_from_mont_jacobian_checked(pack_mont_jacobian(host_com));
 
         const std::vector<UnitG1Affine> proof_cpu =
-            g1_batch_from_mont_jacobian_checked(
-                reinterpret_cast<const std::uint32_t*>(proof.data()),
-                proof.size());
+            g1_batch_from_mont_jacobian_checked(pack_mont_jacobian(proof));
 
         std::vector<G1Jacobian_t> host_gen(generator.size);
         if (generator.size > 0) {
@@ -181,9 +187,7 @@ bool verify_multilinear_opening(
                 "verify_multilinear_opening generator copy");
         }
         const std::vector<UnitG1Affine> gen_cpu =
-            g1_batch_from_mont_jacobian_checked(
-                reinterpret_cast<const std::uint32_t*>(host_gen.data()),
-                host_gen.size());
+            g1_batch_from_mont_jacobian_checked(pack_mont_jacobian(host_gen));
 
         return verilora_legacy_cpu::verify_legacy_multilinear_opening_cpu(
             gen_cpu, com_cpu, point_cpu, opening_cpu, proof_cpu);

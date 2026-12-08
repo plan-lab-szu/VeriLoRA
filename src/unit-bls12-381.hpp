@@ -117,11 +117,17 @@ UnitG1Affine g1_from_mont_jacobian_checked(const std::uint32_t x[12],
                                             const std::uint32_t y[12],
                                             const std::uint32_t z[12]);
 
-// Parallel thread-safe batch conversion of contiguous 36-u32 (x[12], y[12], z[12])
-// Montgomery Jacobian points to validated canonical affine G1 points.
+// Typed host-side representation of GPU Montgomery Jacobian (X, Y, Z) limbs.
+struct UnitMontJacobian {
+    std::array<std::uint32_t, 12> x{};
+    std::array<std::uint32_t, 12> y{};
+    std::array<std::uint32_t, 12> z{};
+};
+
+// Parallel thread-safe batch conversion of Montgomery Jacobian points to
+// validated canonical affine G1 points.
 std::vector<UnitG1Affine> g1_batch_from_mont_jacobian_checked(
-    const std::uint32_t* xyz_limbs,
-    std::size_t count);
+    const std::vector<UnitMontJacobian>& points);
 void g1_to_mont_jacobian(const UnitG1Affine& point,
                          std::uint32_t x[12],
                          std::uint32_t y[12],

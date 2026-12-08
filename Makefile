@@ -52,7 +52,7 @@ COMMON_OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(COMMON_NAMES))) $(LEGA
 TRAIN_OBJ := $(BUILD_DIR)/verilora-zk-training.o
 
 $(TRAIN_OBJ): src/tlookup.cuh src/zk-relations.cuh
-$(BUILD_DIR)/tlookup.o: src/tlookup.cuh
+$(BUILD_DIR)/tlookup.o: src/tlookup.cuh src/unit-bls12-381.hpp
 $(BUILD_DIR)/proof-transcript.o: src/sha256.hpp
 $(BUILD_DIR)/unit-bls12-381.o: src/unit-bls12-381.hpp src/sha256.hpp
 $(BUILD_DIR)/unit-transcript.o: src/unit-transcript.hpp src/unit-bls12-381.hpp src/sha256.hpp

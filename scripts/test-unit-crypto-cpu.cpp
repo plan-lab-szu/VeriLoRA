@@ -220,6 +220,49 @@ void test_canonical_and_curve_subgroup() {
     require_reject_code([&]() { (void)g1_from_bytes_aff96(g1_buf); },
                         "ERR_POINT_NOT_IN_SUBGROUP", "order-3r G+(0,2)");
 
+    // 7. Parallel batch Montgomery-Jacobian conversion (count = 256 >= 128):
+    //    honest round-trip + worker-thread rejection for off-curve, non-subgroup,
+    //    and malformed Z=0 infinity injected at index 200.
+    {
+        const std::size_t batch_n = 256;
+        std::vector<UnitG1Affine> expected(batch_n);
+        std::vector<UnitMontJacobian> packed(batch_n);
+        UnitG1Affine cur = gen;
+        for (std::size_t i = 0; i < batch_n; ++i) {
+            expected[i] = (i % 17 == 0) ? g1_infinity() : cur;
+            g1_to_mont_jacobian(expected[i], packed[i].x.data(),
+                                packed[i].y.data(), packed[i].z.data());
+            cur = g1_add(cur, gen);
+        }
+        const std::vector<UnitG1Affine> decoded =
+            g1_batch_from_mont_jacobian_checked(packed);
+        require_true(decoded == expected,
+                     "parallel batch Mont-Jacobian round-trip (n=256)");
+
+        std::vector<UnitMontJacobian> bad_off = packed;
+        g1_to_mont_jacobian(off_curve, bad_off[200].x.data(),
+                            bad_off[200].y.data(), bad_off[200].z.data());
+        require_reject_code(
+            [&]() { (void)g1_batch_from_mont_jacobian_checked(bad_off); },
+            "ERR_POINT_NOT_ON_CURVE", "parallel batch off-curve at index 200");
+
+        std::vector<UnitMontJacobian> bad_sub = packed;
+        g1_to_mont_jacobian(order3, bad_sub[200].x.data(),
+                            bad_sub[200].y.data(), bad_sub[200].z.data());
+        require_reject_code(
+            [&]() { (void)g1_batch_from_mont_jacobian_checked(bad_sub); },
+            "ERR_POINT_NOT_IN_SUBGROUP", "parallel batch order-3 at index 200");
+
+        std::vector<UnitMontJacobian> bad_inf = packed;
+        bad_inf[200].x.fill(0U);
+        bad_inf[200].y.fill(0U);
+        bad_inf[200].z.fill(0U);
+        bad_inf[200].x[0] = 7U;
+        require_reject_code(
+            [&]() { (void)g1_batch_from_mont_jacobian_checked(bad_inf); },
+            "ERR_POINT_NOT_ON_CURVE", "parallel batch malformed Z=0 at index 200");
+    }
+
     std::cout << "CPU_CURVE_SUBGROUP_ACCEPT\n";
 }
 
@@ -260,6 +303,12 @@ void test_safe_generators_kat() {
     require_reject_code(
         []() { (void)derive_safe_generator(2, "hyrax-col", 0); },
         "ERR_UNSUPPORTED_GENERATOR_SUITE", "suite 2");
+    require_reject_code(
+        []() { (void)derive_safe_generators_range(1, "", 0, 0); },
+        "ERR_BOUNDS", "empty tag with count=0");
+    require_reject_code(
+        []() { (void)derive_safe_generators_range(1, std::string(129, 'a'), 0, 0); },
+        "ERR_BOUNDS", "oversized tag with count=0");
 
     std::cout << "CPU_SAFE_GENERATORS_KAT_ACCEPT\n";
 }

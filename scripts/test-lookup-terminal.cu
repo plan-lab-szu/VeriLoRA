@@ -61,9 +61,13 @@ int main() {
     const Fr_t zero{0, 0, 0, 0, 0, 0, 0, 0};
     const Fr_t one{1, 0, 0, 0, 0, 0, 0, 0};
     const Fr_t two{2, 0, 0, 0, 0, 0, 0, 0};
+    const Fr_t modulus_r{0x00000001U, 0xffffffffU, 0xfffe5bfeU, 0x53bda402U,
+                         0x09a1d805U, 0x3339d808U, 0x299d7d48U, 0x73eda753U};
     if (!verify_lookup_terminal(one, one, zero, one, zero, zero,
                                 one, zero, one, one) ||
         verify_lookup_terminal(two, one, zero, one, zero, zero,
+                               one, zero, one, one) ||
+        verify_lookup_terminal(one, one, modulus_r, one, zero, zero,
                                one, zero, one, one))
         throw std::runtime_error("lookup terminal tamper accepted");
     std::cout << "LOOKUP_TERMINAL_TAMPER_REJECT\n";

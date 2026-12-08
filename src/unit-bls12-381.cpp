@@ -827,21 +827,18 @@ UnitG1Affine g1_from_mont_jacobian_checked(const std::uint32_t x[12],
 }
 
 std::vector<UnitG1Affine> g1_batch_from_mont_jacobian_checked(
-    const std::uint32_t* xyz_limbs,
-    std::size_t count) {
+    const std::vector<UnitMontJacobian>& points) {
+    const std::size_t count = points.size();
     std::vector<UnitG1Affine> out(count);
     if (count == 0) return out;
-    if (!xyz_limbs) {
-        throw UnitProofError("ERR_BOUNDS", "null Montgomery Jacobian batch pointer");
-    }
     const unsigned hw = std::thread::hardware_concurrency();
     const std::size_t max_threads = hw == 0 ? 1 : std::min<std::size_t>(hw, 16);
     const std::size_t threads =
         (count < 128) ? 1 : std::max<std::size_t>(1, std::min(max_threads, count / 64));
     if (threads <= 1) {
         for (std::size_t i = 0; i < count; ++i) {
-            const std::uint32_t* p = xyz_limbs + i * 36;
-            out[i] = g1_from_mont_jacobian_checked(p, p + 12, p + 24);
+            out[i] = g1_from_mont_jacobian_checked(
+                points[i].x.data(), points[i].y.data(), points[i].z.data());
         }
         return out;
     }
@@ -863,8 +860,9 @@ std::vector<UnitG1Affine> g1_batch_from_mont_jacobian_checked(
             auto task = [&, t, begin, end]() {
                 try {
                     for (std::size_t i = begin; i < end; ++i) {
-                        const std::uint32_t* p = xyz_limbs + i * 36;
-                        out[i] = g1_from_mont_jacobian_checked(p, p + 12, p + 24);
+                        out[i] = g1_from_mont_jacobian_checked(
+                            points[i].x.data(), points[i].y.data(),
+                            points[i].z.data());
                     }
                 } catch (...) {
                     errors[t] = std::current_exception();
@@ -1133,6 +1131,9 @@ std::vector<UnitG1Affine> derive_safe_generators_range(
         throw UnitProofError("ERR_UNSUPPORTED_GENERATOR_SUITE",
                              "unsupported generator_suite_id=" +
                                  std::to_string(suite_id));
+    }
+    if (family_tag.empty() || family_tag.size() > 128) {
+        throw UnitProofError("ERR_BOUNDS", "invalid generator family tag length");
     }
     if (count > 0 &&
         start_index > std::numeric_limits<std::uint64_t>::max() -

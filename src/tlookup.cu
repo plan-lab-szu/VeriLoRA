@@ -1,16 +1,47 @@
 #include "tlookup.cuh"
 #include "proof-transcript.cuh"
+#include "unit-bls12-381.hpp"
 #include "verify-timing.cuh"
 #include "proof.cuh"
 
+namespace {
+
+bool fr_to_unit_checked(const Fr_t& src, verilora_unit::UnitFr& out) {
+    for (std::size_t i = 0; i < 8; ++i) {
+        out.limbs[i] = src.val[i];
+    }
+    return verilora_unit::fr_is_canonical(out);
+}
+
+}  // namespace
+
+// Pure-CPU lookup terminal equation check (zero GPU kernel launches).
 bool verify_lookup_terminal(
     const Fr_t& claim, const Fr_t& a, const Fr_t& s,
     const Fr_t& b, const Fr_t& t, const Fr_t& m,
     const Fr_t& alpha, const Fr_t& beta,
     const Fr_t& inverse_size_ratio, const Fr_t& alpha_square) {
-    return claim == alpha * a * (s + beta) +
-        inverse_size_ratio * alpha_square * b * (t + beta) +
-        a - inverse_size_ratio * m * b;
+    using namespace verilora_unit;
+    UnitFr u_claim{}, u_a{}, u_s{}, u_b{}, u_t{}, u_m{};
+    UnitFr u_alpha{}, u_beta{}, u_inv_ratio{}, u_alpha_sq{};
+    if (!fr_to_unit_checked(claim, u_claim) ||
+        !fr_to_unit_checked(a, u_a) ||
+        !fr_to_unit_checked(s, u_s) ||
+        !fr_to_unit_checked(b, u_b) ||
+        !fr_to_unit_checked(t, u_t) ||
+        !fr_to_unit_checked(m, u_m) ||
+        !fr_to_unit_checked(alpha, u_alpha) ||
+        !fr_to_unit_checked(beta, u_beta) ||
+        !fr_to_unit_checked(inverse_size_ratio, u_inv_ratio) ||
+        !fr_to_unit_checked(alpha_square, u_alpha_sq)) {
+        return false;
+    }
+    const UnitFr term1 = fr_mul(fr_mul(u_alpha, u_a), fr_add(u_s, u_beta));
+    const UnitFr term2 = fr_mul(
+        fr_mul(fr_mul(u_inv_ratio, u_alpha_sq), u_b), fr_add(u_t, u_beta));
+    const UnitFr term3 = fr_sub(u_a, fr_mul(fr_mul(u_inv_ratio, u_m), u_b));
+    const UnitFr rhs = fr_add(fr_add(term1, term2), term3);
+    return u_claim == rhs;
 }
 
 // Some utils
