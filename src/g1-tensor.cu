@@ -86,7 +86,7 @@ class DeviceBuffer {
 };
 
 template <typename T>
-uint checked_file_count(const string& filename, const char* context) {
+std::vector<T> read_host_bin(const string& filename, const char* context) {
     std::ifstream input(filename, std::ios::binary | std::ios::ate);
     if (!input) {
         throw std::runtime_error(
@@ -102,26 +102,25 @@ uint checked_file_count(const string& filename, const char* context) {
         throw std::runtime_error(
             std::string("G1Tensor: ") + context + ": element count overflow");
     }
-    return static_cast<uint>(count);
-}
-
-template <typename T>
-void load_device_bin(const string& filename, T* dst, uint count, const char* context) {
     const size_t bytes = checked_byte_size(count, sizeof(T), context);
-    if (bytes == 0) return;
-    std::ifstream input(filename, std::ios::binary);
+    std::vector<T> host(static_cast<size_t>(count));
+    input.seekg(0, std::ios::beg);
     if (!input) {
         throw std::runtime_error(
-            std::string("G1Tensor: ") + context + ": failed to open " + filename);
+            std::string("G1Tensor: ") + context + ": seek failed on " + filename);
     }
-    std::vector<char> host(bytes);
-    input.read(host.data(), static_cast<std::streamsize>(bytes));
-    if (!input || static_cast<size_t>(input.gcount()) != bytes) {
+    if (bytes > 0) {
+        input.read(reinterpret_cast<char*>(host.data()), static_cast<std::streamsize>(bytes));
+        if (!input || static_cast<size_t>(input.gcount()) != bytes) {
+            throw std::runtime_error(
+                std::string("G1Tensor: ") + context + ": short read on " + filename);
+        }
+    }
+    if (input.peek() != std::ifstream::traits_type::eof()) {
         throw std::runtime_error(
-            std::string("G1Tensor: ") + context + ": short read on " + filename);
+            std::string("G1Tensor: ") + context + ": trailing bytes after expected size on " + filename);
     }
-    check_g1_cuda(cudaMemcpy(dst, host.data(), bytes, cudaMemcpyHostToDevice),
-                  context);
+    return host;
 }
 
 template <typename T>
@@ -140,14 +139,16 @@ void save_device_bin(const string& filename, const T* src, uint count, const cha
     if (bytes > 0) {
         output.write(host.data(), static_cast<std::streamsize>(bytes));
     }
-    if (!output.good()) {
+    output.flush();
+    output.close();
+    if (!output) {
         throw std::runtime_error(
-            std::string("G1Tensor: ") + context + ": write failed on " + filename);
+            std::string("G1Tensor: ") + context + ": write/close failed on " + filename);
     }
 }
 
 uint g1_grid_size(uint n) {
-    return (n + G1NumThread - 1) / G1NumThread;
+    return static_cast<uint>((static_cast<uint64_t>(n) + G1NumThread - 1) / G1NumThread);
 }
 
 void check_kernel(const char* launch_ctx, const char* sync_ctx) {
@@ -255,12 +256,23 @@ void G1TensorAffine::save(const string& filename) const
     save_device_bin(filename, gpu_data, size, "affine save");
 }
 
-G1TensorAffine::G1TensorAffine(const string& filename)
-    : G1Tensor(checked_file_count<G1Affine_t>(filename, "affine load")), gpu_data(nullptr)
+G1TensorAffine::G1TensorAffine(const std::vector<G1Affine_t>& host_data)
+    : G1Tensor(static_cast<uint>(host_data.size())), gpu_data(nullptr)
 {
     DeviceBuffer<G1Affine_t> buf(size, "affine load cudaMalloc");
-    load_device_bin(filename, buf.get(), size, "affine load");
+    if (size > 0) {
+        check_g1_cuda(
+            cudaMemcpy(buf.get(), host_data.data(),
+                       checked_byte_size(size, sizeof(G1Affine_t), "affine load"),
+                       cudaMemcpyHostToDevice),
+            "affine load cudaMemcpy");
+    }
     gpu_data = buf.release();
+}
+
+G1TensorAffine::G1TensorAffine(const string& filename)
+    : G1TensorAffine(read_host_bin<G1Affine_t>(filename, "affine load"))
+{
 }
 
 G1Affine_t G1TensorAffine::operator()(uint idx) const
@@ -367,12 +379,23 @@ void G1TensorJacobian::save(const string& filename) const
     save_device_bin(filename, gpu_data, size, "jacobian save");
 }
 
-G1TensorJacobian::G1TensorJacobian(const string& filename)
-    : G1Tensor(checked_file_count<G1Jacobian_t>(filename, "jacobian load")), gpu_data(nullptr)
+G1TensorJacobian::G1TensorJacobian(const std::vector<G1Jacobian_t>& host_data)
+    : G1Tensor(static_cast<uint>(host_data.size())), gpu_data(nullptr)
 {
     DeviceBuffer<G1Jacobian_t> buf(size, "jacobian load cudaMalloc");
-    load_device_bin(filename, buf.get(), size, "jacobian load");
+    if (size > 0) {
+        check_g1_cuda(
+            cudaMemcpy(buf.get(), host_data.data(),
+                       checked_byte_size(size, sizeof(G1Jacobian_t), "jacobian load"),
+                       cudaMemcpyHostToDevice),
+            "jacobian load cudaMemcpy");
+    }
     gpu_data = buf.release();
+}
+
+G1TensorJacobian::G1TensorJacobian(const string& filename)
+    : G1TensorJacobian(read_host_bin<G1Jacobian_t>(filename, "jacobian load"))
+{
 }
 
 G1Jacobian_t G1TensorJacobian::operator()(uint idx) const
@@ -685,7 +708,8 @@ G1Jacobian_t G1TensorJacobian::sum() const
         "sum cudaMemcpy input");
 
     while (curSize > 1) {
-        const uint gridSize = (curSize + 2 * G1NumThread - 1) / (2 * G1NumThread);
+        const uint gridSize = static_cast<uint>(
+            (static_cast<uint64_t>(curSize) + 2ULL * G1NumThread - 1) / (2ULL * G1NumThread));
         G1Jacobian_sum_reduction<<<gridSize, G1NumThread, G1JacobianSharedMemorySize>>>(
             buf_input.get(), buf_output.get(), curSize);
         check_kernel("G1Jacobian_sum_reduction launch", "G1Jacobian_sum_reduction synchronize");
@@ -838,7 +862,8 @@ G1TensorJacobian G1TensorJacobian::rowwise_sum(uint nrow, uint ncol) const
         throw std::runtime_error("Incompatible dimensions");
     }
     uint curNumCol = ncol;
-    uint nextNumCol = (curNumCol + G1RowwiseSumTileWidth - 1) / G1RowwiseSumTileWidth;
+    uint nextNumCol = static_cast<uint>(
+        (static_cast<uint64_t>(curNumCol) + G1RowwiseSumTileWidth - 1) / G1RowwiseSumTileWidth);
     const uint64_t nextTotal = static_cast<uint64_t>(nrow) * static_cast<uint64_t>(nextNumCol);
 
     DeviceBuffer<G1Jacobian_t> buf_input(total, "rowwise_sum cudaMalloc input");
@@ -848,9 +873,11 @@ G1TensorJacobian G1TensorJacobian::rowwise_sum(uint nrow, uint ncol) const
                    cudaMemcpyDeviceToDevice),
         "rowwise_sum cudaMemcpy input");
 
-    const uint gridDimY = (nrow + G1RowwiseSumTileWidth - 1) / G1RowwiseSumTileWidth;
+    const uint gridDimY = static_cast<uint>(
+        (static_cast<uint64_t>(nrow) + G1RowwiseSumTileWidth - 1) / G1RowwiseSumTileWidth);
     while (curNumCol > 1) {
-        const uint gridDimX = (curNumCol + G1RowwiseSumTileWidth - 1) / G1RowwiseSumTileWidth;
+        const uint gridDimX = static_cast<uint>(
+            (static_cast<uint64_t>(curNumCol) + G1RowwiseSumTileWidth - 1) / G1RowwiseSumTileWidth);
         G1Jacobian_rowwise_sum_reduction<<<dim3(gridDimX, gridDimY),
                                            dim3(G1RowwiseSumTileWidth, G1RowwiseSumTileWidth)>>>(
             buf_input.get(), buf_output.get(), nrow, curNumCol, nextNumCol);
@@ -858,7 +885,8 @@ G1TensorJacobian G1TensorJacobian::rowwise_sum(uint nrow, uint ncol) const
                      "G1Jacobian_rowwise_sum_reduction synchronize");
         buf_input.swap(buf_output);
         curNumCol = nextNumCol;
-        nextNumCol = (curNumCol + G1RowwiseSumTileWidth - 1) / G1RowwiseSumTileWidth;
+        nextNumCol = static_cast<uint>(
+            (static_cast<uint64_t>(curNumCol) + G1RowwiseSumTileWidth - 1) / G1RowwiseSumTileWidth);
     }
 
     G1TensorJacobian out(nrow);

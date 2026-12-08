@@ -109,6 +109,9 @@ class G1TensorAffine: public G1Tensor
 
     G1TensorJacobian& operator*(const FrTensor&);
 
+    private:
+    explicit G1TensorAffine(const std::vector<G1Affine_t>& host_data);
+
     // friend class G1TensorJacobian;
 };
 
@@ -182,6 +185,9 @@ class G1TensorJacobian: public G1Tensor
     G1Jacobian_t operator()(const vector<Fr_t>& u) const;
 
     G1TensorJacobian rowwise_sum(uint nrow, uint ncol) const;
+
+    private:
+    explicit G1TensorJacobian(const std::vector<G1Jacobian_t>& host_data);
 
     // friend G1Jacobian_t G1_me(const G1TensorJacobian& t, vector<Fr_t>::const_iterator begin, vector<Fr_t>::const_iterator end);
 

@@ -7,18 +7,24 @@ jobs=${BUILD_JOBS:-2}
 mkdir -p "$result_dir"
 make -C "$repo_dir" -j"$jobs"
 
+honest_log="$result_dir/honest-control.log"
 if [[ "${SKIP_HONEST_CONTROL:-0}" != "1" ]]; then
-  honest_log="$result_dir/honest-control.log"
   set +e
   "$repo_dir/build/verilora-zk-training" 1 64 >"$honest_log" 2>&1
   honest_rc=$?
   set -e
-  if [[ $honest_rc -ne 0 ]] || ! grep -Eq '^VERILORA_ZK_TRAINING_ACCEPT ' "$honest_log"; then
-    echo "honest control failed (rc=$honest_rc)" >&2
+  honest_accept_count=$(grep -Ec '^VERILORA_ZK_TRAINING_ACCEPT ' "$honest_log" || true)
+  honest_reject_count=$(grep -Ec '^VERILORA_ZK_TRAINING_REJECT ' "$honest_log" || true)
+  honest_digest=$(grep -Em1 '^VERILORA_ZK_TRAINING_ACCEPT ' "$honest_log" | grep -Eo 'transcript_digest=0x[0-9a-f]{64}' || true)
+  if [[ $honest_rc -ne 0 ]] || [[ $honest_accept_count -ne 1 ]] || \
+     [[ $honest_reject_count -ne 0 ]] || [[ -z "$honest_digest" ]]; then
+    echo "honest control failed (rc=$honest_rc, accept=$honest_accept_count, reject=$honest_reject_count, digest=$honest_digest)" >&2
     cat "$honest_log" >&2
     exit 1
   fi
-  echo "honest-control: accepted ($(grep -Em1 '^VERILORA_ZK_TRAINING_ACCEPT ' "$honest_log" | grep -Eo 'transcript_digest=0x[0-9a-f]{64}'))"
+  echo "honest-control: accepted ($honest_digest)"
+else
+  rm -f "$honest_log"
 fi
 
 run_reject() {
@@ -30,11 +36,12 @@ run_reject() {
   env "$@" "$repo_dir/build/verilora-zk-training" 1 64 >"$log" 2>&1
   local rc=$?
   set -e
-  local reject_count
+  local accept_count reject_count
+  accept_count=$(grep -Ec '^VERILORA_ZK_TRAINING_ACCEPT ' "$log" || true)
   reject_count=$(grep -Ec '^VERILORA_ZK_TRAINING_REJECT ' "$log" || true)
-  if [[ $rc -ne 2 ]] || [[ $reject_count -ne 1 ]] || \
+  if [[ $rc -ne 2 ]] || [[ $accept_count -ne 0 ]] || [[ $reject_count -ne 1 ]] || \
      ! grep -Eq "^VERILORA_ZK_TRAINING_REJECT (${expected})$" "$log"; then
-    echo "tamper test failed: $name (rc=$rc, reject_lines=$reject_count, expected=$expected)" >&2
+    echo "tamper test failed: $name (rc=$rc, accept=$accept_count, reject=$reject_count, expected=$expected)" >&2
     cat "$log" >&2
     exit 1
   fi
