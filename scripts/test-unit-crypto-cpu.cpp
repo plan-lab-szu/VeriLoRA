@@ -261,6 +261,24 @@ void test_canonical_and_curve_subgroup() {
         require_reject_code(
             [&]() { (void)g1_batch_from_mont_jacobian_checked(bad_inf); },
             "ERR_POINT_NOT_ON_CURVE", "parallel batch malformed Z=0 at index 200");
+
+        // Parallel aff96 batch decoder (count = 256 >= 128): honest + malformed at index 200.
+        std::vector<std::uint8_t> aff_bytes(batch_n * 96U);
+        for (std::size_t i = 0; i < batch_n; ++i) {
+            g1_to_bytes_aff96(expected[i], aff_bytes.data() + i * 96U);
+        }
+        require_true(g1_batch_from_bytes_aff96(aff_bytes.data(), batch_n) == expected,
+                     "parallel batch aff96 round-trip (n=256)");
+        std::vector<std::uint8_t> bad_aff = aff_bytes;
+        g1_to_bytes_aff96(order3, bad_aff.data() + 200U * 96U);
+        require_reject_code(
+            [&]() { (void)g1_batch_from_bytes_aff96(bad_aff.data(), batch_n); },
+            "ERR_POINT_NOT_IN_SUBGROUP", "parallel batch aff96 order-3 at index 200");
+        std::vector<std::uint8_t> bad_aff_off = aff_bytes;
+        bad_aff_off[200U * 96U] ^= 1U;
+        require_reject_code(
+            [&]() { (void)g1_batch_from_bytes_aff96(bad_aff_off.data(), batch_n); },
+            "ERR_POINT_NOT_ON_CURVE", "parallel batch aff96 off-curve at index 200");
     }
 
     std::cout << "CPU_CURVE_SUBGROUP_ACCEPT\n";

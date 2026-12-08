@@ -1,0 +1,104 @@
+#ifndef VERILORA_UNIT_SCHEDULE_HPP
+#define VERILORA_UNIT_SCHEDULE_HPP
+
+#include "unit-format.hpp"
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace verilora_unit {
+
+struct UnitAffineTermSpec {
+    UnitFr coeff{};
+    UnitTensorView view{};
+
+    bool operator==(const UnitAffineTermSpec& o) const noexcept {
+        return coeff == o.coeff && view == o.view;
+    }
+};
+
+// Complete expected record entry in the deterministic S1 schedule (Section 8.3).
+struct UnitScheduledRecord {
+    std::uint32_t seq_idx = 0;
+    std::uint16_t record_type = 0;
+    std::uint8_t stage = 0;  // 1..6
+
+    // Populated for REC_COMMIT_TENSOR (0x01).
+    UnitTensorMeta commit_meta{};
+
+    // Populated for REC_AFFINE_EQUAL (0x03).
+    std::uint32_t rows = 0;
+    std::uint32_t cols = 0;
+    UnitFr const_term{};
+    std::vector<UnitAffineTermSpec> affine_terms;
+
+    // Populated for REC_ROPE_PAIR_PERM (0x05).
+    std::uint32_t num_tokens_heads = 0;
+    std::uint32_t half_hd = 0;
+    UnitTensorView perm_in{};
+    UnitTensorView perm_paired{};
+
+    // Populated for REC_HADAMARD (0x06) and REC_MASK_ZERO (0x0C).
+    UnitTensorView had_out{};
+    UnitTensorView had_left{};
+    UnitTensorView had_right{};
+
+    // Populated for REC_MATMUL (0x07).
+    std::uint32_t mm_m = 0;
+    std::uint32_t mm_k = 0;
+    std::uint32_t mm_n = 0;
+    UnitTensorView mm_a{};
+    UnitTensorView mm_b{};
+    UnitTensorView mm_c{};
+
+    // Populated for REC_LOOKUP_RANGE (0x08) and REC_LOOKUP_MAPPING (0x09).
+    std::uint32_t lu_query_D = 0;
+    std::uint32_t lu_table_N = 0;
+    std::int32_t lu_table_low = 0;
+    std::uint16_t lu_table_id = 0;
+    UnitTensorView lu_query_in{};
+    UnitTensorView lu_query_out{};
+    UnitTensorView lu_mult{};
+
+    // Populated for REC_RESCALE (0x0A).
+    std::uint32_t rs_scale_s = 0;
+    std::uint16_t rs_quotient_limbs = 0;
+    UnitTensorView rs_input{};
+    UnitTensorView rs_quotient{};
+    UnitTensorView rs_remainder{};
+    UnitTensorView rs_q_limbs{};
+    std::uint32_t rs_rem_mult_tid = 0;
+    std::uint32_t rs_ql_mult_tid = 0;
+    UnitTensorView rs_rem_query_view{};
+    UnitTensorView rs_ql_query_view{};
+    std::uint32_t rs_rem_query_D = 0;
+    std::uint32_t rs_ql_query_D = 0;
+};
+
+struct UnitSchedule {
+    std::uint32_t batch_size = 1;
+    std::uint32_t layer_start = 0;
+    std::vector<UnitTensorMeta> tensors;       // 0..16 boundaries + intermediates
+    std::vector<UnitScheduledRecord> records;  // exact 4591 (B=1) or 8655 (B=2)
+    std::array<std::uint32_t, 6> stage_counts{};
+};
+
+// Build the exact frozen S1 single-layer verification schedule (Section 8.2-8.3).
+// Self-verifies frozen tensor and per-stage record counts and ensures every
+// operand reference targets a previously registered tensor or valid sentinel.
+UnitSchedule build_s1_schedule(std::uint32_t batch_size,
+                               std::uint32_t layer_start = 0);
+
+// Deterministic lookup query view rule (Section 6.3 0x08/0x09):
+// query_D = max(E_src, table_N); uses VIEW_CONST_PAD(K, pad_const) iff
+// E_src < table_N or source has 2D padding, else VIEW_DIRECT.
+UnitTensorView unit_make_lookup_query_view(const UnitTensorMeta& src_meta,
+                                           std::uint32_t table_N,
+                                           const UnitFr& pad_const,
+                                           std::uint32_t& query_D_out);
+
+}  // namespace verilora_unit
+
+#endif

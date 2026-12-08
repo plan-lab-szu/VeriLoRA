@@ -1,0 +1,404 @@
+#include "unit-prover-registry.cuh"
+
+#include "safe-generators.cuh"
+#include "unit-ipa-gpu.cuh"
+
+#include <stdexcept>
+#include <utility>
+
+namespace verilora_gpu {
+namespace {
+
+using verilora_unit::UnitByteWriter;
+using verilora_unit::UnitG1Affine;
+using verilora_unit::UnitLayoutKind;
+using verilora_unit::UnitProofError;
+using verilora_unit::UnitRecordFrameHeader;
+using verilora_unit::UnitStatement;
+using verilora_unit::UnitTensorDecl;
+using verilora_unit::UnitTensorMeta;
+using verilora_unit::UnitTensorView;
+using verilora_unit::UnitTranscript;
+
+void check_reg_cuda(cudaError_t status, const char* context) {
+    if (status != cudaSuccess) {
+        throw std::runtime_error(std::string("unit_prover_registry: ") + context +
+                                 ": " + cudaGetErrorString(status));
+    }
+}
+
+uint reg_grid(std::uint64_t n) {
+    return static_cast<uint>((n + 255ULL) / 256ULL);
+}
+
+__global__ void unit_pad_2d_zero_kernel(const Fr_t* src,
+                                        Fr_t* dst,
+                                        uint logical_rows,
+                                        uint logical_cols,
+                                        uint phys_rows,
+                                        uint phys_cols) {
+    const std::size_t gid =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total =
+        static_cast<std::size_t>(phys_rows) * static_cast<std::size_t>(phys_cols);
+    if (gid >= total) return;
+    const uint r = static_cast<uint>(gid / phys_cols);
+    const uint c = static_cast<uint>(gid % phys_cols);
+    if (r < logical_rows && c < logical_cols) {
+        dst[gid] = src[static_cast<std::size_t>(r) * logical_cols + c];
+    } else {
+        dst[gid] = Fr_t{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+}
+
+__global__ void unit_check_2d_zero_pad_kernel(const Fr_t* phys,
+                                              uint logical_rows,
+                                              uint logical_cols,
+                                              uint phys_rows,
+                                              uint phys_cols,
+                                              int* bad_flag) {
+    const std::size_t gid =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total =
+        static_cast<std::size_t>(phys_rows) * static_cast<std::size_t>(phys_cols);
+    if (gid >= total) return;
+    const uint r = static_cast<uint>(gid / phys_cols);
+    const uint c = static_cast<uint>(gid % phys_cols);
+    if (r >= logical_rows || c >= logical_cols) {
+        const Fr_t v = phys[gid];
+        for (int i = 0; i < 8; ++i) {
+            if (v.val[i] != 0U) {
+                atomicExch(bad_flag, 1);
+                return;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+UnitProverContext::UnitProverContext(uint max_cols)
+    : G_col(derive_safe_generators_gpu(
+          verilora_unit::kGeneratorSuiteSha256TaiCofactorV1,
+          "hyrax-col",
+          0ULL,
+          max_cols)),
+      U_ipa(verilora_unit::derive_safe_generator(
+          verilora_unit::kGeneratorSuiteSha256TaiCofactorV1,
+          "hyrax-ipa-u",
+          0ULL)) {}
+
+FrTensor unit_pad_2d_zero_gpu(const FrTensor& logical,
+                              uint logical_rows,
+                              uint logical_cols,
+                              uint phys_rows,
+                              uint phys_cols) {
+    if (logical_rows == 0U || logical_cols == 0U ||
+        logical_rows > phys_rows || logical_cols > phys_cols) {
+        throw UnitProofError("ERR_BOUNDS", "unit_pad_2d_zero_gpu invalid dimensions");
+    }
+    const std::uint64_t logical_total =
+        static_cast<std::uint64_t>(logical_rows) * logical_cols;
+    const std::uint64_t phys_total =
+        static_cast<std::uint64_t>(phys_rows) * phys_cols;
+    if (phys_total > verilora_unit::kUnitMaxPhysElems ||
+        logical_total != static_cast<std::uint64_t>(logical.size)) {
+        throw UnitProofError("ERR_BOUNDS", "unit_pad_2d_zero_gpu size mismatch");
+    }
+    if (logical_rows == phys_rows && logical_cols == phys_cols) {
+        return FrTensor(logical);
+    }
+    FrTensor out(static_cast<uint>(phys_total));
+    unit_pad_2d_zero_kernel<<<reg_grid(phys_total), 256>>>(
+        logical.gpu_data, out.gpu_data, logical_rows, logical_cols,
+        phys_rows, phys_cols);
+    check_reg_cuda(cudaGetLastError(), "pad_2d_zero launch");
+    check_reg_cuda(cudaDeviceSynchronize(), "pad_2d_zero sync");
+    return out;
+}
+
+bool unit_check_2d_zero_padded_gpu(const FrTensor& phys,
+                                   uint logical_rows,
+                                   uint logical_cols,
+                                   uint phys_rows,
+                                   uint phys_cols) {
+    const std::uint64_t phys_total =
+        static_cast<std::uint64_t>(phys_rows) * phys_cols;
+    if (phys_total != static_cast<std::uint64_t>(phys.size) ||
+        logical_rows > phys_rows || logical_cols > phys_cols) {
+        return false;
+    }
+    if (logical_rows == phys_rows && logical_cols == phys_cols) {
+        return true;
+    }
+    int* d_bad = nullptr;
+    int bad = 0;
+    check_reg_cuda(cudaMalloc(&d_bad, sizeof(int)), "check_2d_zero malloc");
+    check_reg_cuda(cudaMemset(d_bad, 0, sizeof(int)), "check_2d_zero memset");
+    unit_check_2d_zero_pad_kernel<<<reg_grid(phys_total), 256>>>(
+        phys.gpu_data, logical_rows, logical_cols, phys_rows, phys_cols, d_bad);
+    cudaError_t launch_err = cudaGetLastError();
+    cudaError_t sync_err = cudaDeviceSynchronize();
+    cudaError_t copy_err =
+        cudaMemcpy(&bad, d_bad, sizeof(int), cudaMemcpyDeviceToHost);
+    cudaFree(d_bad);
+    check_reg_cuda(launch_err, "check_2d_zero launch");
+    check_reg_cuda(sync_err, "check_2d_zero sync");
+    check_reg_cuda(copy_err, "check_2d_zero copy");
+    return bad == 0;
+}
+
+UnitTensorRegistry::UnitTensorRegistry(const UnitProverContext& ctx,
+                                       std::uint32_t batch_size,
+                                       std::uint32_t layer_start)
+    : ctx_(ctx),
+      batch_size_(batch_size),
+      layer_start_(layer_start),
+      boundary_expected_(
+          verilora_unit::unit_expected_s1_boundaries(batch_size, layer_start)),
+      entries_(verilora_unit::kUnitS1BoundaryCount) {}
+
+void UnitTensorRegistry::register_boundary_phys(
+    std::uint32_t tid,
+    std::unique_ptr<FrTensor> phys_tensor) {
+    if (statement_finalized_) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "cannot register boundary after statement finalization");
+    }
+    if (tid >= verilora_unit::kUnitS1BoundaryCount) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "boundary tid out of range 0..16");
+    }
+    if (!phys_tensor) {
+        throw UnitProofError("ERR_BOUNDS", "null boundary witness tensor");
+    }
+    if (entries_[tid].registered) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "duplicate boundary registration for tid=" +
+                                 std::to_string(tid));
+    }
+    const UnitTensorMeta& meta = boundary_expected_[tid];
+    const std::uint64_t expected_elems =
+        static_cast<std::uint64_t>(meta.phys_rows) *
+        static_cast<std::uint64_t>(meta.phys_cols);
+    if (static_cast<std::uint64_t>(phys_tensor->size) != expected_elems) {
+        throw UnitProofError("ERR_BOUNDS",
+                             "boundary tensor physical size mismatch for tid=" +
+                                 std::to_string(tid));
+    }
+    if (meta.layout_kind == static_cast<std::uint8_t>(UnitLayoutKind::Padded2D) &&
+        (meta.logical_rows < meta.phys_rows || meta.logical_cols < meta.phys_cols)) {
+        if (!unit_check_2d_zero_padded_gpu(*phys_tensor, meta.logical_rows,
+                                           meta.logical_cols, meta.phys_rows,
+                                           meta.phys_cols)) {
+            throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                                 "Premise P1 violation: non-zero padding in boundary tid=" +
+                                     std::to_string(tid));
+        }
+    }
+
+    UnitTensorDecl decl{};
+    decl.meta = meta;
+    decl.row_commitments = unit_commit_rows_gpu(
+        ctx_.G_col, *phys_tensor, meta.phys_rows, meta.phys_cols);
+    decl.validate(layer_start_);
+
+    entries_[tid].decl = std::move(decl);
+    entries_[tid].gpu_witness = std::move(phys_tensor);
+    entries_[tid].registered = true;
+}
+
+void UnitTensorRegistry::register_boundary_logical(
+    std::uint32_t tid,
+    const FrTensor& logical_tensor) {
+    if (tid >= verilora_unit::kUnitS1BoundaryCount) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "boundary tid out of range 0..16");
+    }
+    const UnitTensorMeta& meta = boundary_expected_[tid];
+    const std::uint64_t logical_elems =
+        static_cast<std::uint64_t>(meta.logical_rows) *
+        static_cast<std::uint64_t>(meta.logical_cols);
+    if (static_cast<std::uint64_t>(logical_tensor.size) != logical_elems) {
+        throw UnitProofError("ERR_BOUNDS",
+                             "boundary tensor logical size mismatch for tid=" +
+                                 std::to_string(tid));
+    }
+    std::unique_ptr<FrTensor> phys;
+    if (meta.layout_kind == static_cast<std::uint8_t>(UnitLayoutKind::Padded2D) &&
+        (meta.logical_rows < meta.phys_rows || meta.logical_cols < meta.phys_cols)) {
+        phys.reset(new FrTensor(unit_pad_2d_zero_gpu(
+            logical_tensor, meta.logical_rows, meta.logical_cols,
+            meta.phys_rows, meta.phys_cols)));
+    } else {
+        phys.reset(new FrTensor(logical_tensor));
+    }
+    register_boundary_phys(tid, std::move(phys));
+}
+
+std::vector<std::uint8_t> UnitTensorRegistry::finalize_statement(
+    std::uint32_t scope_flags,
+    const std::array<std::uint8_t, 32>& model_digest,
+    const std::string& model_revision,
+    UnitTranscript& fs,
+    std::array<std::uint8_t, 32>& statement_sha256_out) {
+    if (statement_finalized_) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA", "statement already finalized");
+    }
+    UnitStatement st{};
+    st.scope_flags = scope_flags;
+    st.layer_start = layer_start_;
+    st.batch_size = batch_size_;
+    st.model_digest = model_digest;
+    st.model_revision = model_revision;
+    st.boundaries.reserve(verilora_unit::kUnitS1BoundaryCount);
+    for (std::uint32_t tid = 0; tid < verilora_unit::kUnitS1BoundaryCount; ++tid) {
+        if (!entries_[tid].registered) {
+            throw UnitProofError("ERR_UNKNOWN_TENSOR_ID",
+                                 "missing boundary commitment for tid=" +
+                                     std::to_string(tid));
+        }
+        st.boundaries.push_back(entries_[tid].decl);
+    }
+    std::vector<std::uint8_t> bytes = st.serialize();
+    statement_sha256_out =
+        verilora_unit::unit_sha256_bytes(bytes.data(), bytes.size());
+
+    // VLUNIT v1.0 Section 7.3 global initialization.
+    fs.absorb("statement.sha256", statement_sha256_out.data(),
+              statement_sha256_out.size());
+    statement_finalized_ = true;
+    return bytes;
+}
+
+std::uint32_t UnitTensorRegistry::commit_intermediate_phys(
+    std::uint32_t seq_idx,
+    const UnitTensorMeta& expected_meta,
+    std::unique_ptr<FrTensor> phys_tensor,
+    UnitTranscript& fs,
+    std::vector<std::uint8_t>& record_stream_out,
+    bool verify_zero_padding) {
+    if (!statement_finalized_) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "must finalize statement before committing intermediates");
+    }
+    if (!phys_tensor) {
+        throw UnitProofError("ERR_BOUNDS", "null intermediate witness tensor");
+    }
+    const std::uint32_t tid = static_cast<std::uint32_t>(entries_.size());
+    if (expected_meta.tensor_id != tid) {
+        throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                             "intermediate tensor_id out of sequence: got " +
+                                 std::to_string(expected_meta.tensor_id) +
+                                 " expected " + std::to_string(tid));
+    }
+    const std::uint64_t expected_elems =
+        static_cast<std::uint64_t>(expected_meta.phys_rows) *
+        static_cast<std::uint64_t>(expected_meta.phys_cols);
+    if (static_cast<std::uint64_t>(phys_tensor->size) != expected_elems) {
+        throw UnitProofError("ERR_BOUNDS",
+                             "intermediate tensor physical size mismatch for tid=" +
+                                 std::to_string(tid));
+    }
+    if (verify_zero_padding &&
+        expected_meta.layout_kind ==
+            static_cast<std::uint8_t>(UnitLayoutKind::Padded2D) &&
+        (expected_meta.logical_rows < expected_meta.phys_rows ||
+         expected_meta.logical_cols < expected_meta.phys_cols)) {
+        if (!unit_check_2d_zero_padded_gpu(
+                *phys_tensor, expected_meta.logical_rows,
+                expected_meta.logical_cols, expected_meta.phys_rows,
+                expected_meta.phys_cols)) {
+            throw UnitProofError("ERR_SUMCHECK_TERMINAL",
+                                 "non-zero padding in intermediate tensor tid=" +
+                                     std::to_string(tid));
+        }
+    }
+
+    UnitTensorDecl decl{};
+    decl.meta = expected_meta;
+    decl.row_commitments = unit_commit_rows_gpu(
+        ctx_.G_col, *phys_tensor, expected_meta.phys_rows, expected_meta.phys_cols);
+    decl.validate(layer_start_);
+
+    // Serialize REC_COMMIT_TENSOR payload and frame header.
+    UnitByteWriter payload_w;
+    decl.serialize(payload_w);
+
+    UnitByteWriter frame_w;
+    UnitRecordFrameHeader hdr{};
+    hdr.record_type = verilora_unit::kRecCommitTensor;
+    hdr.record_flags = 0U;
+    hdr.seq_idx = seq_idx;
+    hdr.payload_len = static_cast<std::uint32_t>(payload_w.buf.size());
+    hdr.serialize(frame_w);
+    frame_w.write_bytes(payload_w.buf.data(), payload_w.buf.size());
+    record_stream_out.insert(record_stream_out.end(),
+                             frame_w.buf.begin(), frame_w.buf.end());
+
+    // Exact VLUNIT v1.0 Section 7.3 transcript absorption (no in-process tensor digest).
+    UnitByteWriter rec_hdr_w;
+    rec_hdr_w.write_u16(verilora_unit::kRecCommitTensor);
+    rec_hdr_w.write_u32(seq_idx);
+    fs.absorb("rec.hdr", rec_hdr_w.buf.data(), rec_hdr_w.buf.size());
+
+    UnitByteWriter meta_w;
+    meta_w.write_u32(decl.meta.tensor_id);
+    meta_w.write_u16(decl.meta.role_id);
+    meta_w.write_u16(decl.meta.layer_idx);
+    meta_w.write_u8(decl.meta.layout_kind);
+    meta_w.write_u32(decl.meta.logical_rows);
+    meta_w.write_u32(decl.meta.logical_cols);
+    meta_w.write_u32(decl.meta.phys_rows);
+    meta_w.write_u32(decl.meta.phys_cols);
+    fs.absorb("commit.meta", meta_w.buf.data(), meta_w.buf.size());
+
+    for (std::size_t r = 0; r < decl.row_commitments.size(); ++r) {
+        fs.absorb_g1_aff96("commit.row." + std::to_string(r),
+                           decl.row_commitments[r]);
+    }
+
+    UnitCommittedTensor entry{};
+    entry.decl = std::move(decl);
+    entry.gpu_witness = std::move(phys_tensor);
+    entry.registered = true;
+    entries_.push_back(std::move(entry));
+    return tid;
+}
+
+const UnitCommittedTensor& UnitTensorRegistry::require_committed(
+    std::uint32_t tid) const {
+    if (tid >= entries_.size() || !entries_[tid].registered) {
+        throw UnitProofError("ERR_UNKNOWN_TENSOR_ID",
+                             "reference to uncommitted tensor_id=" +
+                                 std::to_string(tid));
+    }
+    return entries_[tid];
+}
+
+void UnitTensorRegistry::require_view_committed(const UnitTensorView& view) const {
+    view.validate_syntax();
+    if (view.is_public_sentinel()) return;
+    (void)require_committed(view.tensor_id);
+}
+
+const FrTensor& UnitTensorRegistry::require_witness(std::uint32_t tid) const {
+    const UnitCommittedTensor& entry = require_committed(tid);
+    if (!entry.gpu_witness) {
+        throw UnitProofError("ERR_BOUNDS",
+                             "GPU witness already released for tid=" +
+                                 std::to_string(tid));
+    }
+    return *entry.gpu_witness;
+}
+
+void UnitTensorRegistry::release_witness(std::uint32_t tid) {
+    if (tid >= entries_.size() || !entries_[tid].registered) {
+        throw UnitProofError("ERR_UNKNOWN_TENSOR_ID",
+                             "cannot release witness for uncommitted tid=" +
+                                 std::to_string(tid));
+    }
+    entries_[tid].gpu_witness.reset();
+}
+
+}  // namespace verilora_gpu

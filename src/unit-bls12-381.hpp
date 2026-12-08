@@ -109,6 +109,8 @@ void g1_validate_or_throw(const UnitG1Affine& point);
 
 UnitG1Affine g1_from_bytes_aff96(const std::uint8_t bytes[96]);
 void g1_to_bytes_aff96(const UnitG1Affine& point, std::uint8_t out[96]) noexcept;
+std::vector<UnitG1Affine> g1_batch_from_bytes_aff96(const std::uint8_t* bytes,
+                                                   std::size_t count);
 
 // Validate and convert GPU Montgomery Jacobian (X, Y, Z) to canonical affine G1.
 // Rejects non-canonical Fp limbs, malformed Z=0 infinity tuples, off-curve points,

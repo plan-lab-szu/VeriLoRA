@@ -38,16 +38,20 @@ LOOKUP_FIXTURE_TARGET := $(BUILD_DIR)/write-lookup-fixture
 LOOKUP_FILE_OBJ := $(BUILD_DIR)/lookup-file.o
 OPENING_TRACE_OBJ := $(BUILD_DIR)/opening-trace.o
 UNIT_CRYPTO_CPU_TARGET := $(BUILD_DIR)/test-unit-crypto-cpu
+UNIT_FORMAT_CPU_TARGET := $(BUILD_DIR)/test-unit-format-cpu
 UNIT_IPA_GPU_TARGET := $(BUILD_DIR)/test-unit-ipa-gpu
 UNIT_IPA_GPU_OBJ := $(BUILD_DIR)/test-unit-ipa-gpu.o
+UNIT_REGISTRY_GPU_TARGET := $(BUILD_DIR)/test-unit-registry-gpu
+UNIT_REGISTRY_GPU_OBJ := $(BUILD_DIR)/test-unit-registry-gpu.o
 .DEFAULT_GOAL := all
 
-UNIT_CPU_NAMES := unit-bls12-381 unit-transcript unit-ipa
+UNIT_CPU_NAMES := unit-bls12-381 unit-transcript unit-ipa unit-format unit-schedule
 UNIT_CPU_OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(UNIT_CPU_NAMES)))
 
 COMMON_NAMES := bls12-381 ioutils commitment fr-tensor g1-tensor proof \
                 polynomial zkfc tlookup rescaling zk-relations verify-timing \
-                proof-transcript multilinear-opening safe-generators unit-ipa-gpu
+                proof-transcript multilinear-opening safe-generators unit-ipa-gpu \
+                unit-prover-registry
 COMMON_OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(COMMON_NAMES))) $(LEGACY_CPU_OBJ) $(UNIT_CPU_OBJS)
 TRAIN_OBJ := $(BUILD_DIR)/verilora-zk-training.o
 
@@ -57,9 +61,12 @@ $(BUILD_DIR)/proof-transcript.o: src/sha256.hpp
 $(BUILD_DIR)/unit-bls12-381.o: src/unit-bls12-381.hpp src/sha256.hpp
 $(BUILD_DIR)/unit-transcript.o: src/unit-transcript.hpp src/unit-bls12-381.hpp src/sha256.hpp
 $(BUILD_DIR)/unit-ipa.o: src/unit-ipa.hpp src/unit-transcript.hpp src/unit-bls12-381.hpp
+$(BUILD_DIR)/unit-format.o: src/unit-format.hpp src/unit-ipa.hpp src/unit-bls12-381.hpp src/sha256.hpp
+$(BUILD_DIR)/unit-schedule.o: src/unit-schedule.hpp src/unit-format.hpp src/unit-ipa.hpp src/unit-bls12-381.hpp
 $(LEGACY_CPU_OBJ): src/legacy-opening-cpu.hpp src/unit-bls12-381.hpp src/unit-ipa.hpp src/sha256.hpp
 $(BUILD_DIR)/safe-generators.o: src/safe-generators.cuh src/unit-bls12-381.hpp
 $(BUILD_DIR)/unit-ipa-gpu.o: src/unit-ipa-gpu.cuh src/safe-generators.cuh src/unit-ipa.hpp
+$(BUILD_DIR)/unit-prover-registry.o: src/unit-prover-registry.cuh src/unit-format.hpp src/unit-transcript.hpp src/unit-ipa-gpu.cuh src/safe-generators.cuh
 $(BUILD_DIR)/commitment.o: src/commitment.cuh src/safe-generators.cuh
 $(BUILD_DIR)/g1-tensor.o: src/g1-tensor.cuh src/proof-file-validation.cuh src/unit-bls12-381.hpp
 $(BUILD_DIR)/multilinear-opening.o: src/multilinear-opening.cuh src/legacy-opening-cpu.hpp src/proof-file-validation.cuh src/unit-bls12-381.hpp
@@ -146,11 +153,22 @@ $(UNIT_CRYPTO_CPU_TARGET): scripts/test-unit-crypto-cpu.cpp $(UNIT_CPU_OBJS)
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CPU_FLAGS) $(INCLUDES) $^ -o $@
 
+$(UNIT_FORMAT_CPU_TARGET): scripts/test-unit-format-cpu.cpp $(UNIT_CPU_OBJS)
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CPU_FLAGS) $(INCLUDES) $^ -o $@
+
 $(UNIT_IPA_GPU_OBJ): scripts/test-unit-ipa-gpu.cu src/safe-generators.cuh src/unit-ipa-gpu.cuh src/unit-ipa.hpp src/proof-file-validation.cuh src/multilinear-opening.cuh
 	@mkdir -p $(BUILD_DIR)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) -dc $< -o $@
 
 $(UNIT_IPA_GPU_TARGET): $(UNIT_IPA_GPU_OBJ) $(COMMON_OBJS)
+	$(NVCC) $(NVCC_FLAGS) $^ -o $@
+
+$(UNIT_REGISTRY_GPU_OBJ): scripts/test-unit-registry-gpu.cu src/unit-prover-registry.cuh src/unit-schedule.hpp src/unit-format.hpp src/unit-ipa-gpu.cuh src/safe-generators.cuh
+	@mkdir -p $(BUILD_DIR)
+	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) -dc $< -o $@
+
+$(UNIT_REGISTRY_GPU_TARGET): $(UNIT_REGISTRY_GPU_OBJ) $(COMMON_OBJS)
 	$(NVCC) $(NVCC_FLAGS) $^ -o $@
 
 $(BUILD_DIR)/%.o: src/%.cpp
@@ -221,9 +239,17 @@ test-training-update: $(TRACE_REPLAY_TARGET)
 test-unit-crypto-cpu: $(UNIT_CRYPTO_CPU_TARGET)
 	$(UNIT_CRYPTO_CPU_TARGET)
 
+.PHONY: test-unit-format-cpu
+test-unit-format-cpu: $(UNIT_FORMAT_CPU_TARGET)
+	$(UNIT_FORMAT_CPU_TARGET)
+
 .PHONY: test-unit-ipa-gpu
 test-unit-ipa-gpu: $(UNIT_IPA_GPU_TARGET)
 	$(UNIT_IPA_GPU_TARGET)
+
+.PHONY: test-unit-registry-gpu
+test-unit-registry-gpu: $(UNIT_REGISTRY_GPU_TARGET)
+	$(UNIT_REGISTRY_GPU_TARGET)
 
 check:
 	scripts/check-release.sh

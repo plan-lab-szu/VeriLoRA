@@ -75,11 +75,13 @@ __global__ void unit_ipa_fold_scalars_kernel(const Fr_t* a_in,
                                              const Fr_t* b_in,
                                              Fr_t* a_out,
                                              Fr_t* b_out,
-                                             Fr_t xk_mont,
-                                             Fr_t xinv_mont,
+                                             Fr_t xk,
+                                             Fr_t xinv,
                                              uint nh) {
     const uint i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= nh) return;
+    const Fr_t xk_mont = blstrs__scalar__Scalar_mont(xk);
+    const Fr_t xinv_mont = blstrs__scalar__Scalar_mont(xinv);
     const Fr_t aL = a_in[i];
     const Fr_t aR = a_in[nh + i];
     const Fr_t bL = b_in[i];
@@ -104,19 +106,112 @@ __global__ void unit_ipa_fold_g1_kernel(const G1Jacobian_t* g_in,
     g_out[i] = blstrs__g1__G1Affine_add(left, right);
 }
 
-__global__ void unit_ipa_to_mont_pair_kernel(Fr_t xk, Fr_t xinv, Fr_t* out_pair) {
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        out_pair[0] = blstrs__scalar__Scalar_mont(xk);
-        out_pair[1] = blstrs__scalar__Scalar_mont(xinv);
+__device__ inline int dev_fr_msb(const Fr_t& s) {
+    for (int limb = 7; limb >= 0; --limb) {
+        const uint w = s.val[limb];
+        if (w != 0U) {
+            return limb * 32 + (31 - __clz(w));
+        }
     }
+    return -1;
 }
 
-std::pair<Fr_t, Fr_t> scalar_pair_to_mont_gpu(const Fr_t& xk, const Fr_t& xinv) {
-    FrTensor dev_pair(2);
-    unit_ipa_to_mont_pair_kernel<<<1, 1>>>(xk, xinv, dev_pair.gpu_data);
-    check_ipa_cuda(cudaGetLastError(), "to_mont_pair launch");
-    check_ipa_cuda(cudaDeviceSynchronize(), "to_mont_pair sync");
-    return {dev_pair(0), dev_pair(1)};
+// Exact plain-C++ `r - s` when 0 < s < r (avoids PTX register aliasing when
+// subtracting from constant zero). Returns false if s >= r.
+__device__ inline bool dev_fr_neg_canonical(const Fr_t& s, Fr_t& neg_out) {
+    const uint kR[8] = {
+        0x00000001U, 0xffffffffU, 0xfffe5bfeU, 0x53bda402U,
+        0x09a1d805U, 0x3339d808U, 0x299d7d48U, 0x73eda753U
+    };
+    std::int64_t borrow = 0;
+    for (int i = 0; i < 8; ++i) {
+        const std::int64_t diff =
+            static_cast<std::int64_t>(kR[i]) -
+            static_cast<std::int64_t>(s.val[i]) - borrow;
+        if (diff < 0) {
+            neg_out.val[i] = static_cast<uint>(diff + (1LL << 32));
+            borrow = 1;
+        } else {
+            neg_out.val[i] = static_cast<uint>(diff);
+            borrow = 0;
+        }
+    }
+    return borrow == 0 && dev_fr_msb(neg_out) >= 0;
+}
+
+__device__ inline G1Jacobian_t dev_g1_neg_canonical(const G1Jacobian_t& a) {
+    if (blstrs__fp__Fp_eq(a.z, blstrs__fp__Fp_ZERO)) {
+        return blstrs__g1__G1Affine_ZERO;
+    }
+    const uint kP[12] = {
+        0xffffaaabU, 0xb9feffffU, 0xb153ffffU, 0x1eabfffeU,
+        0xf6b0f624U, 0x6730d2a0U, 0xf38512bfU, 0x64774b84U,
+        0x434bacd7U, 0x4b1ba7b6U, 0x397fe69aU, 0x1a0111eaU
+    };
+    bool y_zero = true;
+    for (int i = 0; i < 12; ++i) {
+        if (a.y.val[i] != 0U) {
+            y_zero = false;
+            break;
+        }
+    }
+    if (y_zero) return a;
+    G1Jacobian_t out = a;
+    std::int64_t borrow = 0;
+    for (int i = 0; i < 12; ++i) {
+        const std::int64_t diff =
+            static_cast<std::int64_t>(kP[i]) -
+            static_cast<std::int64_t>(a.y.val[i]) - borrow;
+        if (diff < 0) {
+            out.y.val[i] = static_cast<uint>(diff + (1LL << 32));
+            borrow = 1;
+        } else {
+            out.y.val[i] = static_cast<uint>(diff);
+            borrow = 0;
+        }
+    }
+    return out;
+}
+
+// Fast subgroup scalar multiplication for prime-order G1 points ([r]P == O):
+// skips zero scalars, handles +/-1 in O(1), and scans from the top bit of
+// min_bitlen(s, r - s) instead of all 256 bits. Exact affine equivalence!
+__device__ inline G1Jacobian_t dev_g1_mul_subgroup_fast(const G1Jacobian_t& p,
+                                                        Fr_t s) {
+    int msb = dev_fr_msb(s);
+    if (msb < 0) return blstrs__g1__G1Affine_ZERO;
+    Fr_t neg_s{};
+    bool negate = false;
+    if (dev_fr_neg_canonical(s, neg_s)) {
+        const int neg_msb = dev_fr_msb(neg_s);
+        if (neg_msb >= 0 && neg_msb < msb) {
+            s = neg_s;
+            msb = neg_msb;
+            negate = true;
+        }
+    }
+    G1Jacobian_t acc = p;
+    for (int bit = msb - 1; bit >= 0; --bit) {
+        acc = blstrs__g1__G1Affine_double(acc);
+        if ((s.val[bit >> 5] >> (bit & 31)) & 1U) {
+            acc = blstrs__g1__G1Affine_add(acc, p);
+        }
+    }
+    return negate ? dev_g1_neg_canonical(acc) : acc;
+}
+
+__global__ void unit_commit_chunk_scale_kernel(const G1Jacobian_t* g_col,
+                                               const Fr_t* chunk_scalars,
+                                               G1Jacobian_t* out_scaled,
+                                               uint chunk_rows,
+                                               uint cols) {
+    const std::size_t gid =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total =
+        static_cast<std::size_t>(chunk_rows) * static_cast<std::size_t>(cols);
+    if (gid >= total) return;
+    const uint col = static_cast<uint>(gid % cols);
+    out_scaled[gid] = dev_g1_mul_subgroup_fast(g_col[col], chunk_scalars[gid]);
 }
 
 }  // namespace
@@ -137,25 +232,50 @@ std::vector<UnitG1Affine> unit_commit_rows_gpu(const G1TensorJacobian& G_col,
     if (cols > G_col.size || total != static_cast<std::uint64_t>(tensor.size)) {
         throw UnitProofError("ERR_BOUNDS", "unit_commit_rows_gpu shape mismatch");
     }
-    G1TensorJacobian g_prefix(cols);
-    check_ipa_cuda(
-        cudaMemcpy(g_prefix.gpu_data, G_col.gpu_data,
-                   static_cast<std::size_t>(cols) * sizeof(G1Jacobian_t),
-                   cudaMemcpyDeviceToDevice),
-        "commit_rows prefix copy");
-    G1TensorJacobian scaled = g_prefix * tensor;
-    G1TensorJacobian row_jac = scaled.rowwise_sum(rows, cols);
+    // Chunk row commitments to cap temporary GPU G1Jacobian buffer at ~150 MiB
+    // (1M G1Jacobian_t = 144 MiB) even for 4096x16384 or 16384x4096 matrices.
+    constexpr std::uint64_t kMaxChunkElems = 1ULL << 20;
+    uint chunk_rows = static_cast<uint>(
+        std::max<std::uint64_t>(1ULL, kMaxChunkElems / static_cast<std::uint64_t>(cols)));
+    if (chunk_rows > rows) chunk_rows = rows;
+
     std::vector<G1Jacobian_t> host_jac(rows);
-    check_ipa_cuda(
-        cudaMemcpy(host_jac.data(), row_jac.gpu_data,
-                   static_cast<std::size_t>(rows) * sizeof(G1Jacobian_t),
-                   cudaMemcpyDeviceToHost),
-        "commit_rows readback");
-    std::vector<UnitG1Affine> out(rows);
-    for (uint r = 0; r < rows; ++r) {
-        out[r] = g1_jacobian_to_unit_affine_checked(host_jac[r]);
+    G1TensorJacobian scaled_buf(chunk_rows * cols);
+    for (uint row_off = 0; row_off < rows; row_off += chunk_rows) {
+        const uint cur_rows = std::min(chunk_rows, rows - row_off);
+        const std::uint64_t cur_elems =
+            static_cast<std::uint64_t>(cur_rows) * static_cast<std::uint64_t>(cols);
+        const Fr_t* chunk_ptr =
+            tensor.gpu_data +
+            static_cast<std::size_t>(row_off) * static_cast<std::size_t>(cols);
+        std::unique_ptr<G1TensorJacobian> tail_buf;
+        G1TensorJacobian* active_buf = &scaled_buf;
+        if (cur_rows != chunk_rows) {
+            tail_buf.reset(new G1TensorJacobian(static_cast<uint>(cur_elems)));
+            active_buf = tail_buf.get();
+        }
+        unit_commit_chunk_scale_kernel<<<ipa_grid(static_cast<uint>(cur_elems)), 256>>>(
+            G_col.gpu_data, chunk_ptr, active_buf->gpu_data, cur_rows, cols);
+        check_ipa_cuda(cudaGetLastError(), "commit_rows chunk scale launch");
+        check_ipa_cuda(cudaDeviceSynchronize(), "commit_rows chunk scale sync");
+
+        G1TensorJacobian row_jac = active_buf->rowwise_sum(cur_rows, cols);
+        check_ipa_cuda(
+            cudaMemcpy(host_jac.data() + row_off, row_jac.gpu_data,
+                       static_cast<std::size_t>(cur_rows) * sizeof(G1Jacobian_t),
+                       cudaMemcpyDeviceToHost),
+            "commit_rows chunk readback");
     }
-    return out;
+
+    std::vector<verilora_unit::UnitMontJacobian> packed(rows);
+    for (uint r = 0; r < rows; ++r) {
+        for (std::size_t limb = 0; limb < 12; ++limb) {
+            packed[r].x[limb] = host_jac[r].x.val[limb];
+            packed[r].y[limb] = host_jac[r].y.val[limb];
+            packed[r].z[limb] = host_jac[r].z.val[limb];
+        }
+    }
+    return verilora_unit::g1_batch_from_mont_jacobian_checked(packed);
 }
 
 UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
@@ -275,13 +395,12 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
 
         const Fr_t xk_fr = unit_fr_to_fr(xk);
         const Fr_t xinv_fr = unit_fr_to_fr(xinv);
-        const auto mont_pair = scalar_pair_to_mont_gpu(xk_fr, xinv_fr);
 
         std::unique_ptr<FrTensor> a_next(new FrTensor(nh));
         std::unique_ptr<FrTensor> b_next(new FrTensor(nh));
         unit_ipa_fold_scalars_kernel<<<ipa_grid(nh), 256>>>(
             a_cur->gpu_data, b_cur->gpu_data, a_next->gpu_data, b_next->gpu_data,
-            mont_pair.first, mont_pair.second, nh);
+            xk_fr, xinv_fr, nh);
         check_ipa_cuda(cudaGetLastError(), "fold_scalars launch");
         check_ipa_cuda(cudaDeviceSynchronize(), "fold_scalars sync");
         a_cur = std::move(a_next);

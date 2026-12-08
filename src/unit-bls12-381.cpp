@@ -794,6 +794,60 @@ void g1_to_bytes_aff96(const UnitG1Affine& point,
     fp_to_bytes_le48(point.y, out + 48);
 }
 
+std::vector<UnitG1Affine> g1_batch_from_bytes_aff96(const std::uint8_t* bytes,
+                                                   std::size_t count) {
+    std::vector<UnitG1Affine> out(count);
+    if (count == 0) return out;
+    if (!bytes) {
+        throw UnitProofError("ERR_BOUNDS", "null G1 affine batch pointer");
+    }
+    const unsigned hw = std::thread::hardware_concurrency();
+    const std::size_t max_threads = hw == 0 ? 1 : std::min<std::size_t>(hw, 16);
+    const std::size_t threads =
+        (count < 128) ? 1 : std::max<std::size_t>(1, std::min(max_threads, count / 64));
+    if (threads <= 1) {
+        for (std::size_t i = 0; i < count; ++i) {
+            out[i] = g1_from_bytes_aff96(bytes + i * 96U);
+        }
+        return out;
+    }
+
+    std::vector<std::exception_ptr> errors(threads);
+    {
+        struct AffBatchJoiner {
+            std::vector<std::thread> ths;
+            ~AffBatchJoiner() noexcept {
+                for (std::thread& th : ths) {
+                    if (th.joinable()) th.join();
+                }
+            }
+        } pool;
+        pool.ths.reserve(threads);
+        for (std::size_t t = 0; t < threads; ++t) {
+            const std::size_t begin = (count * t) / threads;
+            const std::size_t end = (count * (t + 1)) / threads;
+            auto task = [&, t, begin, end]() {
+                try {
+                    for (std::size_t i = begin; i < end; ++i) {
+                        out[i] = g1_from_bytes_aff96(bytes + i * 96U);
+                    }
+                } catch (...) {
+                    errors[t] = std::current_exception();
+                }
+            };
+            try {
+                pool.ths.emplace_back(task);
+            } catch (const std::system_error&) {
+                task();
+            }
+        }
+    }
+    for (std::exception_ptr& err : errors) {
+        if (err) std::rethrow_exception(err);
+    }
+    return out;
+}
+
 UnitG1Affine g1_from_mont_jacobian_checked(const std::uint32_t x[12],
                                             const std::uint32_t y[12],
                                             const std::uint32_t z[12]) {
