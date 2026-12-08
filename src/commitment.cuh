@@ -9,6 +9,7 @@ class Commitment: public G1TensorJacobian
 {   
     public:
     using G1TensorJacobian::G1TensorJacobian;
+    explicit Commitment(const G1TensorJacobian& base) : G1TensorJacobian(base) {}
 
     using G1TensorJacobian::operator+;
     using G1TensorJacobian::operator-;
@@ -25,6 +26,8 @@ class Commitment: public G1TensorJacobian
 
     Fr_t open(const FrTensor& t, const G1TensorJacobian& c, const vector<Fr_t>& u) const;
 
+    static Commitment safe_generators(uint size,
+                                      const std::string& family = "hyrax-col");
     static Commitment random(uint size);
     static Fr_t me_open(const FrTensor& t, const Commitment& generators, vector<Fr_t>::const_iterator begin, vector<Fr_t>::const_iterator end, vector<G1Jacobian_t>& proof);
 };

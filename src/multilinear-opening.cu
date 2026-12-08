@@ -1,4 +1,5 @@
 #include "multilinear-opening.cuh"
+#include "proof-file-validation.cuh"
 
 #include <cstdlib>
 #include <iostream>
@@ -231,6 +232,30 @@ bool verify_multilinear_opening(
         throw std::runtime_error(
             "verify_multilinear_opening: invalid proof length");
 
+    try {
+        proof_file_validation::require_canonical(opening);
+        for (const Fr_t& coord : point) {
+            proof_file_validation::require_canonical(coord);
+        }
+        std::vector<G1Jacobian_t> host_com(commitment.size);
+        if (commitment.size > 0) {
+            check_cuda(
+                cudaMemcpy(host_com.data(), commitment.gpu_data,
+                           static_cast<std::size_t>(commitment.size) *
+                               sizeof(G1Jacobian_t),
+                           cudaMemcpyDeviceToHost),
+                "verify_multilinear_opening commitment copy");
+        }
+        for (const G1Jacobian_t& row : host_com) {
+            proof_file_validation::require_valid_g1(row);
+        }
+        for (const G1Jacobian_t& elem : proof) {
+            proof_file_validation::require_valid_g1(elem);
+        }
+    } catch (const std::exception&) {
+        return false;
+    }
+
     G1Jacobian_t current = commitment.size == 1
         ? commitment(0)
         : multilinear_fold_public_g1(commitment, u_out,
@@ -254,6 +279,11 @@ bool verify_multilinear_opening(
 
     const G1Jacobian_t final_generator = multilinear_fold_public_g1(
         generator, u_in, "multilinear public generator");
+    try {
+        proof_file_validation::require_valid_g1(final_generator);
+    } catch (const std::exception&) {
+        return false;
+    }
     if (!multilinear_g1_equal(final_generator, proof.back())) return false;
     return multilinear_g1_equal(current,
                           multilinear_g1_mul(final_generator, opening));

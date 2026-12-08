@@ -1,4 +1,5 @@
 #include "opening-trace.cuh"
+#include "proof-file-validation.cuh"
 
 #include <stdexcept>
 
@@ -43,6 +44,7 @@ Fr_t parse_fr(const std::string& text) {
     Fr_t value{};
     for (unsigned i = 0; i < 8; ++i)
         value.val[7 - i] = hex_limb(text, 2 + 8 * i);
+    proof_file_validation::require_canonical(value);
     return value;
 }
 
@@ -64,18 +66,30 @@ G1Jacobian_t parse_g1(const std::string& text) {
     value.x = parse_fp(text, 1);
     value.y = parse_fp(text, 101);
     value.z = parse_fp(text, 201);
+    proof_file_validation::require_valid_g1(value);
     return value;
 }
 
 }  // namespace
 
+const Commitment& OpeningTraceVerifier::safe_generators_for(
+    std::uint32_t width) const {
+    if (!safe_generator_widths_.count(width))
+        throw std::runtime_error("opening generator is missing");
+    auto it = cached_generators_.find(width);
+    if (it == cached_generators_.end()) {
+        std::unique_ptr<Commitment> gens(
+            new Commitment(Commitment::safe_generators(width, "hyrax-col")));
+        it = cached_generators_.emplace(width, std::move(gens)).first;
+    }
+    return *it->second;
+}
+
 void OpeningTraceVerifier::on_challenge(
     const std::string& request, const std::vector<Fr_t>& values) {
     if (request.compare(0, 29, "commitment.public-generators.") == 0) {
-        const std::uint32_t size = static_cast<std::uint32_t>(values.size());
-        if (!size || generators_.count(size))
-            throw std::runtime_error("duplicate or empty generator set");
-        generators_.emplace(size, values);
+        throw std::runtime_error(
+            "legacy public-scalar generators are rejected; use sha256-tai-cofactor-v1");
     } else if (opening_active_ &&
                request.compare(0, 18, "legacy.random_vec.") == 0) {
         if (opening_.challenge_parts.size() >= 2)
@@ -86,6 +100,28 @@ void OpeningTraceVerifier::on_challenge(
 
 void OpeningTraceVerifier::on_event(const std::string& tag,
                                      const std::string& value) {
+    if (awaiting_generator_width_) {
+        if (tag != "commitment.generator-width")
+            throw std::runtime_error(
+                "missing generator width after generator suite");
+        const std::uint32_t width = decimal(value, 1U << 20);
+        if (!width)
+            throw std::runtime_error("empty generator width");
+        safe_generator_widths_.insert(width);
+        awaiting_generator_width_ = false;
+        return;
+    }
+    if (tag == "commitment.generator-suite") {
+        if (opening_active_ || collecting_commitment_)
+            throw std::runtime_error("unexpected generator suite during active record");
+        if (value != "sha256-tai-cofactor-v1")
+            throw std::runtime_error("unsupported generator suite in trace");
+        awaiting_generator_width_ = true;
+        return;
+    }
+    if (tag == "commitment.generator-width") {
+        throw std::runtime_error("unexpected generator width without suite");
+    }
     if (tag == "commitment.label") {
         if (collecting_commitment_ || commitment_rows_.size())
             throw std::runtime_error("incomplete commitment record");
@@ -106,6 +142,7 @@ void OpeningTraceVerifier::on_event(const std::string& tag,
         if (!collecting_commitment_ || !commitment_count_ ||
             commitment_rows_.size() >= commitment_count_)
             throw std::runtime_error("unexpected commitment row");
+        parse_g1(value);
         commitment_rows_.push_back(value);
         if (commitment_rows_.size() == commitment_count_) {
             if (commitments_.count(commitment_label_))
@@ -172,8 +209,7 @@ void OpeningTraceVerifier::verify_opening() {
         registered->second != opening_.commitments ||
         opened_.count(opening_.label))
         throw std::runtime_error("opening commitment does not match registry");
-    const auto generator = generators_.find(opening_.cols);
-    if (generator == generators_.end())
+    if (!safe_generator_widths_.count(opening_.cols))
         throw std::runtime_error("opening generator is missing");
     if (opening_.challenge_parts[0].size() != ceilLog2(opening_.rows) ||
         opening_.challenge_parts[1].size() != ceilLog2(opening_.cols))
@@ -185,8 +221,7 @@ void OpeningTraceVerifier::verify_opening() {
     std::vector<G1Jacobian_t> proof;
     for (const std::string& encoded : opening_.elements)
         proof.push_back(parse_g1(encoded));
-    Commitment public_generators(opening_.cols, G1Jacobian_generator);
-    public_generators *= FrTensor(opening_.cols, generator->second.data());
+    const Commitment& public_generators = safe_generators_for(opening_.cols);
     G1TensorJacobian public_commitment(opening_.rows, rows.data());
     std::vector<Fr_t> point = opening_.challenge_parts[1];
     point.insert(point.end(), opening_.challenge_parts[0].begin(),
@@ -215,7 +250,7 @@ void OpeningTraceVerifier::finish() const {
     std::set<std::string> commitment_labels;
     for (const auto& entry : commitments_)
         commitment_labels.insert(entry.first);
-    if (collecting_commitment_ || opening_active_ ||
+    if (awaiting_generator_width_ || collecting_commitment_ || opening_active_ ||
         opened_ != expected_labels ||
         (commitment_labels != expected_labels &&
          commitment_labels != rate_commitments &&
@@ -383,11 +418,9 @@ void UpdateTraceVerifier::finish(const OpeningTraceVerifier& openings) const {
         !equal_fr(b_raw, scale * b_step + b_remainder))
         throw std::runtime_error("update equality mismatch");
 
-    const auto generator = openings.generators().find(width_);
-    if (generator == openings.generators().end())
+    if (!openings.safe_generator_widths().count(width_))
         throw std::runtime_error("update generator is missing");
-    Commitment public_generators(width_, G1Jacobian_generator);
-    public_generators *= FrTensor(width_, generator->second.data());
+    const Commitment& public_generators = openings.safe_generators_for(width_);
     const std::map<std::string, std::string> commitment_labels = {
         {"A-next", "A-next"}, {"A-old", "A"},
         {"A-step", "step-A"}, {"B-next", "B-next"},

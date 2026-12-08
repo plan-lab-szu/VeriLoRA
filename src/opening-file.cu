@@ -73,6 +73,7 @@ G1Jacobian_t read_g1(std::istream& in) {
     value.x = read_fp(in);
     value.y = read_fp(in);
     value.z = read_fp(in);
+    proof_file_validation::require_valid_g1(value);
     return value;
 }
 

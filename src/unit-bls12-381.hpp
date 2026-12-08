@@ -1,0 +1,142 @@
+#ifndef VERILORA_UNIT_BLS12_381_HPP
+#define VERILORA_UNIT_BLS12_381_HPP
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace verilora_unit {
+
+class UnitProofError : public std::runtime_error {
+ public:
+    UnitProofError(std::string code, const std::string& detail)
+        : std::runtime_error(code + " " + detail), code_(std::move(code)) {}
+
+    const std::string& code() const noexcept { return code_; }
+
+ private:
+    std::string code_;
+};
+
+// Canonical little-endian standard integer representation (NON-Montgomery).
+struct UnitFr {
+    std::array<std::uint32_t, 8> limbs{};
+
+    bool operator==(const UnitFr& other) const noexcept {
+        return limbs == other.limbs;
+    }
+    bool operator!=(const UnitFr& other) const noexcept {
+        return limbs != other.limbs;
+    }
+};
+
+struct UnitFp {
+    std::array<std::uint32_t, 12> limbs{};
+
+    bool operator==(const UnitFp& other) const noexcept {
+        return limbs == other.limbs;
+    }
+    bool operator!=(const UnitFp& other) const noexcept {
+        return limbs != other.limbs;
+    }
+};
+
+// Canonical uncompressed standard affine G1 point; (0, 0) encodes infinity.
+struct UnitG1Affine {
+    UnitFp x{};
+    UnitFp y{};
+    bool infinity = true;
+
+    bool operator==(const UnitG1Affine& other) const noexcept {
+        if (infinity || other.infinity) return infinity && other.infinity;
+        return x == other.x && y == other.y;
+    }
+    bool operator!=(const UnitG1Affine& other) const noexcept {
+        return !(*this == other);
+    }
+};
+
+constexpr std::uint16_t kGeneratorSuiteSha256TaiCofactorV1 = 1;
+constexpr std::uint32_t kGeneratorMaxRetries = 1U << 20;
+
+// Fr operations (all inputs/outputs canonical standard integers in [0, r)).
+UnitFr fr_zero() noexcept;
+UnitFr fr_one() noexcept;
+bool fr_is_zero(const UnitFr& a) noexcept;
+bool fr_is_canonical(const UnitFr& a) noexcept;
+UnitFr fr_from_u64(std::uint64_t value) noexcept;
+UnitFr fr_from_i64(std::int64_t value) noexcept;
+UnitFr fr_from_bytes_le32(const std::uint8_t bytes[32]);
+void fr_to_bytes_le32(const UnitFr& value, std::uint8_t out[32]) noexcept;
+UnitFr fr_from_wide_be64(const std::uint8_t bytes[64]) noexcept;
+UnitFr fr_add(const UnitFr& a, const UnitFr& b) noexcept;
+UnitFr fr_sub(const UnitFr& a, const UnitFr& b) noexcept;
+UnitFr fr_neg(const UnitFr& a) noexcept;
+UnitFr fr_mul(const UnitFr& a, const UnitFr& b) noexcept;
+UnitFr fr_sqr(const UnitFr& a) noexcept;
+UnitFr fr_inv(const UnitFr& a);
+std::string fr_to_hex(const UnitFr& a);
+
+// Fp operations (all inputs/outputs canonical standard integers in [0, p)).
+UnitFp fp_zero() noexcept;
+UnitFp fp_one() noexcept;
+bool fp_is_zero(const UnitFp& a) noexcept;
+bool fp_is_canonical(const UnitFp& a) noexcept;
+UnitFp fp_from_bytes_le48(const std::uint8_t bytes[48]);
+void fp_to_bytes_le48(const UnitFp& value, std::uint8_t out[48]) noexcept;
+UnitFp fp_from_wide_be64(const std::uint8_t bytes[64]) noexcept;
+UnitFp fp_add(const UnitFp& a, const UnitFp& b) noexcept;
+UnitFp fp_sub(const UnitFp& a, const UnitFp& b) noexcept;
+UnitFp fp_neg(const UnitFp& a) noexcept;
+UnitFp fp_mul(const UnitFp& a, const UnitFp& b) noexcept;
+UnitFp fp_sqr(const UnitFp& a) noexcept;
+UnitFp fp_inv(const UnitFp& a);
+std::string fp_to_hex(const UnitFp& a);
+
+// Conversion helpers between canonical standard Fp and GPU Montgomery Fp_t limbs.
+UnitFp fp_from_mont_limbs(const std::uint32_t mont_limbs[12]);
+void fp_to_mont_limbs(const UnitFp& standard, std::uint32_t mont_out[12]) noexcept;
+
+// G1 operations, curve & prime-order subgroup validation.
+UnitG1Affine g1_infinity() noexcept;
+UnitG1Affine g1_generator() noexcept;
+bool g1_is_on_curve(const UnitG1Affine& point) noexcept;
+bool g1_is_in_subgroup(const UnitG1Affine& point) noexcept;
+void g1_validate_or_throw(const UnitG1Affine& point);
+
+UnitG1Affine g1_from_bytes_aff96(const std::uint8_t bytes[96]);
+void g1_to_bytes_aff96(const UnitG1Affine& point, std::uint8_t out[96]) noexcept;
+
+// Validate and convert GPU Montgomery Jacobian (X, Y, Z) to canonical affine G1.
+// Rejects non-canonical Fp limbs, off-curve points, and non-subgroup points.
+UnitG1Affine g1_from_mont_jacobian_checked(const std::uint32_t x[12],
+                                            const std::uint32_t y[12],
+                                            const std::uint32_t z[12]);
+void g1_to_mont_jacobian(const UnitG1Affine& point,
+                         std::uint32_t x[12],
+                         std::uint32_t y[12],
+                         std::uint32_t z[12]) noexcept;
+
+UnitG1Affine g1_neg(const UnitG1Affine& a) noexcept;
+UnitG1Affine g1_double(const UnitG1Affine& a) noexcept;
+UnitG1Affine g1_add(const UnitG1Affine& a, const UnitG1Affine& b) noexcept;
+UnitG1Affine g1_mul(const UnitG1Affine& a, const UnitFr& scalar) noexcept;
+UnitG1Affine g1_msm(const std::vector<UnitG1Affine>& points,
+                    const std::vector<UnitFr>& scalars);
+
+// Safe generator derivation (VLUNIT v1.0 Section 3: sha256-tai-cofactor-v1).
+UnitG1Affine derive_safe_generator(std::uint16_t suite_id,
+                                   const std::string& family_tag,
+                                   std::uint64_t index,
+                                   std::uint32_t* hit_counter = nullptr);
+
+std::vector<UnitG1Affine> derive_safe_generators(std::uint16_t suite_id,
+                                                 const std::string& family_tag,
+                                                 std::size_t count);
+
+}  // namespace verilora_unit
+
+#endif

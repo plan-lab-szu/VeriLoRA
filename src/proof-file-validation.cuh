@@ -3,6 +3,7 @@
 
 #include "fr-tensor.cuh"
 #include "g1-tensor.cuh"
+#include "unit-bls12-381.hpp"
 
 #include <cstdint>
 #include <stdexcept>
@@ -38,6 +39,14 @@ inline void require_canonical(const Fr_t& value) {
 inline void require_canonical(const Fp_t& value) {
     if (!below_modulus(value.val, base_modulus))
         throw std::runtime_error("non-canonical base field element");
+}
+
+inline void require_valid_g1(const G1Jacobian_t& value) {
+    require_canonical(value.x);
+    require_canonical(value.y);
+    require_canonical(value.z);
+    (void)verilora_unit::g1_from_mont_jacobian_checked(
+        value.x.val, value.y.val, value.z.val);
 }
 
 }  // namespace proof_file_validation

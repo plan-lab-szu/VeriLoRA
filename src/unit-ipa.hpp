@@ -1,0 +1,84 @@
+#ifndef VERILORA_UNIT_IPA_HPP
+#define VERILORA_UNIT_IPA_HPP
+
+#include "unit-bls12-381.hpp"
+#include "unit-transcript.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace verilora_unit {
+
+enum class UnitLayoutKind : std::uint8_t {
+    Padded2D = 0,
+    FlatFolded = 1,
+};
+
+// Bulletproofs/Hyrax IPA opening payload (VLUNIT v1.0 Section 6.2):
+// Wire layout: Fr claim | G1 L[d] | G1 R[d] | Fr a_final (64 + 192*d bytes).
+struct UnitIpaProof {
+    UnitFr claim{};
+    std::vector<UnitG1Affine> L;
+    std::vector<UnitG1Affine> R;
+    UnitFr a_final{};
+};
+
+constexpr std::uint32_t kUnitMaxPhysCols = 32768U;
+constexpr std::uint32_t kUnitMaxPhysRows = 65536U;
+
+// LSB-first multilinear Lagrange basis weights eq(point, i) for i in [0, 2^d).
+std::vector<UnitFr> unit_mle_weights(const std::vector<UnitFr>& point);
+
+// Split logical (u_col, u_row) into physical IPA (p_col, p_row) per Section 4.2.
+void unit_split_layout_point(UnitLayoutKind layout,
+                             std::uint32_t phys_rows,
+                             std::uint32_t phys_cols,
+                             const std::vector<UnitFr>& u_col,
+                             const std::vector<UnitFr>& u_row,
+                             std::vector<UnitFr>& p_col_out,
+                             std::vector<UnitFr>& p_row_out);
+
+// Wire serialization / deserialization (strictly validates canonical Fr & G1 subgroup).
+std::vector<std::uint8_t> unit_ipa_serialize(const UnitIpaProof& proof);
+UnitIpaProof unit_ipa_deserialize(const std::uint8_t* data,
+                                  std::size_t len,
+                                  std::size_t d);
+
+// Pure-CPU row commitment helper (primarily for small fixtures & CPU cross-checks).
+std::vector<UnitG1Affine> unit_commit_rows_cpu(
+    const std::vector<UnitG1Affine>& G_col,
+    const std::vector<UnitFr>& matrix,
+    std::size_t rows,
+    std::size_t cols);
+
+// Pure-CPU honest Bulletproofs/Hyrax IPA prover (VLUNIT v1.0 Section 6.2 & 7.3).
+UnitIpaProof unit_ipa_prove_cpu(UnitTranscript& fs,
+                                const std::string& prefix,
+                                const std::uint8_t* target_bytes,
+                                std::size_t target_len,
+                                const std::vector<UnitFr>& matrix,
+                                std::size_t rows,
+                                std::size_t cols,
+                                const std::vector<UnitFr>& p_col,
+                                const std::vector<UnitFr>& p_row,
+                                const std::vector<UnitG1Affine>& G_col,
+                                const UnitG1Affine& U_ipa);
+
+// Pure-CPU Bulletproofs/Hyrax IPA verifier (zero GPU kernels, public inputs only).
+// Throws UnitProofError on any invalid point, degenerate challenge, or equation failure.
+void unit_ipa_verify(UnitTranscript& fs,
+                     const std::string& prefix,
+                     const std::uint8_t* target_bytes,
+                     std::size_t target_len,
+                     const std::vector<UnitG1Affine>& C_rows,
+                     const std::vector<UnitFr>& p_col,
+                     const std::vector<UnitFr>& p_row,
+                     const UnitIpaProof& proof,
+                     const std::vector<UnitG1Affine>& G_col,
+                     const UnitG1Affine& U_ipa);
+
+}  // namespace verilora_unit
+
+#endif

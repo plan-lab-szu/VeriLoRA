@@ -11,6 +11,7 @@
 #include "fr-tensor.cuh"
 #include "g1-tensor.cuh"
 #include "ioutils.cuh"
+#include "proof-file-validation.cuh"
 
 using namespace std;
 
@@ -271,7 +272,15 @@ G1TensorAffine::G1TensorAffine(const std::vector<G1Affine_t>& host_data)
 }
 
 G1TensorAffine::G1TensorAffine(const string& filename)
-    : G1TensorAffine(read_host_bin<G1Affine_t>(filename, "affine load"))
+    : G1TensorAffine([&]() {
+          std::vector<G1Affine_t> host =
+              read_host_bin<G1Affine_t>(filename, "affine load");
+          for (const G1Affine_t& point : host) {
+              const G1Jacobian_t lifted{point.x, point.y, G1_ONE};
+              proof_file_validation::require_valid_g1(lifted);
+          }
+          return host;
+      }())
 {
 }
 
@@ -394,7 +403,14 @@ G1TensorJacobian::G1TensorJacobian(const std::vector<G1Jacobian_t>& host_data)
 }
 
 G1TensorJacobian::G1TensorJacobian(const string& filename)
-    : G1TensorJacobian(read_host_bin<G1Jacobian_t>(filename, "jacobian load"))
+    : G1TensorJacobian([&]() {
+          std::vector<G1Jacobian_t> host =
+              read_host_bin<G1Jacobian_t>(filename, "jacobian load");
+          for (const G1Jacobian_t& point : host) {
+              proof_file_validation::require_valid_g1(point);
+          }
+          return host;
+      }())
 {
 }
 

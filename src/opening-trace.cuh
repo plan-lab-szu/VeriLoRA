@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -19,9 +20,10 @@ public:
     const std::map<std::string, std::vector<std::string>>& commitments() const {
         return commitments_;
     }
-    const std::map<std::uint32_t, std::vector<Fr_t>>& generators() const {
-        return generators_;
+    const std::set<std::uint32_t>& safe_generator_widths() const {
+        return safe_generator_widths_;
     }
+    const Commitment& safe_generators_for(std::uint32_t width) const;
 
 private:
     struct Opening {
@@ -40,7 +42,9 @@ private:
     std::uint32_t commitment_count_ = 0;
     std::vector<std::string> commitment_rows_;
     std::map<std::string, std::vector<std::string>> commitments_;
-    std::map<std::uint32_t, std::vector<Fr_t>> generators_;
+    std::set<std::uint32_t> safe_generator_widths_;
+    mutable std::map<std::uint32_t, std::unique_ptr<Commitment>> cached_generators_;
+    bool awaiting_generator_width_ = false;
     std::set<std::string> opened_;
     bool opening_active_ = false;
     std::size_t verified_ = 0;

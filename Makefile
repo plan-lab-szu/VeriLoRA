@@ -1,8 +1,10 @@
 NVCC ?= nvcc
+CXX ?= g++
 ARCH ?= sm_80
 OPT ?= -O2
 
 CPP_STD := -std=c++14
+CPU_FLAGS := $(CPP_STD) $(OPT) -Wall -Wextra
 NVCC_FLAGS := -arch=$(ARCH) $(CPP_STD) $(OPT) -Xcompiler "-Wno-unused-result"
 INCLUDES := -Isrc
 
@@ -29,19 +31,33 @@ LOOKUP_VERIFY_TARGET := $(BUILD_DIR)/verilora-verify-lookup
 LOOKUP_FIXTURE_TARGET := $(BUILD_DIR)/write-lookup-fixture
 LOOKUP_FILE_OBJ := $(BUILD_DIR)/lookup-file.o
 OPENING_TRACE_OBJ := $(BUILD_DIR)/opening-trace.o
+UNIT_CRYPTO_CPU_TARGET := $(BUILD_DIR)/test-unit-crypto-cpu
+UNIT_IPA_GPU_TARGET := $(BUILD_DIR)/test-unit-ipa-gpu
+UNIT_IPA_GPU_OBJ := $(BUILD_DIR)/test-unit-ipa-gpu.o
 .DEFAULT_GOAL := all
+
+UNIT_CPU_NAMES := unit-bls12-381 unit-transcript unit-ipa
+UNIT_CPU_OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(UNIT_CPU_NAMES)))
 
 COMMON_NAMES := bls12-381 ioutils commitment fr-tensor g1-tensor proof \
                 polynomial zkfc tlookup rescaling zk-relations verify-timing \
-                proof-transcript multilinear-opening
-COMMON_OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(COMMON_NAMES)))
+                proof-transcript multilinear-opening safe-generators unit-ipa-gpu
+COMMON_OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(COMMON_NAMES))) $(UNIT_CPU_OBJS)
 TRAIN_OBJ := $(BUILD_DIR)/verilora-zk-training.o
 
 $(TRAIN_OBJ): src/tlookup.cuh src/zk-relations.cuh
 $(BUILD_DIR)/tlookup.o: src/tlookup.cuh
 $(BUILD_DIR)/proof-transcript.o: src/sha256.hpp
-
-$(OPENING_FILE_OBJ) $(HADAMARD_FILE_OBJ) $(LOOKUP_FILE_OBJ): src/proof-file-validation.cuh
+$(BUILD_DIR)/unit-bls12-381.o: src/unit-bls12-381.hpp src/sha256.hpp
+$(BUILD_DIR)/unit-transcript.o: src/unit-transcript.hpp src/unit-bls12-381.hpp src/sha256.hpp
+$(BUILD_DIR)/unit-ipa.o: src/unit-ipa.hpp src/unit-transcript.hpp src/unit-bls12-381.hpp
+$(BUILD_DIR)/safe-generators.o: src/safe-generators.cuh src/unit-bls12-381.hpp
+$(BUILD_DIR)/unit-ipa-gpu.o: src/unit-ipa-gpu.cuh src/safe-generators.cuh src/unit-ipa.hpp
+$(BUILD_DIR)/commitment.o: src/commitment.cuh src/safe-generators.cuh
+$(BUILD_DIR)/g1-tensor.o: src/g1-tensor.cuh src/proof-file-validation.cuh src/unit-bls12-381.hpp
+$(BUILD_DIR)/multilinear-opening.o: src/multilinear-opening.cuh src/proof-file-validation.cuh src/unit-bls12-381.hpp
+$(OPENING_TRACE_OBJ): src/opening-trace.cuh src/proof-file-validation.cuh src/unit-bls12-381.hpp
+$(OPENING_FILE_OBJ) $(HADAMARD_FILE_OBJ) $(LOOKUP_FILE_OBJ): src/proof-file-validation.cuh src/unit-bls12-381.hpp
 
 .PHONY: all clean test check
 
@@ -102,6 +118,21 @@ $(LOOKUP_VERIFY_TARGET): src/verilora-verify-lookup.cu $(LOOKUP_FILE_OBJ) $(OPEN
 $(LOOKUP_FIXTURE_TARGET): scripts/write-lookup-fixture.cu $(LOOKUP_FILE_OBJ) $(OPENING_FILE_OBJ) $(COMMON_OBJS)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
 
+$(UNIT_CRYPTO_CPU_TARGET): scripts/test-unit-crypto-cpu.cpp $(UNIT_CPU_OBJS)
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CPU_FLAGS) $(INCLUDES) $^ -o $@
+
+$(UNIT_IPA_GPU_OBJ): scripts/test-unit-ipa-gpu.cu src/safe-generators.cuh src/unit-ipa-gpu.cuh src/unit-ipa.hpp src/proof-file-validation.cuh src/multilinear-opening.cuh
+	@mkdir -p $(BUILD_DIR)
+	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) -dc $< -o $@
+
+$(UNIT_IPA_GPU_TARGET): $(UNIT_IPA_GPU_OBJ) $(COMMON_OBJS)
+	$(NVCC) $(NVCC_FLAGS) $^ -o $@
+
+$(BUILD_DIR)/%.o: src/%.cpp
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CPU_FLAGS) $(INCLUDES) -c $< -o $@
+
 $(BUILD_DIR)/%.o: src/%.cu
 	@mkdir -p $(BUILD_DIR)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) -dc $< -o $@
@@ -161,6 +192,14 @@ test-training-openings: $(TRACE_REPLAY_TARGET)
 TRAINING_UPDATE_TRACE ?= results/training-b1-update.trace
 test-training-update: $(TRACE_REPLAY_TARGET)
 	python3 scripts/test-training-update-trace.py $(TRAINING_UPDATE_TRACE)
+
+.PHONY: test-unit-crypto-cpu
+test-unit-crypto-cpu: $(UNIT_CRYPTO_CPU_TARGET)
+	$(UNIT_CRYPTO_CPU_TARGET)
+
+.PHONY: test-unit-ipa-gpu
+test-unit-ipa-gpu: $(UNIT_IPA_GPU_TARGET)
+	$(UNIT_IPA_GPU_TARGET)
 
 check:
 	scripts/check-release.sh

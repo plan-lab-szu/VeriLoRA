@@ -1,13 +1,20 @@
 #include "commitment.cuh"
 #include "proof-transcript.cuh"
+#include "safe-generators.cuh"
+
+Commitment Commitment::safe_generators(uint size, const std::string& family)
+{
+    G1TensorJacobian gens = verilora_gpu::derive_safe_generators_gpu(
+        verilora_unit::kGeneratorSuiteSha256TaiCofactorV1, family, 0, size);
+    return Commitment(gens);
+}
 
 Commitment Commitment::random(uint size)
 {
-    Commitment out(size, G1Jacobian_generator);
-    const std::vector<Fr_t> scalars =
-        proof_transcript_challenge_vec("commitment.public-generators", size);
-    out *= FrTensor(size, scalars.data());
-    return out; 
+    proof_transcript_absorb("commitment.generator-suite",
+                            "sha256-tai-cofactor-v1");
+    proof_transcript_absorb_uint("commitment.generator-width", size);
+    return safe_generators(size, "hyrax-col");
 }
 
 // KERNEL void com_sum_row_kernel(const G1Jacobian_t* arr, G1Jacobian_t* arr_out, uint m, uint n) {
