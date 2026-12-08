@@ -158,8 +158,13 @@ Fr_t Commitment::open(const FrTensor& t, const G1TensorJacobian& com, const vect
         vector<G1Jacobian_t> proof;
         return me_open(t, *this, u.begin(), u.end(), proof);
     }
+    if (com.size == 0 || t.size == 0 || t.size % com.size != 0)
+        throw std::runtime_error("Commitment::open - invalid commitment or tensor size");
+    const uint expected_bits = ceilLog2(t.size);
     const uint row_bits = ceilLog2(com.size);
-    if (u.size() < row_bits)
+    const uint col_size = t.size / com.size;
+    if (u.size() != expected_bits || u.size() < row_bits ||
+        col_size != size || (1U << (u.size() - row_bits)) != col_size)
         throw std::runtime_error("Commitment::open - challenge dimension mismatch");
     const vector<Fr_t> u_out(u.end() - row_bits, u.end());
     const vector<Fr_t> u_in(u.begin(), u.end() - row_bits);

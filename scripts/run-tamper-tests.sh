@@ -15,10 +15,14 @@ if [[ "${SKIP_HONEST_CONTROL:-0}" != "1" ]]; then
   set -e
   honest_accept_count=$(grep -Ec '^VERILORA_ZK_TRAINING_ACCEPT ' "$honest_log" || true)
   honest_reject_count=$(grep -Ec '^VERILORA_ZK_TRAINING_REJECT ' "$honest_log" || true)
-  honest_digest=$(grep -Em1 '^VERILORA_ZK_TRAINING_ACCEPT ' "$honest_log" | grep -Eo 'transcript_digest=0x[0-9a-f]{64}' || true)
+  honest_line=$(grep -Em1 '^VERILORA_ZK_TRAINING_ACCEPT ' "$honest_log" || true)
+  honest_digest_tokens=$(printf '%s\n' "$honest_line" | tr ' ' '\n' | grep -E '^transcript_digest=' || true)
+  honest_digest_count=$(printf '%s\n' "$honest_digest_tokens" | grep -Ec '^transcript_digest=' || true)
+  honest_digest=$(printf '%s\n' "$honest_digest_tokens" | grep -E '^transcript_digest=0x[0-9a-f]{64}$' || true)
   if [[ $honest_rc -ne 0 ]] || [[ $honest_accept_count -ne 1 ]] || \
-     [[ $honest_reject_count -ne 0 ]] || [[ -z "$honest_digest" ]]; then
-    echo "honest control failed (rc=$honest_rc, accept=$honest_accept_count, reject=$honest_reject_count, digest=$honest_digest)" >&2
+     [[ $honest_reject_count -ne 0 ]] || [[ $honest_digest_count -ne 1 ]] || \
+     [[ -z "$honest_digest" ]]; then
+    echo "honest control failed (rc=$honest_rc, accept=$honest_accept_count, reject=$honest_reject_count, digest_count=$honest_digest_count, digest=$honest_digest)" >&2
     cat "$honest_log" >&2
     exit 1
   fi
