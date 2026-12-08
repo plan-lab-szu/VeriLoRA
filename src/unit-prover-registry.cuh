@@ -112,13 +112,20 @@ class UnitTensorRegistry {
 
     // Advance the schedule cursor for a non-commit relation record after verifying:
     // (1) `seq_idx == next_seq_` and `schedule_.records[seq_idx].record_type == record_type`;
-    // (2) EVERY operand view in `operand_views` is either a valid public sentinel or
-    //     already registered & committed in this registry (otherwise throws
-    //     `ERR_UNKNOWN_TENSOR_ID`!).
+    // (2) `operand_views` equals the exact frozen scheduled operand list derived
+    //     from `schedule_.records[seq_idx]` (`ERR_VIEW_MISMATCH` otherwise);
+    // (3) EVERY scheduled operand view is either a valid public sentinel or
+    //     already registered & committed in this registry (`ERR_UNKNOWN_TENSOR_ID`!).
     const verilora_unit::UnitScheduledRecord& consume_scheduled_relation(
         std::uint32_t seq_idx,
         std::uint16_t record_type,
         const std::vector<verilora_unit::UnitTensorView>& operand_views);
+
+    // Check that every operand view of an arbitrary scheduled relation record is
+    // already committed in this registry (throws ERR_UNKNOWN_TENSOR_ID if any
+    // non-sentinel operand is missing).
+    void check_record_operands_committed(
+        const verilora_unit::UnitScheduledRecord& srec) const;
 
     // Hard-fail checks for T1.3 commitment enforcement.
     const UnitCommittedTensor& require_committed(std::uint32_t tid) const;

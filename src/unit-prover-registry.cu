@@ -433,6 +433,15 @@ std::uint32_t UnitTensorRegistry::commit_intermediate_phys(
     return tid;
 }
 
+void UnitTensorRegistry::check_record_operands_committed(
+    const UnitScheduledRecord& srec) const {
+    const std::vector<UnitTensorView> expected_views =
+        verilora_unit::unit_scheduled_relation_operands(srec);
+    for (const UnitTensorView& v : expected_views) {
+        require_view_committed(v);
+    }
+}
+
 const UnitScheduledRecord& UnitTensorRegistry::consume_scheduled_relation(
     std::uint32_t seq_idx,
     std::uint16_t record_type,
@@ -457,8 +466,17 @@ const UnitScheduledRecord& UnitTensorRegistry::consume_scheduled_relation(
                              "relation record_type mismatch at seq=" +
                                  std::to_string(seq_idx));
     }
-    // Enforce commitment-before-challenge for EVERY operand view!
-    for (const UnitTensorView& v : operand_views) {
+    // Bind relation operands strictly to the frozen schedule: caller cannot pass
+    // an empty, partial, or substituted operand list.
+    const std::vector<UnitTensorView> expected_views =
+        verilora_unit::unit_scheduled_relation_operands(srec);
+    if (operand_views != expected_views) {
+        throw UnitProofError("ERR_VIEW_MISMATCH",
+                             "relation operand views do not match frozen schedule at seq=" +
+                                 std::to_string(seq_idx));
+    }
+    // Enforce commitment-before-challenge for EVERY scheduled operand view.
+    for (const UnitTensorView& v : expected_views) {
         require_view_committed(v);
     }
     ++next_seq_;

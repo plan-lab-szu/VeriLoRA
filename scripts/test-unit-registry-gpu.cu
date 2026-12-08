@@ -68,6 +68,10 @@ void test_registry_unit_invariants(const UnitProverContext& ctx,
                         "ERR_UNKNOWN_TENSOR_ID", "uncommitted tid=17");
     require_reject_code([&]() { reg.require_view_committed(view_direct(999U)); },
                         "ERR_UNKNOWN_TENSOR_ID", "uncommitted view tid=999");
+    // Registry-level check against scheduled relation operands before tid=17 is committed.
+    require_reject_code(
+        [&]() { reg.check_record_operands_committed(sched.records[16U]); },
+        "ERR_UNKNOWN_TENSOR_ID", "scheduled relation seq=16 with uncommitted tid=17");
 
     UnitTranscript fs_p;
     std::array<std::uint8_t, 32> stmt_hash{};
@@ -229,6 +233,81 @@ void test_registry_unit_invariants(const UnitProverContext& ctx,
     require_reject_code([&]() { (void)reg.require_witness(kTidWUp); },
                         "ERR_BOUNDS", "released witness rejected");
 
+    // Advance commits seq=3..15 so seq=16 (kRecHadamard) is next, then verify
+    // consume_scheduled_relation strictly binds operand_views to the frozen schedule.
+    for (std::uint32_t seq = 3U; seq < 16U; ++seq) {
+        const UnitTensorMeta& m = sched.records[seq].commit_meta;
+        std::unique_ptr<FrTensor> phys(
+            new FrTensor(make_deterministic_tensor(m.phys_rows * m.phys_cols,
+                                                   static_cast<int>(100 + seq))));
+        (void)reg.commit_intermediate_phys(seq, m, std::move(phys), fs_p, record_stream, false);
+    }
+    require_reject_code(
+        [&]() { (void)reg.consume_scheduled_relation(16U, kRecHadamard, {}); },
+        "ERR_VIEW_MISMATCH", "empty operand list at relation seq=16");
+    require_reject_code(
+        [&]() {
+            (void)reg.consume_scheduled_relation(
+                16U, kRecHadamard,
+                {view_direct(kTidLayerInputX), view_direct(kTidLayerInputX),
+                 view_direct(kTidLayerInputX)});
+        },
+        "ERR_VIEW_MISMATCH", "substituted committed operand views at relation seq=16");
+    require_true(reg.next_seq() == 16U, "rejected relation did not advance next_seq");
+    // Exact frozen operand list succeeds and advances next_seq to 17.
+    const auto exact_ops16 = unit_scheduled_relation_operands(sched.records[16U]);
+    (void)reg.consume_scheduled_relation(16U, kRecHadamard, exact_ops16);
+    require_true(reg.next_seq() == 17U, "exact operand list advanced next_seq");
+
+    // Rescale signed-64-bit representability checks: exact boundaries pass;
+    // unrepresentable quotients (including 2^91 / 2^16 = 2^75 and +/-2^63 boundary
+    // spillovers) must reject with ERR_BOUNDS instead of narrowing silently!
+    {
+        auto make_single_fr_tensor = [](const UnitFr& v) -> FrTensor {
+            std::vector<Fr_t> h(2U, Fr_t{0, 0, 0, 0, 0, 0, 0, 0});
+            h[0] = unit_fr_to_fr(v);
+            return FrTensor(2U, h.data());
+        };
+        const UnitFr s = fr_from_u64(65536ULL);
+        const UnitFr i64_max = fr_from_u64((1ULL << 63) - 1ULL);
+        const UnitFr i64_min_mag = fr_from_u64(1ULL << 63);  // |-2^63|
+        const UnitFr max_ok = fr_add(fr_mul(i64_max, s), fr_from_u64(32767ULL));
+        const UnitFr min_ok = fr_neg(fr_add(fr_mul(i64_min_mag, s), fr_from_u64(32768ULL)));
+        const UnitFr max_ovf = fr_add(fr_mul(i64_max, s), fr_from_u64(32768ULL));  // q = +2^63
+        const UnitFr min_ovf = fr_neg(fr_add(fr_mul(i64_min_mag, s), fr_from_u64(32769ULL)));  // q = -2^63-1
+        // 2^91 = 2^64 * 2^27 => quotient 2^75 (outside int64_t)
+        UnitFr two91 = fr_one();
+        for (int i = 0; i < 91; ++i) two91 = fr_add(two91, two91);
+        const UnitFr neg_two91 = fr_neg(two91);
+
+        unit_check_rescale_representable_gpu(make_single_fr_tensor(max_ok), 1U, 2U, 65536U);
+        unit_check_rescale_representable_gpu(make_single_fr_tensor(min_ok), 1U, 2U, 65536U);
+        require_reject_code(
+            [&]() {
+                unit_check_rescale_representable_gpu(
+                    make_single_fr_tensor(max_ovf), 1U, 2U, 65536U);
+            },
+            "ERR_BOUNDS", "rescale quotient +2^63 overflow");
+        require_reject_code(
+            [&]() {
+                unit_check_rescale_representable_gpu(
+                    make_single_fr_tensor(min_ovf), 1U, 2U, 65536U);
+            },
+            "ERR_BOUNDS", "rescale quotient -2^63-1 overflow");
+        require_reject_code(
+            [&]() {
+                unit_check_rescale_representable_gpu(
+                    make_single_fr_tensor(two91), 1U, 2U, 65536U);
+            },
+            "ERR_BOUNDS", "rescale 2^91 (q=2^75) overflow");
+        require_reject_code(
+            [&]() {
+                unit_check_rescale_representable_gpu(
+                    make_single_fr_tensor(neg_two91), 1U, 2U, 65536U);
+            },
+            "ERR_BOUNDS", "rescale -2^91 (q=-2^75) overflow");
+    }
+
     std::cout << "GPU_REGISTRY_INVARIANTS_ACCEPT\n";
 }
 
@@ -327,14 +406,14 @@ int main() {
         require_true(r1.transcript_digest == r2.transcript_digest, "full layer digest identical");
 
         // 4. Hard-fail negative tests: deliberately omit an intermediate commitment
-        //    and assert immediate rejection (ERR_UNKNOWN_TENSOR_ID).
+        //    and assert immediate rejection at the registry boundary (ERR_UNEXPECTED_RECORD).
         {
             UnitLayerRunConfig bad_cfg = cfg;
             bad_cfg.fault_omit_commit_tid = 32;  // RMSNorm1 output n1 right before relation
             UnitWitnessVerifySink bad_sink;
             require_reject_code(
                 [&]() { (void)unit_run_single_layer_schedule(ctx, bad_cfg, bad_sink); },
-                "ERR_UNKNOWN_TENSOR_ID", "full layer omitted commitment tid=32 (n1)");
+                "ERR_UNEXPECTED_RECORD", "full layer omitted commitment tid=32 (n1)");
         }
         {
             // Tamper 1 bit in the full-layer commitment stream and verify CPU rejection.

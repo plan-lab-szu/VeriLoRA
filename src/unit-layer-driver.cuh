@@ -71,6 +71,13 @@ UnitLayerRunResult unit_run_single_layer_schedule(
     const UnitLayerRunConfig& cfg,
     UnitRelationSink& sink);
 
+// Validate rescale centered-division representability for a physical tensor
+// (throws ERR_BOUNDS if any live quotient exceeds [-2^63, 2^63 - 1]).
+void unit_check_rescale_representable_gpu(const FrTensor& in_phys,
+                                          uint M,
+                                          uint N,
+                                          uint scale_s);
+
 }  // namespace verilora_gpu
 
 #endif

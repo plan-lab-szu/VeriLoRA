@@ -808,4 +808,53 @@ UnitSchedule build_s1_schedule(std::uint32_t batch_size, std::uint32_t layer_sta
     return builder.build();
 }
 
+std::vector<UnitTensorView> unit_scheduled_relation_operands(
+    const UnitScheduledRecord& srec) {
+    std::vector<UnitTensorView> views;
+    switch (srec.record_type) {
+        case kRecMaskZero:
+            views.push_back(srec.had_out);
+            break;
+        case kRecAffineEqual:
+            views.reserve(srec.affine_terms.size());
+            for (const auto& t : srec.affine_terms) views.push_back(t.view);
+            break;
+        case kRecRopePairPerm:
+            views.push_back(srec.perm_in);
+            views.push_back(srec.perm_paired);
+            break;
+        case kRecHadamard:
+            views.push_back(srec.had_out);
+            views.push_back(srec.had_left);
+            views.push_back(srec.had_right);
+            break;
+        case kRecMatmul:
+            views.push_back(srec.mm_a);
+            views.push_back(srec.mm_b);
+            views.push_back(srec.mm_c);
+            break;
+        case kRecLookupRange:
+            views.push_back(srec.lu_query_in);
+            views.push_back(srec.lu_mult);
+            break;
+        case kRecLookupMapping:
+            views.push_back(srec.lu_query_in);
+            views.push_back(srec.lu_query_out);
+            views.push_back(srec.lu_mult);
+            break;
+        case kRecRescale:
+            views.push_back(srec.rs_input);
+            views.push_back(srec.rs_quotient);
+            views.push_back(srec.rs_remainder);
+            views.push_back(srec.rs_q_limbs);
+            views.push_back(view_direct(srec.rs_rem_mult_tid));
+            views.push_back(view_direct(srec.rs_ql_mult_tid));
+            break;
+        default:
+            throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                                 "unexpected record_type in unit_scheduled_relation_operands");
+    }
+    return views;
+}
+
 }  // namespace verilora_unit

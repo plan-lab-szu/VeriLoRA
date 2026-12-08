@@ -99,6 +99,11 @@ UnitTensorView unit_make_lookup_query_view(const UnitTensorMeta& src_meta,
                                            const UnitFr& pad_const,
                                            std::uint32_t& query_D_out);
 
+// Extract the exact ordered list of operand views from a frozen non-commit
+// scheduled relation record (used by both registry enforcement and prover).
+std::vector<UnitTensorView> unit_scheduled_relation_operands(
+    const UnitScheduledRecord& srec);
+
 }  // namespace verilora_unit
 
 #endif

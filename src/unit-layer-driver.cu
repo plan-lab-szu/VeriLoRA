@@ -77,14 +77,17 @@ __device__ inline bool dev_fr_sub_from_r(const Fr_t& x, Fr_t& neg_out) {
     return borrow == 0;
 }
 
+// Convert canonical Fr in (-2^126, 2^126) to signed __int128 without overflow
+// (leaves headroom for centered_divmod `x + s/2` without __int128 wrap).
 __device__ inline __int128 dev_fr_to_i128(Fr_t x, bool* ok) {
+    const unsigned __int128 kMaxAbs = static_cast<unsigned __int128>(1ULL) << 126;
     if ((x.val[4] | x.val[5] | x.val[6] | x.val[7]) == 0U) {
         unsigned __int128 u =
             static_cast<unsigned __int128>(x.val[0]) |
             (static_cast<unsigned __int128>(x.val[1]) << 32) |
             (static_cast<unsigned __int128>(x.val[2]) << 64) |
             (static_cast<unsigned __int128>(x.val[3]) << 96);
-        if ((u >> 127) != 0) {
+        if (u >= kMaxAbs) {
             *ok = false;
             return 0;
         }
@@ -99,7 +102,7 @@ __device__ inline __int128 dev_fr_to_i128(Fr_t x, bool* ok) {
             (static_cast<unsigned __int128>(neg.val[1]) << 32) |
             (static_cast<unsigned __int128>(neg.val[2]) << 64) |
             (static_cast<unsigned __int128>(neg.val[3]) << 96);
-        if (u > (static_cast<unsigned __int128>(1ULL) << 127)) {
+        if (u >= kMaxAbs) {
             *ok = false;
             return 0;
         }
@@ -120,7 +123,8 @@ __device__ inline Fr_t dev_i128_to_fr(__int128 v) {
             static_cast<uint>((u >> 96) & 0xFFFFFFFFULL),
             0, 0, 0, 0};
     }
-    unsigned __int128 mag = static_cast<unsigned __int128>(-v);
+    // Safe unsigned negation without UB even for INT128_MIN.
+    unsigned __int128 mag = static_cast<unsigned __int128>(-(v + 1)) + 1;
     Fr_t pos{
         static_cast<uint>(mag & 0xFFFFFFFFULL),
         static_cast<uint>((mag >> 32) & 0xFFFFFFFFULL),
@@ -133,8 +137,9 @@ __device__ inline Fr_t dev_i128_to_fr(__int128 v) {
 }
 
 // Unified centered division per VLUNIT v1.0 Section 2.3:
-// unique (q, r) with x = s * q + r and r in [-s/2, s/2 - 1].
-__device__ inline void dev_centered_divmod(__int128 x,
+// unique (q, r) with x = s * q + r, r in [-s/2, s/2 - 1], AND strictly checks
+// q in [-2^63, 2^63 - 1] before narrowing to int64_t (returns false on overflow).
+__device__ inline bool dev_centered_divmod(__int128 x,
                                            std::int64_t s,
                                            std::int64_t& q_out,
                                            std::int64_t& r_out) {
@@ -144,32 +149,40 @@ __device__ inline void dev_centered_divmod(__int128 x,
     if (tmp < 0) tmp += s128;
     const __int128 rem = tmp - hs;
     const __int128 quot = (x - rem) / s128;
+    const __int128 kI64Min = -static_cast<__int128>(1ULL << 63);
+    const __int128 kI64Max = static_cast<__int128>((1ULL << 63) - 1ULL);
+    if (quot < kI64Min || quot > kI64Max) {
+        return false;
+    }
     q_out = static_cast<std::int64_t>(quot);
     r_out = static_cast<std::int64_t>(rem);
+    return true;
 }
 
 // View helpers reading frozen public tables directly from UnitProverContext
 // (deterministic RAII lifetime; zero function-local CUDA statics).
 
-// Materialize any UnitTensorView into a contiguous physical (Mp x Np) GPU tensor
-// matching the view's logical shape (req_rows x req_cols) with zero padding outside D.
+// Materialize any UnitTensorView into a contiguous physical (dst_phys_rows x dst_phys_cols)
+// GPU tensor matching logical shape (dst_logical_rows x dst_logical_cols), explicitly
+// zero-filling every physical padding cell outside [0, dst_logical_rows) x [0, dst_logical_cols).
 __global__ void materialize_direct_transpose_kernel(const Fr_t* src,
                                                     Fr_t* dst,
                                                     uint src_logical_rows,
                                                     uint src_logical_cols,
                                                     uint src_stride,
-                                                    uint dst_rows,
-                                                    uint dst_cols,
-                                                    uint dst_stride,
+                                                    uint dst_logical_rows,
+                                                    uint dst_logical_cols,
+                                                    uint dst_phys_rows,
+                                                    uint dst_phys_cols,
                                                     bool transpose) {
     const std::size_t gid =
         static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::size_t total =
-        static_cast<std::size_t>(dst_rows) * dst_stride;
+        static_cast<std::size_t>(dst_phys_rows) * dst_phys_cols;
     if (gid >= total) return;
-    const uint r = static_cast<uint>(gid / dst_stride);
-    const uint c = static_cast<uint>(gid % dst_stride);
-    if (r >= dst_rows || c >= dst_cols) {
+    const uint r = static_cast<uint>(gid / dst_phys_cols);
+    const uint c = static_cast<uint>(gid % dst_phys_cols);
+    if (r >= dst_logical_rows || c >= dst_logical_cols) {
         dst[gid] = dev_fr_zero();
         return;
     }
@@ -325,19 +338,19 @@ __global__ void materialize_public_sentinel_kernel(Fr_t* dst,
     }
 }
 
-FrTensor materialize_view_phys(const UnitTensorRegistry& reg,
-                               const UnitTensorView& view,
-                               uint req_rows,
-                               uint req_cols) {
+std::unique_ptr<FrTensor> materialize_view_phys(const UnitTensorRegistry& reg,
+                                                const UnitTensorView& view,
+                                                uint req_rows,
+                                                uint req_cols) {
     const UnitProverContext& ctx = reg.ctx();
     const uint Mp = (req_rows == 1U) ? 1U : unit_next_pow2_u32(req_rows);
     const uint Np = std::max<uint>(2U, unit_next_pow2_u32(req_cols));
     const std::uint64_t total = static_cast<std::uint64_t>(Mp) * Np;
 
     if (view.is_public_sentinel()) {
-        FrTensor out(static_cast<uint>(total));
+        std::unique_ptr<FrTensor> out(new FrTensor(static_cast<uint>(total)));
         materialize_public_sentinel_kernel<<<drv_grid(total), 256>>>(
-            out.gpu_data, view.tensor_id, req_rows, req_cols, Mp, Np,
+            out->gpu_data, view.tensor_id, req_rows, req_cols, Mp, Np,
             ctx.pub_rope_cos.gpu_data, ctx.pub_rope_sin.gpu_data);
         check_drv_cuda(cudaGetLastError(), "materialize_public launch");
         check_drv_cuda(cudaDeviceSynchronize(), "materialize_public sync");
@@ -352,7 +365,7 @@ FrTensor materialize_view_phys(const UnitTensorRegistry& reg,
         if (!view.is_transposed() &&
             meta.layout_kind == static_cast<std::uint8_t>(UnitLayoutKind::Padded2D) &&
             meta.phys_rows == Mp && meta.phys_cols == Np) {
-            return *unit_clone_fr_tensor_checked(src);
+            return unit_clone_fr_tensor_checked(src);
         }
         // Source stride is logical_cols for FlatFolded (power-of-two logical shape),
         // or phys_cols for Padded2D.
@@ -360,46 +373,46 @@ FrTensor materialize_view_phys(const UnitTensorRegistry& reg,
             (meta.layout_kind == static_cast<std::uint8_t>(UnitLayoutKind::FlatFolded))
                 ? meta.logical_cols
                 : meta.phys_cols;
-        FrTensor out(static_cast<uint>(total));
+        std::unique_ptr<FrTensor> out(new FrTensor(static_cast<uint>(total)));
         materialize_direct_transpose_kernel<<<drv_grid(total), 256>>>(
-            src.gpu_data, out.gpu_data, meta.logical_rows, meta.logical_cols,
-            src_stride, req_rows, req_cols, Np, view.is_transposed());
+            src.gpu_data, out->gpu_data, meta.logical_rows, meta.logical_cols,
+            src_stride, req_rows, req_cols, Mp, Np, view.is_transposed());
         check_drv_cuda(cudaGetLastError(), "materialize_direct launch");
         check_drv_cuda(cudaDeviceSynchronize(), "materialize_direct sync");
         return out;
     }
     if (view.view_mode == kViewRowBroadcast || view.view_mode == kViewColBroadcast) {
-        FrTensor out(static_cast<uint>(total));
+        std::unique_ptr<FrTensor> out(new FrTensor(static_cast<uint>(total)));
         materialize_broadcast_kernel<<<drv_grid(total), 256>>>(
-            src.gpu_data, out.gpu_data, req_rows, req_cols, Mp, Np,
+            src.gpu_data, out->gpu_data, req_rows, req_cols, Mp, Np,
             view.view_mode == kViewRowBroadcast);
         check_drv_cuda(cudaGetLastError(), "materialize_broadcast launch");
         check_drv_cuda(cudaDeviceSynchronize(), "materialize_broadcast sync");
         return out;
     }
     if (view.view_mode == kViewHeadSlice) {
-        FrTensor out(64U * 128U);
+        std::unique_ptr<FrTensor> out(new FrTensor(64U * 128U));
         materialize_head_slice_kernel<<<drv_grid(64U * 128U), 256>>>(
-            src.gpu_data, out.gpu_data, view.param0, view.param1,
+            src.gpu_data, out->gpu_data, view.param0, view.param1,
             view.is_transposed());
         check_drv_cuda(cudaGetLastError(), "materialize_head_slice launch");
         check_drv_cuda(cudaDeviceSynchronize(), "materialize_head_slice sync");
         return out;
     }
     if (view.view_mode == kViewBhsSlice) {
-        FrTensor out(64U * 64U);
+        std::unique_ptr<FrTensor> out(new FrTensor(64U * 64U));
         materialize_bhs_slice_kernel<<<drv_grid(64U * 64U), 256>>>(
-            src.gpu_data, out.gpu_data, view.param0, view.param1,
+            src.gpu_data, out->gpu_data, view.param0, view.param1,
             view.is_transposed());
         check_drv_cuda(cudaGetLastError(), "materialize_bhs_slice launch");
         check_drv_cuda(cudaDeviceSynchronize(), "materialize_bhs_slice sync");
         return out;
     }
     if (view.view_mode == kViewRowSelect) {
-        FrTensor out(view.param1 * meta.phys_cols);
+        std::unique_ptr<FrTensor> out(new FrTensor(view.param1 * meta.phys_cols));
         const std::uint64_t sz = static_cast<std::uint64_t>(view.param1) * meta.phys_cols;
         materialize_row_select_kernel<<<drv_grid(sz), 256>>>(
-            src.gpu_data, out.gpu_data, view.param0, view.param1, meta.phys_cols);
+            src.gpu_data, out->gpu_data, view.param0, view.param1, meta.phys_cols);
         check_drv_cuda(cudaGetLastError(), "materialize_row_select launch");
         check_drv_cuda(cudaDeviceSynchronize(), "materialize_row_select sync");
         return out;
@@ -498,7 +511,10 @@ __global__ void rescale_decompose_kernel(const Fr_t* in_phys,
     }
     std::int64_t q = 0;
     std::int64_t rem = 0;
-    dev_centered_divmod(x, scale_s, q, rem);
+    if (!dev_centered_divmod(x, scale_s, q, rem)) {
+        atomicExch(err_flag, 3);
+        return;
+    }
     const std::int64_t rem_idx = rem + (scale_s >> 1);
     if (rem_idx < 0 || rem_idx >= scale_s) {
         atomicExch(err_flag, 2);
@@ -767,6 +783,8 @@ std::unique_ptr<FrTensor> compute_matmul_phys(const FrTensor& a_phys,
     // and [0,K)x[0,N), so physical matmul (Mp x Kp) @ (Kp x Np) equals exact zero-padded
     // (Mp x Np) result!
     FrTensor c = FrTensor::matmul(a_phys, b_phys, Mp, Kp, Np);
+    check_drv_cuda(cudaGetLastError(), "compute_matmul_phys matmul launch");
+    check_drv_cuda(cudaDeviceSynchronize(), "compute_matmul_phys matmul sync");
     return unit_clone_fr_tensor_checked(c);
 }
 
@@ -820,6 +838,11 @@ RescaleDecomp compute_rescale_decomp(const FrTensor& in_phys,
     int err = 0;
     check_drv_cuda(cudaMemcpy(&err, d_err, sizeof(int), cudaMemcpyDeviceToHost),
                    "rescale_decomp err copy");
+    if (err == 3 || err == 1) {
+        throw UnitProofError("ERR_BOUNDS",
+                             "rescale witness quotient exceeds signed 64-bit range [-2^63, 2^63-1] err=" +
+                                 std::to_string(err));
+    }
     if (err != 0) {
         throw UnitProofError("ERR_LOOKUP_RANGE_MISMATCH",
                              "rescale witness out of range err=" + std::to_string(err));
@@ -1208,54 +1231,6 @@ CausalSoftmaxAux compute_causal_softmax_aux(const FrTensor& score_64x64) {
     return out;
 }
 
-// Helper: collect all operand views of a scheduled relation record.
-std::vector<UnitTensorView> collect_relation_operands(const UnitScheduledRecord& srec) {
-    std::vector<UnitTensorView> views;
-    switch (srec.record_type) {
-        case kRecMaskZero:
-            views.push_back(srec.had_out);
-            break;
-        case kRecAffineEqual:
-            for (const auto& t : srec.affine_terms) views.push_back(t.view);
-            break;
-        case kRecRopePairPerm:
-            views.push_back(srec.perm_in);
-            views.push_back(srec.perm_paired);
-            break;
-        case kRecHadamard:
-            views.push_back(srec.had_out);
-            views.push_back(srec.had_left);
-            views.push_back(srec.had_right);
-            break;
-        case kRecMatmul:
-            views.push_back(srec.mm_a);
-            views.push_back(srec.mm_b);
-            views.push_back(srec.mm_c);
-            break;
-        case kRecLookupRange:
-            views.push_back(srec.lu_query_in);
-            views.push_back(srec.lu_mult);
-            break;
-        case kRecLookupMapping:
-            views.push_back(srec.lu_query_in);
-            views.push_back(srec.lu_query_out);
-            views.push_back(srec.lu_mult);
-            break;
-        case kRecRescale:
-            views.push_back(srec.rs_input);
-            views.push_back(srec.rs_quotient);
-            views.push_back(srec.rs_remainder);
-            views.push_back(srec.rs_q_limbs);
-            views.push_back(view_direct(srec.rs_rem_mult_tid));
-            views.push_back(view_direct(srec.rs_ql_mult_tid));
-            break;
-        default:
-            throw UnitProofError("ERR_UNEXPECTED_RECORD",
-                                 "unexpected record_type in collect_relation_operands");
-    }
-    return views;
-}
-
 // ---- Forward+Backward Schedule Replay Engine ----
 
 class SingleLayerReplay {
@@ -1598,18 +1573,14 @@ class SingleLayerReplay {
         if (seq >= reg_.schedule().records.size()) {
             throw UnitProofError("ERR_UNEXPECTED_RECORD", "schedule exhausted");
         }
-        // If fault injection skipped an earlier REC_COMMIT_TENSOR, `next_seq` still
-        // points to that commit; find the first relation referencing fault_omit_tid_
-        // and verify `require_view_committed` hard-fails with ERR_UNKNOWN_TENSOR_ID!
-        if (fault_omit_tid_ >= 0 &&
-            reg_.schedule().records[seq].record_type == kRecCommitTensor &&
-            reg_.schedule().records[seq].commit_meta.tensor_id ==
-                static_cast<std::uint32_t>(fault_omit_tid_)) {
-            reg_.require_view_committed(
-                view_direct(static_cast<std::uint32_t>(fault_omit_tid_)));
-        }
         const UnitScheduledRecord& srec_peek = reg_.schedule().records[seq];
-        const std::vector<UnitTensorView> ops = collect_relation_operands(srec_peek);
+        // If a commit was omitted, srec_peek is still REC_COMMIT_TENSOR; passing
+        // empty ops to consume_scheduled_relation lets the registry itself reject
+        // at the schedule boundary without any fault-only bypass!
+        const std::vector<UnitTensorView> ops =
+            (srec_peek.record_type == kRecCommitTensor)
+                ? std::vector<UnitTensorView>{}
+                : unit_scheduled_relation_operands(srec_peek);
         const UnitScheduledRecord& srec =
             reg_.consume_scheduled_relation(seq, rec_type, ops);
         sink_.on_relation(reg_, srec, fs_, stream_);
@@ -1628,8 +1599,8 @@ class SingleLayerReplay {
     }
 
     void do_radix16(const UnitTensorView& val_view, uint M, uint N, uint L) {
-        FrTensor val_mat = materialize_view_phys(reg_, val_view, M, N);
-        auto r16 = compute_radix16_decomp(val_mat, M, N, L);
+        auto val_mat = materialize_view_phys(reg_, val_view, M, N);
+        auto r16 = compute_radix16_decomp(*val_mat, M, N, L);
         const std::uint32_t limbs = commit_next(std::move(r16.first), false);
         consume_relation(kRecAffineEqual);
         const std::uint32_t mult = commit_next(std::move(r16.second), false);
@@ -1643,9 +1614,9 @@ class SingleLayerReplay {
                                          uint M,
                                          uint K,
                                          uint N) {
-        FrTensor a_m = materialize_view_phys(reg_, A, M, K);
-        FrTensor b_m = materialize_view_phys(reg_, B, K, N);
-        auto raw_t = compute_matmul_phys(a_m, b_m, M, K, N);
+        auto a_m = materialize_view_phys(reg_, A, M, K);
+        auto b_m = materialize_view_phys(reg_, B, K, N);
+        auto raw_t = compute_matmul_phys(*a_m, *b_m, M, K, N);
         auto rs = compute_rescale_decomp(*raw_t, M, N, kUnitS1FixedPointQ, true);
         const std::uint32_t raw = commit_next_zp(std::move(raw_t));
         const std::uint32_t out = commit_next_zp(std::move(rs.quot));
@@ -1660,9 +1631,9 @@ class SingleLayerReplay {
                                  uint M,
                                  uint K,
                                  uint N) {
-        FrTensor a_m = materialize_view_phys(reg_, A, M, K);
-        FrTensor b_m = materialize_view_phys(reg_, B, K, N);
-        auto raw_t = compute_matmul_phys(a_m, b_m, M, K, N);
+        auto a_m = materialize_view_phys(reg_, A, M, K);
+        auto b_m = materialize_view_phys(reg_, B, K, N);
+        auto raw_t = compute_matmul_phys(*a_m, *b_m, M, K, N);
         auto rs = compute_rescale_decomp(*raw_t, M, N, kUnitS1FixedPointQ, false);
         const std::uint32_t raw = commit_next_zp(std::move(raw_t));
         consume_relation(kRecMatmul);
@@ -1674,11 +1645,11 @@ class SingleLayerReplay {
                                            const UnitTensorView& B,
                                            uint M,
                                            uint N) {
-        FrTensor a_m = materialize_view_phys(reg_, A, M, N);
-        FrTensor b_m = materialize_view_phys(reg_, B, M, N);
-        std::unique_ptr<FrTensor> raw_t(new FrTensor(a_m.size));
-        hadamard_mul_kernel<<<drv_grid(a_m.size), 256>>>(
-            a_m.gpu_data, b_m.gpu_data, raw_t->gpu_data, a_m.size);
+        auto a_m = materialize_view_phys(reg_, A, M, N);
+        auto b_m = materialize_view_phys(reg_, B, M, N);
+        std::unique_ptr<FrTensor> raw_t(new FrTensor(a_m->size));
+        hadamard_mul_kernel<<<drv_grid(a_m->size), 256>>>(
+            a_m->gpu_data, b_m->gpu_data, raw_t->gpu_data, a_m->size);
         check_drv_cuda(cudaGetLastError(), "had_rescaled launch");
         check_drv_cuda(cudaDeviceSynchronize(), "had_rescaled sync");
         auto rs = compute_rescale_decomp(*raw_t, M, N, kUnitS1FixedPointQ, true);
@@ -1779,18 +1750,18 @@ class SingleLayerReplay {
         rope_pair_perm_kernel<<<drv_grid(T_ * D), 256>>>(
             in_t.gpu_data, paired_t->gpu_data, T_ * D);
 
-        FrTensor cos_m = materialize_view_phys(
+        auto cos_m = materialize_view_phys(
             reg_, view_public(kPubRopeCos), T_, D);
-        FrTensor sin_m = materialize_view_phys(
+        auto sin_m = materialize_view_phys(
             reg_, view_public(forward ? kPubRopeSinFwd : kPubRopeSinInv), T_, D);
 
         std::unique_ptr<FrTensor> left_t(new FrTensor(T_ * D));
         std::unique_ptr<FrTensor> right_t(new FrTensor(T_ * D));
         std::unique_ptr<FrTensor> raw_t(new FrTensor(T_ * D));
         hadamard_mul_kernel<<<drv_grid(T_ * D), 256>>>(
-            in_t.gpu_data, cos_m.gpu_data, left_t->gpu_data, T_ * D);
+            in_t.gpu_data, cos_m->gpu_data, left_t->gpu_data, T_ * D);
         hadamard_mul_kernel<<<drv_grid(T_ * D), 256>>>(
-            paired_t->gpu_data, sin_m.gpu_data, right_t->gpu_data, T_ * D);
+            paired_t->gpu_data, sin_m->gpu_data, right_t->gpu_data, T_ * D);
         add2_kernel<<<drv_grid(T_ * D), 256>>>(
             left_t->gpu_data, right_t->gpu_data, raw_t->gpu_data, T_ * D);
         check_drv_cuda(cudaGetLastError(), "rope kernels launch");
@@ -1872,12 +1843,12 @@ class SingleLayerReplay {
 
     std::uint32_t do_softmax_bwd(const UnitTensorView& p_view, std::uint32_t gp_tid) {
         const uint S = kUnitS1SeqLen;
-        FrTensor p_m = materialize_view_phys(reg_, p_view, S, S);
+        auto p_m = materialize_view_phys(reg_, p_view, S, S);
         const FrTensor& gp_t = reg_.require_witness(gp_tid);
 
         std::unique_ptr<FrTensor> prods_t(new FrTensor(S * S));
         hadamard_mul_kernel<<<drv_grid(S * S), 256>>>(
-            p_m.gpu_data, gp_t.gpu_data, prods_t->gpu_data, S * S);
+            p_m->gpu_data, gp_t.gpu_data, prods_t->gpu_data, S * S);
         std::unique_ptr<FrTensor> dot_raw_t(new FrTensor(S));
         row_sum_kernel<<<drv_grid(S), 256>>>(prods_t->gpu_data, dot_raw_t->gpu_data, S, S, S);
         check_drv_cuda(cudaGetLastError(), "sm_bwd prods launch");
@@ -1894,7 +1865,7 @@ class SingleLayerReplay {
             gp_t.gpu_data, dot_bc.gpu_data, diff_t->gpu_data, S * S);
         std::unique_ptr<FrTensor> raw_t(new FrTensor(S * S));
         hadamard_mul_kernel<<<drv_grid(S * S), 256>>>(
-            p_m.gpu_data, diff_t->gpu_data, raw_t->gpu_data, S * S);
+            p_m->gpu_data, diff_t->gpu_data, raw_t->gpu_data, S * S);
         check_drv_cuda(cudaGetLastError(), "sm_bwd raw launch");
         check_drv_cuda(cudaDeviceSynchronize(), "sm_bwd raw sync");
 
@@ -2104,7 +2075,8 @@ std::unique_ptr<FrTensor> quick_transpose_padded(const FrTensor& src,
     const uint dst_Np = std::max<uint>(2U, unit_next_pow2_u32(dst_N));
     std::unique_ptr<FrTensor> out(new FrTensor(dst_Mp * dst_Np));
     materialize_direct_transpose_kernel<<<drv_grid(static_cast<std::uint64_t>(dst_Mp) * dst_Np), 256>>>(
-        src.gpu_data, out->gpu_data, src_M, src_N, src_stride, dst_M, dst_N, dst_Np, true);
+        src.gpu_data, out->gpu_data, src_M, src_N, src_stride,
+        dst_M, dst_N, dst_Mp, dst_Np, true);
     check_drv_cuda(cudaGetLastError(), "quick_transpose launch");
     check_drv_cuda(cudaDeviceSynchronize(), "quick_transpose sync");
     return out;
@@ -2405,10 +2377,10 @@ void UnitWitnessVerifySink::on_relation(
             FrTensor acc(total);
             check_drv_cuda(cudaMemset(acc.gpu_data, 0, sizeof(Fr_t) * total), "aff acc zero");
             for (const auto& term : srec.affine_terms) {
-                FrTensor m = materialize_view_phys(
+                auto m = materialize_view_phys(
                     reg, term.view, srec.rows, srec.cols);
                 affine_accum_kernel<<<drv_grid(total), 256>>>(
-                    acc.gpu_data, m.gpu_data, unit_fr_to_fr(term.coeff), total);
+                    acc.gpu_data, m->gpu_data, unit_fr_to_fr(term.coeff), total);
             }
             if (!fr_is_zero(srec.const_term)) {
                 affine_add_const_live_kernel<<<drv_grid(total), 256>>>(
@@ -2441,14 +2413,14 @@ void UnitWitnessVerifySink::on_relation(
             break;
         }
         case kRecHadamard: {
-            FrTensor out_m = materialize_view_phys(
+            auto out_m = materialize_view_phys(
                 reg, srec.had_out, srec.rows, srec.cols);
-            FrTensor l_m = materialize_view_phys(
+            auto l_m = materialize_view_phys(
                 reg, srec.had_left, srec.rows, srec.cols);
-            FrTensor r_m = materialize_view_phys(
+            auto r_m = materialize_view_phys(
                 reg, srec.had_right, srec.rows, srec.cols);
-            auto prod = quick_had(l_m, r_m);
-            require_gpu_equal(out_m, *prod, "REC_HADAMARD " + tag);
+            auto prod = quick_had(*l_m, *r_m);
+            require_gpu_equal(*out_m, *prod, "REC_HADAMARD " + tag);
             break;
         }
         case kRecMatmul: {
@@ -2458,15 +2430,15 @@ void UnitWitnessVerifySink::on_relation(
                 throw UnitProofError("ERR_VIEW_MISMATCH",
                                      "unexpected n==1 matmul right-hand operand at " + tag);
             }
-            FrTensor a_m = materialize_view_phys(
+            auto a_m = materialize_view_phys(
                 reg, srec.mm_a, srec.mm_m, srec.mm_k);
-            FrTensor b_m = materialize_view_phys(
+            auto b_m = materialize_view_phys(
                 reg, srec.mm_b, srec.mm_k, srec.mm_n);
-            FrTensor c_m = (srec.mm_n == 1U)
-                               ? materialize_view_phys(reg, srec.mm_c, 1U, srec.mm_m)
-                               : materialize_view_phys(reg, srec.mm_c, srec.mm_m, srec.mm_n);
-            auto prod = compute_matmul_phys(a_m, b_m, srec.mm_m, srec.mm_k, srec.mm_n);
-            require_gpu_equal(c_m, *prod, "REC_MATMUL " + tag);
+            auto c_m = (srec.mm_n == 1U)
+                           ? materialize_view_phys(reg, srec.mm_c, 1U, srec.mm_m)
+                           : materialize_view_phys(reg, srec.mm_c, srec.mm_m, srec.mm_n);
+            auto prod = compute_matmul_phys(*a_m, *b_m, srec.mm_m, srec.mm_k, srec.mm_n);
+            require_gpu_equal(*c_m, *prod, "REC_MATMUL " + tag);
             break;
         }
         case kRecLookupRange: {
@@ -2492,20 +2464,83 @@ void UnitWitnessVerifySink::on_relation(
             break;
         }
         case kRecRescale: {
-            FrTensor in_m = materialize_view_phys(
+            // Independently verify all 4 frozen VLUNIT v1.0 Section 6.3 0x0A
+            // defining sub-relations in Fr (without invoking compute_rescale_decomp).
+            const uint Mp = (srec.rows == 1U) ? 1U : unit_next_pow2_u32(srec.rows);
+            const uint Np = std::max<uint>(2U, unit_next_pow2_u32(srec.cols));
+            const uint plane = Mp * Np;
+            auto in_m = materialize_view_phys(
                 reg, srec.rs_input, srec.rows, srec.cols);
-            FrTensor q_m = materialize_view_phys(
+            auto q_m = materialize_view_phys(
                 reg, srec.rs_quotient, srec.rows, srec.cols);
-            auto exp = compute_rescale_decomp(in_m, srec.rows, srec.cols, srec.rs_scale_s, true);
-            require_gpu_equal(q_m, *exp.quot, "REC_RESCALE quot " + tag);
-            require_gpu_equal(reg.require_witness(srec.rs_remainder.tensor_id), *exp.rem,
-                              "REC_RESCALE rem " + tag);
-            require_gpu_equal(reg.require_witness(srec.rs_rem_mult_tid), *exp.rem_mult,
-                              "REC_RESCALE rem_mult " + tag);
-            require_gpu_equal(reg.require_witness(srec.rs_q_limbs.tensor_id), *exp.q_limbs,
-                              "REC_RESCALE q_limbs " + tag);
-            require_gpu_equal(reg.require_witness(srec.rs_ql_mult_tid), *exp.ql_mult,
-                              "REC_RESCALE ql_mult " + tag);
+            const FrTensor& rem_w = reg.require_witness(srec.rs_remainder.tensor_id);
+            const FrTensor& ql_w = reg.require_witness(srec.rs_q_limbs.tensor_id);
+
+            // Sub-relation 1: eq: input - scale_s * quotient - remainder == 0
+            {
+                FrTensor acc(plane);
+                check_drv_cuda(cudaMemset(acc.gpu_data, 0, sizeof(Fr_t) * plane),
+                               "rs_eq zero");
+                affine_accum_kernel<<<drv_grid(plane), 256>>>(
+                    acc.gpu_data, in_m->gpu_data, unit_fr_to_fr(fr_one()), plane);
+                affine_accum_kernel<<<drv_grid(plane), 256>>>(
+                    acc.gpu_data, q_m->gpu_data,
+                    unit_fr_to_fr(fr_neg(fr_from_u64(srec.rs_scale_s))), plane);
+                affine_accum_kernel<<<drv_grid(plane), 256>>>(
+                    acc.gpu_data, rem_w.gpu_data, unit_fr_to_fr(fr_neg(fr_one())), plane);
+                check_drv_cuda(cudaGetLastError(), "rs_eq launch");
+                check_drv_cuda(cudaDeviceSynchronize(), "rs_eq sync");
+                require_gpu_all_zero(acc, "REC_RESCALE eq " + tag);
+            }
+
+            // Sub-relation 2: rem in [-s/2, s/2 - 1] (zero in padding) and histogram == rem_mult
+            {
+                if (!unit_check_2d_zero_padded_gpu(rem_w, srec.rows, srec.cols, Mp, Np)) {
+                    throw UnitProofError("ERR_LOOKUP_RANGE_MISMATCH",
+                                         "REC_RESCALE rem non-zero padding " + tag);
+                }
+                const std::int32_t rem_low = -static_cast<std::int32_t>(srec.rs_scale_s >> 1);
+                auto exp_rem_mult = compute_lookup_range_mult(
+                    rem_w, srec.rows, srec.cols, rem_low, srec.rs_scale_s);
+                require_gpu_equal(reg.require_witness(srec.rs_rem_mult_tid),
+                                  *exp_rem_mult, "REC_RESCALE rem_mult " + tag);
+            }
+
+            // Sub-relation 3: q_recomp: quotient + 2^63 * chi_D - sum_{l=0}^3 2^{16l} q_limbs[l] == 0
+            {
+                FrTensor acc(plane);
+                check_drv_cuda(cudaMemset(acc.gpu_data, 0, sizeof(Fr_t) * plane),
+                               "rs_qrec zero");
+                affine_accum_kernel<<<drv_grid(plane), 256>>>(
+                    acc.gpu_data, q_m->gpu_data, unit_fr_to_fr(fr_one()), plane);
+                affine_add_const_live_kernel<<<drv_grid(plane), 256>>>(
+                    acc.gpu_data, unit_fr_to_fr(fr_from_u64(1ULL << 63)),
+                    srec.rows, srec.cols, Mp, Np);
+                const UnitFr base = fr_from_u64(65536ULL);
+                UnitFr pow_val = fr_one();
+                for (std::uint16_t l = 0; l < srec.rs_quotient_limbs; ++l) {
+                    auto slice = materialize_view_phys(
+                        reg, view_row_select(srec.rs_q_limbs.tensor_id, l, Mp),
+                        srec.rows, srec.cols);
+                    affine_accum_kernel<<<drv_grid(plane), 256>>>(
+                        acc.gpu_data, slice->gpu_data,
+                        unit_fr_to_fr(fr_neg(pow_val)), plane);
+                    pow_val = fr_mul(pow_val, base);
+                }
+                check_drv_cuda(cudaGetLastError(), "rs_qrec launch");
+                check_drv_cuda(cudaDeviceSynchronize(), "rs_qrec sync");
+                require_gpu_all_zero(acc, "REC_RESCALE q_recomp " + tag);
+            }
+
+            // Sub-relation 4: q_limbs in [0, 65536) and histogram == ql_mult
+            {
+                const UnitTensorMeta& qlm =
+                    reg.require_committed(srec.rs_q_limbs.tensor_id).decl.meta;
+                auto exp_ql_mult = compute_lookup_range_mult(
+                    ql_w, qlm.logical_rows, qlm.logical_cols, 0, 65536U);
+                require_gpu_equal(reg.require_witness(srec.rs_ql_mult_tid),
+                                  *exp_ql_mult, "REC_RESCALE ql_mult " + tag);
+            }
             break;
         }
         default:
@@ -2641,6 +2676,13 @@ UnitLayerRunResult unit_run_single_layer_schedule(
     res.boundary_commit_s = boundary_commit_s;
     res.replay_s = replay_s;
     return res;
+}
+
+void unit_check_rescale_representable_gpu(const FrTensor& in_phys,
+                                          uint M,
+                                          uint N,
+                                          uint scale_s) {
+    (void)compute_rescale_decomp(in_phys, M, N, scale_s, true);
 }
 
 }  // namespace verilora_gpu
