@@ -40,13 +40,14 @@ struct UnitLayerRunResult {
 
 // Pluggable callback invoked for every non-commit scheduled relation record
 // AFTER `UnitTensorRegistry::consume_scheduled_relation` has enforced schedule
-// order and commitment-before-challenge for every operand view.
+// order and commitment-before-challenge for every operand view. All relation
+// challenges and absorptions MUST use `reg.transcript()` (the single session
+// transcript owned by `reg`).
 class UnitRelationSink {
    public:
     virtual ~UnitRelationSink() = default;
     virtual void on_relation(UnitTensorRegistry& reg,
                              const verilora_unit::UnitScheduledRecord& srec,
-                             verilora_unit::UnitTranscript& fs,
                              std::vector<std::uint8_t>& record_stream) = 0;
 };
 
@@ -58,7 +59,6 @@ class UnitWitnessVerifySink : public UnitRelationSink {
     std::uint32_t verified_relations = 0;
     void on_relation(UnitTensorRegistry& reg,
                      const verilora_unit::UnitScheduledRecord& srec,
-                     verilora_unit::UnitTranscript& fs,
                      std::vector<std::uint8_t>& record_stream) override;
 };
 

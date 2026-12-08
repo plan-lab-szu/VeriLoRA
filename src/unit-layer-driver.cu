@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -1049,6 +1050,9 @@ RmsFwdAux1D compute_rms_aux_1d(const FrTensor& sums, uint T) {
         const std::uint64_t sq =
             static_cast<std::uint64_t>(sums_h[i].val[0]) |
             (static_cast<std::uint64_t>(sums_h[i].val[1]) << 32);
+        if (sq > std::numeric_limits<std::uint64_t>::max() - kUnitS1RmsEpsDenRaw) {
+            throw UnitProofError("ERR_BOUNDS", "RMSNorm denominator exceeded uint64");
+        }
         const std::uint64_t den = sq + kUnitS1RmsEpsDenRaw;
         const double inv_f =
             (static_cast<double>(kUnitS1FixedPointQ) * kUnitS1FixedPointQ *
@@ -1056,6 +1060,9 @@ RmsFwdAux1D compute_rms_aux_1d(const FrTensor& sums, uint T) {
             std::sqrt(static_cast<double>(den));
         std::int64_t rinv = std::llround(inv_f);
         if (rinv < 1) rinv = 1;
+        if (rinv > 0xFFFFFFFFLL) {
+            throw UnitProofError("ERR_BOUNDS", "RMSNorm inverse-sqrt exceeded uint32");
+        }
         // Adjust by +/-1 if floating-point sqrt crossed an integer midpoint boundary.
         auto lower_of = [&](std::uint64_t v) -> unsigned __int128 {
             const unsigned __int128 f = 2ULL * v - 1ULL;
@@ -1066,7 +1073,12 @@ RmsFwdAux1D compute_rms_aux_1d(const FrTensor& sums, uint T) {
             return f * f * static_cast<unsigned __int128>(den);
         };
         while (rinv > 1 && lower_of(static_cast<std::uint64_t>(rinv)) > target) --rinv;
-        while (upper_of(static_cast<std::uint64_t>(rinv)) < target) ++rinv;
+        while (upper_of(static_cast<std::uint64_t>(rinv)) < target) {
+            if (rinv >= 0xFFFFFFFFLL) {
+                throw UnitProofError("ERR_BOUNDS", "RMSNorm inverse-sqrt exceeded uint32");
+            }
+            ++rinv;
+        }
 
         const std::uint64_t uinv = static_cast<std::uint64_t>(rinv);
         const unsigned __int128 lo_f = 2ULL * uinv - 1ULL;
@@ -1236,12 +1248,10 @@ CausalSoftmaxAux compute_causal_softmax_aux(const FrTensor& score_64x64) {
 class SingleLayerReplay {
    public:
     SingleLayerReplay(UnitTensorRegistry& reg,
-                      UnitTranscript& fs,
                       std::vector<std::uint8_t>& record_stream,
                       UnitRelationSink& sink,
                       std::int32_t fault_omit_commit_tid)
         : reg_(reg),
-          fs_(fs),
           stream_(record_stream),
           sink_(sink),
           fault_omit_tid_(fault_omit_commit_tid),
@@ -1534,7 +1544,6 @@ class SingleLayerReplay {
 
    private:
     UnitTensorRegistry& reg_;
-    UnitTranscript& fs_;
     std::vector<std::uint8_t>& stream_;
     UnitRelationSink& sink_;
     std::int32_t fault_omit_tid_ = -1;
@@ -1556,7 +1565,7 @@ class SingleLayerReplay {
             return srec.commit_meta.tensor_id;
         }
         return reg_.commit_intermediate_phys(
-            seq, srec.commit_meta, std::move(phys), fs_, stream_, check_zp);
+            seq, srec.commit_meta, std::move(phys), stream_, check_zp);
     }
 
     std::uint32_t commit_next_zp(std::unique_ptr<FrTensor> phys) {
@@ -1583,7 +1592,7 @@ class SingleLayerReplay {
                 : unit_scheduled_relation_operands(srec_peek);
         const UnitScheduledRecord& srec =
             reg_.consume_scheduled_relation(seq, rec_type, ops);
-        sink_.on_relation(reg_, srec, fs_, stream_);
+        sink_.on_relation(reg_, srec, stream_);
     }
 
     void do_rescale_precomputed(RescaleDecomp rs) {
@@ -2354,7 +2363,6 @@ PrecomputedLayerState precompute_single_layer(
 void UnitWitnessVerifySink::on_relation(
     UnitTensorRegistry& reg,
     const UnitScheduledRecord& srec,
-    UnitTranscript& /*fs*/,
     std::vector<std::uint8_t>& /*record_stream*/) {
     const std::string tag = "seq=" + std::to_string(srec.seq_idx);
 
@@ -2560,40 +2568,46 @@ UnitLayerRunResult unit_run_single_layer_schedule(
         throw UnitProofError("ERR_UNSUPPORTED_SCOPE",
                              "unit_run_single_layer_schedule supports B in {1, 2}");
     }
+    if (cfg.layer_start > 0xFFFFU) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "layer_start exceeds uint16 range");
+    }
     const uint B = cfg.batch_size;
     const uint T = B * kUnitS1SeqLen;
     const uint D = kUnitS1HiddenDim;
     const uint FF = kUnitS1FfnDim;
     const uint R = kUnitS1LoraRank;
     const bool real_weights = !cfg.weight_dir.empty();
+    const std::string layer_prefix =
+        "layer-" + std::to_string(cfg.layer_start) + "-";
 
     const auto t_wit0 = Clock::now();
     std::unique_ptr<FrTensor> gamma1 = real_weights
-        ? load_q16_weight(cfg.weight_dir, "layer-0-input_layernorm.weight-int.bin", 1U, D, false)
+        ? load_q16_weight(cfg.weight_dir, layer_prefix + "input_layernorm.weight-int.bin", 1U, D, false)
         : make_const_tensor(D, static_cast<int>(kUnitS1FixedPointQ));
     std::unique_ptr<FrTensor> gamma2 = real_weights
-        ? load_q16_weight(cfg.weight_dir, "layer-0-post_attention_layernorm.weight-int.bin", 1U, D, false)
+        ? load_q16_weight(cfg.weight_dir, layer_prefix + "post_attention_layernorm.weight-int.bin", 1U, D, false)
         : make_const_tensor(D, static_cast<int>(kUnitS1FixedPointQ));
     std::unique_ptr<FrTensor> wq = real_weights
-        ? load_q16_weight(cfg.weight_dir, "layer-0-self_attn.q_proj.weight-int.bin", D, D, true)
+        ? load_q16_weight(cfg.weight_dir, layer_prefix + "self_attn.q_proj.weight-int.bin", D, D, true)
         : make_const_tensor(D * D, 1);
     std::unique_ptr<FrTensor> wk = real_weights
-        ? load_q16_weight(cfg.weight_dir, "layer-0-self_attn.k_proj.weight-int.bin", D, D, true)
+        ? load_q16_weight(cfg.weight_dir, layer_prefix + "self_attn.k_proj.weight-int.bin", D, D, true)
         : make_const_tensor(D * D, 1);
     std::unique_ptr<FrTensor> wv = real_weights
-        ? load_q16_weight(cfg.weight_dir, "layer-0-self_attn.v_proj.weight-int.bin", D, D, true)
+        ? load_q16_weight(cfg.weight_dir, layer_prefix + "self_attn.v_proj.weight-int.bin", D, D, true)
         : make_const_tensor(D * D, 1);
     std::unique_ptr<FrTensor> wo = real_weights
-        ? load_q16_weight(cfg.weight_dir, "layer-0-self_attn.o_proj.weight-int.bin", D, D, true)
+        ? load_q16_weight(cfg.weight_dir, layer_prefix + "self_attn.o_proj.weight-int.bin", D, D, true)
         : make_const_tensor(D * D, 1);
     std::unique_ptr<FrTensor> wup_log = real_weights
-        ? load_q16_weight(cfg.weight_dir, "layer-0-mlp.up_proj.weight-int.bin", FF, D, true)
+        ? load_q16_weight(cfg.weight_dir, layer_prefix + "mlp.up_proj.weight-int.bin", FF, D, true)
         : make_const_tensor(D * FF, 1);
     std::unique_ptr<FrTensor> wgate_log = real_weights
-        ? load_q16_weight(cfg.weight_dir, "layer-0-mlp.gate_proj.weight-int.bin", FF, D, true)
+        ? load_q16_weight(cfg.weight_dir, layer_prefix + "mlp.gate_proj.weight-int.bin", FF, D, true)
         : make_const_tensor(D * FF, 1);
     std::unique_ptr<FrTensor> wdown_log = real_weights
-        ? load_q16_weight(cfg.weight_dir, "layer-0-mlp.down_proj.weight-int.bin", D, FF, true)
+        ? load_q16_weight(cfg.weight_dir, layer_prefix + "mlp.down_proj.weight-int.bin", D, FF, true)
         : make_const_tensor(FF * D, 1);
     std::unique_ptr<FrTensor> lora_a = make_const_tensor(R * D, 1);
     std::unique_ptr<FrTensor> lora_b = make_const_tensor(D * R, 1);
@@ -2638,12 +2652,11 @@ UnitLayerRunResult unit_run_single_layer_schedule(
     reg.register_boundary_phys(kTidLoraDA, std::move(pre.lora_da));
     reg.register_boundary_phys(kTidLoraDB, std::move(pre.lora_db));
 
-    UnitTranscript fs;
     std::array<std::uint8_t, 32> stmt_hash{};
     const std::uint32_t scope_flags =
         real_weights ? 0U : kUnitScopeFlagSynthWeights;
     const std::vector<std::uint8_t> stmt_bytes = reg.finalize_statement(
-        scope_flags, cfg.model_digest, cfg.model_revision, fs, stmt_hash);
+        scope_flags, cfg.model_digest, cfg.model_revision, stmt_hash);
     const double boundary_commit_s =
         std::chrono::duration<double>(Clock::now() - t_bc0).count();
 
@@ -2651,7 +2664,7 @@ UnitLayerRunResult unit_run_single_layer_schedule(
     // commitment-before-challenge on every single relation record!
     const auto t_rep0 = Clock::now();
     std::vector<std::uint8_t> record_stream;
-    SingleLayerReplay replay(reg, fs, record_stream, sink,
+    SingleLayerReplay replay(reg, record_stream, sink,
                              cfg.fault_omit_commit_tid);
     replay.run_all_6_stages(std::move(pre.p_all), std::move(pre.context),
                             std::move(pre.gv), std::move(pre.gqr),
@@ -2669,7 +2682,7 @@ UnitLayerRunResult unit_run_single_layer_schedule(
     res.statement_bytes = std::move(stmt_bytes);
     res.statement_sha256 = stmt_hash;
     res.record_stream = std::move(record_stream);
-    res.transcript_digest = fs.digest_hex();
+    res.transcript_digest = reg.transcript().digest_hex();
     res.committed_tensors = reg.next_tid();
     res.processed_records = reg.next_seq();
     res.witness_s = witness_s;
@@ -2682,6 +2695,19 @@ void unit_check_rescale_representable_gpu(const FrTensor& in_phys,
                                           uint M,
                                           uint N,
                                           uint scale_s) {
+    if (M == 0U || N == 0U || scale_s < 2U || scale_s > kUnitS1FixedPointQ ||
+        !unit_is_pow2(scale_s)) {
+        throw UnitProofError("ERR_BOUNDS",
+                             "invalid rescale shape or power-of-two scale_s");
+    }
+    const uint Mp = (M == 1U) ? 1U : unit_next_pow2_u32(M);
+    const uint Np = std::max<uint>(2U, unit_next_pow2_u32(N));
+    const std::uint64_t plane = static_cast<std::uint64_t>(Mp) * Np;
+    if (plane > kUnitMaxPhysElems ||
+        static_cast<std::uint64_t>(in_phys.size) != plane) {
+        throw UnitProofError("ERR_BOUNDS",
+                             "rescale input physical tensor size mismatch");
+    }
     (void)compute_rescale_decomp(in_phys, M, N, scale_s, true);
 }
 

@@ -78,6 +78,13 @@ class UnitTensorRegistry {
     bool statement_finalized() const noexcept { return statement_finalized_; }
     const verilora_unit::UnitSchedule& schedule() const noexcept { return schedule_; }
 
+    // Session-bound Fiat-Shamir transcript owned exclusively by this registry.
+    // All boundary statement hashes, intermediate commitments, and downstream
+    // relation challenges share this single transcript instance (throws
+    // ERR_STATEMENT_SCHEMA if accessed before finalize_statement()).
+    verilora_unit::UnitTranscript& transcript();
+    const verilora_unit::UnitTranscript& transcript() const;
+
     // Register one of the 17 S1 boundary tensors (tid 0..16) from a physical-layout
     // GPU tensor. For padded 2D tensors (W_UP/W_GATE/W_DOWN), strictly enforces
     // Premise P1 zero-padding outside the logical rectangle.
@@ -89,24 +96,22 @@ class UnitTensorRegistry {
 
     // Finalize VLUSTM\x01\x00 once all 17 boundaries are registered, returning the
     // serialized statement bytes, setting `statement_sha256_out`, and absorbing
-    // ("statement.sha256", statement_sha256) into `fs` atomically.
+    // ("statement.sha256", statement_sha256) into the session transcript atomically.
     std::vector<std::uint8_t> finalize_statement(
         std::uint32_t scope_flags,
         const std::array<std::uint8_t, 32>& model_digest,
         const std::string& model_revision,
-        verilora_unit::UnitTranscript& fs,
         std::array<std::uint8_t, 32>& statement_sha256_out);
 
     // Commit and register the next scheduled intermediate tensor via REC_COMMIT_TENSOR:
     // enforces `seq_idx == next_seq_`, verifies `schedule_.records[seq_idx]` is a
     // `REC_COMMIT_TENSOR` whose metadata equals `expected_meta`, computes GPU G1 row
-    // commitments, atomically appends the frame + absorbs into `fs` + registers `tid`
-    // + advances `next_seq_`.
+    // commitments, atomically appends the frame + absorbs into the session transcript
+    // + registers `tid` + advances `next_seq_`.
     std::uint32_t commit_intermediate_phys(
         std::uint32_t seq_idx,
         const verilora_unit::UnitTensorMeta& expected_meta,
         std::unique_ptr<FrTensor> phys_tensor,
-        verilora_unit::UnitTranscript& fs,
         std::vector<std::uint8_t>& record_stream_out,
         bool verify_zero_padding = false);
 
@@ -144,6 +149,7 @@ class UnitTensorRegistry {
     std::uint32_t layer_start_ = 0;
     verilora_unit::UnitSchedule schedule_;
     std::vector<UnitCommittedTensor> entries_;
+    verilora_unit::UnitTranscript transcript_;
     std::uint32_t next_seq_ = 0;
     bool statement_finalized_ = false;
 };

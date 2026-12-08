@@ -6,12 +6,17 @@
 #include "unit-schedule.hpp"
 
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstdint>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -72,12 +77,14 @@ void test_registry_unit_invariants(const UnitProverContext& ctx,
     require_reject_code(
         [&]() { reg.check_record_operands_committed(sched.records[16U]); },
         "ERR_UNKNOWN_TENSOR_ID", "scheduled relation seq=16 with uncommitted tid=17");
+    // Session transcript must not be accessible prior to statement finalization.
+    require_reject_code([&]() { (void)reg.transcript(); },
+                        "ERR_STATEMENT_SCHEMA", "transcript before finalize_statement");
 
-    UnitTranscript fs_p;
     std::array<std::uint8_t, 32> stmt_hash{};
     const std::array<std::uint8_t, 32> zero_digest{};
     const std::vector<std::uint8_t> stmt_bytes = reg.finalize_statement(
-        kUnitScopeFlagSynthWeights, zero_digest, "t13-unit-invariants", fs_p, stmt_hash);
+        kUnitScopeFlagSynthWeights, zero_digest, "t13-unit-invariants", stmt_hash);
 
     const UnitStatement decoded_stmt =
         UnitStatement::deserialize(stmt_bytes.data(), stmt_bytes.size());
@@ -94,7 +101,7 @@ void test_registry_unit_invariants(const UnitProverContext& ctx,
             new FrTensor(make_deterministic_tensor(m.phys_rows * m.phys_cols,
                                                    static_cast<int>(100 + seq))));
         const std::uint32_t got_tid =
-            reg.commit_intermediate_phys(seq, m, std::move(phys), fs_p, record_stream, true);
+            reg.commit_intermediate_phys(seq, m, std::move(phys), record_stream, true);
         require_true(got_tid == m.tensor_id, "committed intermediate tid match");
     }
 
@@ -103,7 +110,7 @@ void test_registry_unit_invariants(const UnitProverContext& ctx,
         [&]() {
             UnitTensorMeta wrong = sched.records[4].commit_meta;
             std::unique_ptr<FrTensor> dummy(new FrTensor(wrong.phys_rows * wrong.phys_cols));
-            (void)reg.commit_intermediate_phys(3U, wrong, std::move(dummy), fs_p, record_stream);
+            (void)reg.commit_intermediate_phys(3U, wrong, std::move(dummy), record_stream);
         },
         "ERR_UNEXPECTED_RECORD", "mismatched metadata at seq=3");
     require_reject_code(
@@ -115,7 +122,7 @@ void test_registry_unit_invariants(const UnitProverContext& ctx,
         [&]() {
             UnitTensorMeta m = sched.records[3].commit_meta;
             std::unique_ptr<FrTensor> dummy(new FrTensor(m.phys_rows * m.phys_cols));
-            (void)reg.commit_intermediate_phys(99U, m, std::move(dummy), fs_p, record_stream);
+            (void)reg.commit_intermediate_phys(99U, m, std::move(dummy), record_stream);
         },
         "ERR_UNEXPECTED_RECORD", "out-of-sequence seq_idx=99");
 
@@ -153,7 +160,7 @@ void test_registry_unit_invariants(const UnitProverContext& ctx,
         cpu_registry.push_back(std::move(decl));
     }
     rr.expect_eof();
-    require_true(fs_p.state() == fs_v.state(), "transcript sync after 3 commits");
+    require_true(reg.transcript().state() == fs_v.state(), "transcript sync after 3 commits");
 
     const std::uint32_t spot_tids[] = {
         kTidWUp, kTidWDown, kTidLoraA, kTidLayerInputX, 17U, 18U};
@@ -170,8 +177,9 @@ void test_registry_unit_invariants(const UnitProverContext& ctx,
                 ? unit_log2_pow2(decl.meta.phys_rows)
                 : unit_log2_pow2(decl.meta.logical_rows);
         const std::string tag = "spot." + std::to_string(tid);
-        const auto u_col = fs_p.challenge(tag + ".uc", dc);
-        const auto u_row = (dr > 0U) ? fs_p.challenge(tag + ".ur", dr) : std::vector<UnitFr>{};
+        const auto u_col = reg.transcript().challenge(tag + ".uc", dc);
+        const auto u_row =
+            (dr > 0U) ? reg.transcript().challenge(tag + ".ur", dr) : std::vector<UnitFr>{};
         const auto v_col = fs_v.challenge(tag + ".uc", dc);
         const auto v_row = (dr > 0U) ? fs_v.challenge(tag + ".ur", dr) : std::vector<UnitFr>{};
         require_true(u_col == v_col && u_row == v_row, "spot challenges equal");
@@ -179,7 +187,7 @@ void test_registry_unit_invariants(const UnitProverContext& ctx,
         const auto res = unit_resolve_view_opening(
             v, decl.meta, decl.meta.logical_rows, decl.meta.logical_cols, u_col, u_row, 1U);
         const UnitIpaProof proof = unit_ipa_prove_gpu(
-            fs_p, tag, v48.data(), v48.size(), reg.require_witness(tid),
+            reg.transcript(), tag, v48.data(), v48.size(), reg.require_witness(tid),
             decl.meta.phys_rows, decl.meta.phys_cols,
             res.p_col, res.p_row, ctx.G_col, ctx.U_ipa);
         UnitTranscript fs_v_snap = fs_v;
@@ -217,12 +225,11 @@ void test_registry_unit_invariants(const UnitProverContext& ctx,
     // Missing boundary finalize_statement must reject.
     {
         UnitTensorRegistry partial_reg(ctx, 1U, 0U);
-        UnitTranscript tmp_fs;
         std::array<std::uint8_t, 32> tmp_hash{};
         require_reject_code(
             [&]() {
                 (void)partial_reg.finalize_statement(
-                    kUnitScopeFlagSynthWeights, zero_digest, "partial", tmp_fs, tmp_hash);
+                    kUnitScopeFlagSynthWeights, zero_digest, "partial", tmp_hash);
             },
             "ERR_UNKNOWN_TENSOR_ID", "finalize_statement with missing boundaries");
     }
@@ -240,7 +247,7 @@ void test_registry_unit_invariants(const UnitProverContext& ctx,
         std::unique_ptr<FrTensor> phys(
             new FrTensor(make_deterministic_tensor(m.phys_rows * m.phys_cols,
                                                    static_cast<int>(100 + seq))));
-        (void)reg.commit_intermediate_phys(seq, m, std::move(phys), fs_p, record_stream, false);
+        (void)reg.commit_intermediate_phys(seq, m, std::move(phys), record_stream, false);
     }
     require_reject_code(
         [&]() { (void)reg.consume_scheduled_relation(16U, kRecHadamard, {}); },
@@ -306,6 +313,60 @@ void test_registry_unit_invariants(const UnitProverContext& ctx,
                     make_single_fr_tensor(neg_two91), 1U, 2U, 65536U);
             },
             "ERR_BOUNDS", "rescale -2^91 (q=-2^75) overflow");
+        require_reject_code(
+            [&]() {
+                unit_check_rescale_representable_gpu(
+                    make_single_fr_tensor(max_ok), 1U, 4U, 65536U);
+            },
+            "ERR_BOUNDS", "rescale undersized physical tensor");
+        require_reject_code(
+            [&]() {
+                unit_check_rescale_representable_gpu(
+                    make_single_fr_tensor(max_ok), 1U, 2U, 3U);
+            },
+            "ERR_BOUNDS", "rescale non-power-of-two scale_s");
+        require_reject_code(
+            [&]() {
+                unit_check_rescale_representable_gpu(
+                    make_single_fr_tensor(max_ok), 1U, 2U, 131072U);
+            },
+            "ERR_BOUNDS", "rescale scale_s > 65536");
+    }
+
+    // Real-weight layer binding test: layer_start=1 MUST NOT silently load layer-0 files.
+    {
+        const char* env_tmp = std::getenv("TMPDIR");
+        const std::string tmpl_str =
+            std::string((env_tmp && env_tmp[0] != '\0') ? env_tmp : ".") +
+            "/verilora-layer-check-XXXXXX";
+        std::vector<char> dir_tmpl(tmpl_str.begin(), tmpl_str.end());
+        dir_tmpl.push_back('\0');
+        char* tmp_dir = mkdtemp(dir_tmpl.data());
+        require_true(tmp_dir != nullptr, "mkdtemp for layer-index weight test");
+        const std::string l0_file =
+            std::string(tmp_dir) + "/layer-0-input_layernorm.weight-int.bin";
+        {
+            std::ofstream ofs(l0_file, std::ios::binary);
+            std::vector<std::int32_t> ones(kUnitS1HiddenDim, static_cast<std::int32_t>(kUnitS1FixedPointQ));
+            ofs.write(reinterpret_cast<const char*>(ones.data()),
+                      static_cast<std::streamsize>(ones.size() * sizeof(std::int32_t)));
+        }
+        UnitLayerRunConfig l1_cfg{};
+        l1_cfg.batch_size = 1U;
+        l1_cfg.layer_start = 1U;
+        l1_cfg.weight_dir = tmp_dir;
+        UnitWitnessVerifySink l1_sink;
+        bool got_l1_err = false;
+        try {
+            (void)unit_run_single_layer_schedule(ctx, l1_cfg, l1_sink);
+        } catch (const UnitProofError& err) {
+            got_l1_err = (err.code() == "ERR_IO" &&
+                          std::string(err.what()).find("layer-1-input_layernorm") !=
+                              std::string::npos);
+        }
+        std::remove(l0_file.c_str());
+        rmdir(tmp_dir);
+        require_true(got_l1_err, "layer_start=1 must request layer-1-* weights, never layer-0-*");
     }
 
     std::cout << "GPU_REGISTRY_INVARIANTS_ACCEPT\n";

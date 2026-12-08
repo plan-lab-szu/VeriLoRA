@@ -280,11 +280,26 @@ void UnitTensorRegistry::register_boundary_logical(
     register_boundary_phys(tid, std::move(phys));
 }
 
+UnitTranscript& UnitTensorRegistry::transcript() {
+    if (!statement_finalized_) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "session transcript unavailable before statement finalization");
+    }
+    return transcript_;
+}
+
+const UnitTranscript& UnitTensorRegistry::transcript() const {
+    if (!statement_finalized_) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "session transcript unavailable before statement finalization");
+    }
+    return transcript_;
+}
+
 std::vector<std::uint8_t> UnitTensorRegistry::finalize_statement(
     std::uint32_t scope_flags,
     const std::array<std::uint8_t, 32>& model_digest,
     const std::string& model_revision,
-    UnitTranscript& fs,
     std::array<std::uint8_t, 32>& statement_sha256_out) {
     if (statement_finalized_) {
         throw UnitProofError("ERR_STATEMENT_SCHEMA", "statement already finalized");
@@ -308,12 +323,12 @@ std::vector<std::uint8_t> UnitTensorRegistry::finalize_statement(
     const std::array<std::uint8_t, 32> staged_hash =
         verilora_unit::unit_sha256_bytes(bytes.data(), bytes.size());
 
-    // Stage transcript absorption on a local copy for strong exception atomicity.
-    UnitTranscript fs_next = fs;
+    // Stage transcript absorption on a fresh session transcript for strong atomicity.
+    UnitTranscript fs_next;
     fs_next.absorb("statement.sha256", staged_hash.data(), staged_hash.size());
 
     // Commit phase (noexcept).
-    fs = fs_next;
+    transcript_ = fs_next;
     statement_sha256_out = staged_hash;
     statement_finalized_ = true;
     return bytes;
@@ -323,7 +338,6 @@ std::uint32_t UnitTensorRegistry::commit_intermediate_phys(
     std::uint32_t seq_idx,
     const UnitTensorMeta& expected_meta,
     std::unique_ptr<FrTensor> phys_tensor,
-    UnitTranscript& fs,
     std::vector<std::uint8_t>& record_stream_out,
     bool verify_zero_padding) {
     if (!statement_finalized_) {
@@ -393,7 +407,7 @@ std::uint32_t UnitTensorRegistry::commit_intermediate_phys(
     hdr.serialize(frame_w);
     frame_w.write_bytes(payload_w.buf.data(), payload_w.buf.size());
 
-    UnitTranscript fs_next = fs;
+    UnitTranscript fs_next = transcript_;
     UnitByteWriter rec_hdr_w;
     rec_hdr_w.write_u16(verilora_unit::kRecCommitTensor);
     rec_hdr_w.write_u32(seq_idx);
@@ -427,7 +441,7 @@ std::uint32_t UnitTensorRegistry::commit_intermediate_phys(
     // Commit phase (noexcept).
     record_stream_out.insert(record_stream_out.end(),
                              frame_w.buf.begin(), frame_w.buf.end());
-    fs = fs_next;
+    transcript_ = fs_next;
     entries_.push_back(std::move(entry));
     ++next_seq_;
     return tid;
