@@ -41,8 +41,9 @@ struct UnitLayerRunResult {
 // Pluggable callback invoked for every non-commit scheduled relation record
 // AFTER `UnitTensorRegistry::consume_scheduled_relation` has enforced schedule
 // order and commitment-before-challenge for every operand view. All relation
-// challenges and absorptions MUST use `reg.transcript()` (the single session
-// transcript owned by `reg`).
+// challenges, absorptions, and IPA openings MUST proceed through `reg`'s
+// append-only session transcript methods (`transcript_absorb*`,
+// `transcript_challenge*`, `prove_ipa_opening_*`).
 class UnitRelationSink {
    public:
     virtual ~UnitRelationSink() = default;

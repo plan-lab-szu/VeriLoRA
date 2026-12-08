@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
@@ -77,9 +78,16 @@ void test_registry_unit_invariants(const UnitProverContext& ctx,
     require_reject_code(
         [&]() { reg.check_record_operands_committed(sched.records[16U]); },
         "ERR_UNKNOWN_TENSOR_ID", "scheduled relation seq=16 with uncommitted tid=17");
-    // Session transcript must not be accessible prior to statement finalization.
+    // Session transcript must not be accessible prior to statement finalization,
+    // and must NEVER be replaceable/assignable at compile time.
+    static_assert(!std::is_assignable<decltype(reg.transcript()), UnitTranscript>::value,
+                  "UnitTensorRegistry::transcript() must be non-assignable const reference");
+    static_assert(!std::is_copy_assignable<UnitTensorRegistry>::value,
+                  "UnitTensorRegistry must be non-copy-assignable");
     require_reject_code([&]() { (void)reg.transcript(); },
                         "ERR_STATEMENT_SCHEMA", "transcript before finalize_statement");
+    require_reject_code([&]() { (void)reg.transcript_challenge_one("pre.final"); },
+                        "ERR_STATEMENT_SCHEMA", "challenge before finalize_statement");
 
     std::array<std::uint8_t, 32> stmt_hash{};
     const std::array<std::uint8_t, 32> zero_digest{};
@@ -177,19 +185,17 @@ void test_registry_unit_invariants(const UnitProverContext& ctx,
                 ? unit_log2_pow2(decl.meta.phys_rows)
                 : unit_log2_pow2(decl.meta.logical_rows);
         const std::string tag = "spot." + std::to_string(tid);
-        const auto u_col = reg.transcript().challenge(tag + ".uc", dc);
+        const auto u_col = reg.transcript_challenge(tag + ".uc", dc);
         const auto u_row =
-            (dr > 0U) ? reg.transcript().challenge(tag + ".ur", dr) : std::vector<UnitFr>{};
+            (dr > 0U) ? reg.transcript_challenge(tag + ".ur", dr) : std::vector<UnitFr>{};
         const auto v_col = fs_v.challenge(tag + ".uc", dc);
         const auto v_row = (dr > 0U) ? fs_v.challenge(tag + ".ur", dr) : std::vector<UnitFr>{};
         require_true(u_col == v_col && u_row == v_row, "spot challenges equal");
 
         const auto res = unit_resolve_view_opening(
             v, decl.meta, decl.meta.logical_rows, decl.meta.logical_cols, u_col, u_row, 1U);
-        const UnitIpaProof proof = unit_ipa_prove_gpu(
-            reg.transcript(), tag, v48.data(), v48.size(), reg.require_witness(tid),
-            decl.meta.phys_rows, decl.meta.phys_cols,
-            res.p_col, res.p_row, ctx.G_col, ctx.U_ipa);
+        const UnitIpaProof proof =
+            reg.prove_ipa_opening_registered(tag, v, res.p_col, res.p_row);
         UnitTranscript fs_v_snap = fs_v;
         unit_ipa_verify(fs_v, tag, v48.data(), v48.size(), decl.row_commitments,
                         res.p_col, res.p_row, proof, G_col_cpu, ctx.U_ipa);

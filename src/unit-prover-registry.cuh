@@ -68,6 +68,8 @@ class UnitTensorRegistry {
     UnitTensorRegistry(const UnitProverContext& ctx,
                        std::uint32_t batch_size,
                        std::uint32_t layer_start = 0);
+    UnitTensorRegistry(const UnitTensorRegistry&) = delete;
+    UnitTensorRegistry& operator=(const UnitTensorRegistry&) = delete;
 
     std::uint32_t batch_size() const noexcept { return batch_size_; }
     std::uint32_t layer_start() const noexcept { return layer_start_; }
@@ -78,12 +80,49 @@ class UnitTensorRegistry {
     bool statement_finalized() const noexcept { return statement_finalized_; }
     const verilora_unit::UnitSchedule& schedule() const noexcept { return schedule_; }
 
-    // Session-bound Fiat-Shamir transcript owned exclusively by this registry.
-    // All boundary statement hashes, intermediate commitments, and downstream
-    // relation challenges share this single transcript instance (throws
-    // ERR_STATEMENT_SCHEMA if accessed before finalize_statement()).
-    verilora_unit::UnitTranscript& transcript();
+    // Read-only view of the session-bound Fiat-Shamir transcript owned exclusively
+    // by this registry (throws ERR_STATEMENT_SCHEMA before finalize_statement()).
+    // No mutable UnitTranscript& accessor is exposed so accumulated commitment
+    // absorptions can never be replaced, reset, or rewound.
     const verilora_unit::UnitTranscript& transcript() const;
+
+    // Append-only session transcript operations (require statement_finalized_).
+    void transcript_absorb(const std::string& tag,
+                           const std::uint8_t* data,
+                           std::size_t len);
+    void transcript_absorb_fr(const std::string& tag,
+                              const verilora_unit::UnitFr& value);
+    void transcript_absorb_fr_vec(const std::string& tag,
+                                  const std::vector<verilora_unit::UnitFr>& values);
+    void transcript_absorb_g1_aff96(const std::string& tag,
+                                    const verilora_unit::UnitG1Affine& pt);
+    void transcript_absorb_g1_pair_aff96(const std::string& tag,
+                                         const verilora_unit::UnitG1Affine& a,
+                                         const verilora_unit::UnitG1Affine& b);
+    std::vector<verilora_unit::UnitFr> transcript_challenge(const std::string& tag,
+                                                            std::size_t count);
+    verilora_unit::UnitFr transcript_challenge_one(const std::string& tag);
+
+    // Prove an IPA opening for a registered (committed) non-sentinel TensorView
+    // directly against this registry's append-only session transcript.
+    verilora_unit::UnitIpaProof prove_ipa_opening_registered(
+        const std::string& prefix,
+        const verilora_unit::UnitTensorView& view,
+        const std::vector<verilora_unit::UnitFr>& p_col,
+        const std::vector<verilora_unit::UnitFr>& p_row);
+
+    // Prove an IPA opening for an inline lookup-inverse tensor (whose row
+    // commitments were absorbed via transcript_absorb_g1_aff96) directly against
+    // this registry's append-only session transcript.
+    verilora_unit::UnitIpaProof prove_ipa_opening_inline(
+        const std::string& prefix,
+        const std::uint8_t* target_bytes,
+        std::size_t target_len,
+        const FrTensor& phys_tensor,
+        uint phys_rows,
+        uint phys_cols,
+        const std::vector<verilora_unit::UnitFr>& p_col,
+        const std::vector<verilora_unit::UnitFr>& p_row);
 
     // Register one of the 17 S1 boundary tensors (tid 0..16) from a physical-layout
     // GPU tensor. For padded 2D tensors (W_UP/W_GATE/W_DOWN), strictly enforces

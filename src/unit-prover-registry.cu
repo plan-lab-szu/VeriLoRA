@@ -280,7 +280,7 @@ void UnitTensorRegistry::register_boundary_logical(
     register_boundary_phys(tid, std::move(phys));
 }
 
-UnitTranscript& UnitTensorRegistry::transcript() {
+const UnitTranscript& UnitTensorRegistry::transcript() const {
     if (!statement_finalized_) {
         throw UnitProofError("ERR_STATEMENT_SCHEMA",
                              "session transcript unavailable before statement finalization");
@@ -288,12 +288,120 @@ UnitTranscript& UnitTensorRegistry::transcript() {
     return transcript_;
 }
 
-const UnitTranscript& UnitTensorRegistry::transcript() const {
+void UnitTensorRegistry::transcript_absorb(const std::string& tag,
+                                           const std::uint8_t* data,
+                                           std::size_t len) {
     if (!statement_finalized_) {
         throw UnitProofError("ERR_STATEMENT_SCHEMA",
                              "session transcript unavailable before statement finalization");
     }
-    return transcript_;
+    transcript_.absorb(tag, data, len);
+}
+
+void UnitTensorRegistry::transcript_absorb_fr(const std::string& tag,
+                                              const verilora_unit::UnitFr& value) {
+    if (!statement_finalized_) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "session transcript unavailable before statement finalization");
+    }
+    transcript_.absorb_fr(tag, value);
+}
+
+void UnitTensorRegistry::transcript_absorb_fr_vec(
+    const std::string& tag,
+    const std::vector<verilora_unit::UnitFr>& values) {
+    if (!statement_finalized_) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "session transcript unavailable before statement finalization");
+    }
+    transcript_.absorb_fr_vec(tag, values);
+}
+
+void UnitTensorRegistry::transcript_absorb_g1_aff96(
+    const std::string& tag,
+    const verilora_unit::UnitG1Affine& pt) {
+    if (!statement_finalized_) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "session transcript unavailable before statement finalization");
+    }
+    transcript_.absorb_g1_aff96(tag, pt);
+}
+
+void UnitTensorRegistry::transcript_absorb_g1_pair_aff96(
+    const std::string& tag,
+    const verilora_unit::UnitG1Affine& a,
+    const verilora_unit::UnitG1Affine& b) {
+    if (!statement_finalized_) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "session transcript unavailable before statement finalization");
+    }
+    transcript_.absorb_g1_pair_aff96(tag, a, b);
+}
+
+std::vector<verilora_unit::UnitFr> UnitTensorRegistry::transcript_challenge(
+    const std::string& tag,
+    std::size_t count) {
+    if (!statement_finalized_) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "session transcript unavailable before statement finalization");
+    }
+    return transcript_.challenge(tag, count);
+}
+
+verilora_unit::UnitFr UnitTensorRegistry::transcript_challenge_one(
+    const std::string& tag) {
+    if (!statement_finalized_) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "session transcript unavailable before statement finalization");
+    }
+    return transcript_.challenge_one(tag);
+}
+
+verilora_unit::UnitIpaProof UnitTensorRegistry::prove_ipa_opening_registered(
+    const std::string& prefix,
+    const verilora_unit::UnitTensorView& view,
+    const std::vector<verilora_unit::UnitFr>& p_col,
+    const std::vector<verilora_unit::UnitFr>& p_row) {
+    if (!statement_finalized_) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "session transcript unavailable before statement finalization");
+    }
+    view.validate_syntax();
+    if (view.is_public_sentinel()) {
+        throw UnitProofError("ERR_VIEW_MISMATCH",
+                             "public sentinel view does not use IPA opening");
+    }
+    const UnitCommittedTensor& entry = require_committed(view.tensor_id);
+    const FrTensor& witness = require_witness(view.tensor_id);
+    const std::array<std::uint8_t, 48> v48 = view.encode48();
+    UnitTranscript fs_next = transcript_;
+    verilora_unit::UnitIpaProof proof = unit_ipa_prove_gpu(
+        fs_next, prefix, v48.data(), v48.size(), witness,
+        entry.decl.meta.phys_rows, entry.decl.meta.phys_cols,
+        p_col, p_row, ctx_.G_col, ctx_.U_ipa);
+    transcript_ = fs_next;
+    return proof;
+}
+
+verilora_unit::UnitIpaProof UnitTensorRegistry::prove_ipa_opening_inline(
+    const std::string& prefix,
+    const std::uint8_t* target_bytes,
+    std::size_t target_len,
+    const FrTensor& phys_tensor,
+    uint phys_rows,
+    uint phys_cols,
+    const std::vector<verilora_unit::UnitFr>& p_col,
+    const std::vector<verilora_unit::UnitFr>& p_row) {
+    if (!statement_finalized_) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "session transcript unavailable before statement finalization");
+    }
+    UnitTranscript fs_next = transcript_;
+    verilora_unit::UnitIpaProof proof = unit_ipa_prove_gpu(
+        fs_next, prefix, target_bytes, target_len, phys_tensor,
+        phys_rows, phys_cols, p_col, p_row, ctx_.G_col, ctx_.U_ipa);
+    transcript_ = fs_next;
+    return proof;
 }
 
 std::vector<std::uint8_t> UnitTensorRegistry::finalize_statement(
