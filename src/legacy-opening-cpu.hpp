@@ -45,6 +45,22 @@ struct LegacyOpeningProofFile {
     std::vector<LegacyG1Jacobian> elements;
 };
 
+struct LegacyHadamardProofFile {
+    std::uint32_t size = 0;
+    std::vector<std::array<LegacyFr, 3>> rounds;
+    LegacyFr final_claim{};
+};
+
+struct LegacyLookupProofFile {
+    std::uint32_t query_size = 0;
+    std::uint32_t table_size = 0;
+    std::int32_t table_low = 0;
+    std::vector<std::array<LegacyFr, 4>> rounds;
+    LegacyFr multiplicity_claim{};
+    LegacyFr final_claim{};
+    std::array<LegacyFr, 5> terminal{};  // A, S, B, T, m.
+};
+
 std::uint32_t ceil_log2(std::uint32_t num) noexcept;
 
 std::string format_fr(const LegacyFr& value);
@@ -65,6 +81,8 @@ class LegacyTranscriptCpu {
     void absorb_uint(const std::string& tag, std::uint32_t value);
     void absorb_fr(const std::string& tag, const LegacyFr& value);
     void absorb_g1(const std::string& tag, const LegacyG1Jacobian& value);
+    void absorb_poly(const std::string& tag,
+                     const std::vector<LegacyFr>& coefficients);
 
     std::vector<LegacyFr> challenge_vec(const std::string& tag,
                                         std::uint32_t len) const;
@@ -82,6 +100,17 @@ LegacyOpeningPublicFile read_legacy_opening_public_file(
     const std::string& path);
 LegacyOpeningProofFile read_legacy_opening_proof_file(
     const std::string& path);
+LegacyHadamardProofFile read_legacy_hadamard_proof_file(
+    const std::string& path);
+LegacyLookupProofFile read_legacy_lookup_proof_file(
+    const std::string& path);
+
+verilora_unit::UnitFr eval_poly_cpu(
+    const std::vector<verilora_unit::UnitFr>& coeffs,
+    const verilora_unit::UnitFr& x);
+verilora_unit::UnitFr eq_scalar_cpu(
+    const verilora_unit::UnitFr& u,
+    const verilora_unit::UnitFr& v);
 
 // Pure-CPU verifier for legacy multilinear openings (zero GPU kernels).
 // Validates all scalars and group elements before checking the folding equations

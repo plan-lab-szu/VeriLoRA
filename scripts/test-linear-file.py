@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Cross-process committed linear equality regression."""
 
+import os
 import pathlib
 import re
 import subprocess
@@ -19,9 +20,12 @@ def paths(label):
             ("-left.public", "-left.proof", "-right.public", "-right.proof")]
 
 
-def invoke(executable, files, *extra):
+def invoke(executable, files, *extra, cpu_only=False):
+    env = os.environ.copy()
+    if cpu_only:
+        env["CUDA_VISIBLE_DEVICES"] = ""
     return subprocess.run([str(executable), *(str(path) for path in files),
-                           *extra], cwd=ROOT, stdout=subprocess.PIPE,
+                           *extra], cwd=ROOT, env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True, timeout=120)
 
 
@@ -32,7 +36,7 @@ second = invoke(WRITER, second_files)
 assert first.returncode == second.returncode == 0, (first.stdout, second.stdout)
 assert all(a.read_bytes() == b.read_bytes()
            for a, b in zip(first_files, second_files))
-accepted = invoke(VERIFIER, first_files)
+accepted = invoke(VERIFIER, first_files, cpu_only=True)
 assert accepted.returncode == 0 and "LINEAR_FILE_ACCEPT" in accepted.stdout, \
     accepted.stdout
 prover_digest = DIGEST.search(first.stdout)
@@ -45,7 +49,7 @@ print("LINEAR_FILE_DETERMINISM_ACCEPT")
 unequal_files = paths("unequal")
 unequal = invoke(WRITER, unequal_files, "--unequal")
 assert unequal.returncode == 0, unequal.stdout
-rejected = invoke(VERIFIER, unequal_files)
+rejected = invoke(VERIFIER, unequal_files, cpu_only=True)
 assert rejected.returncode == 2 and "LINEAR_FILE_REJECT" in rejected.stdout, \
     rejected.stdout
 print("LINEAR_FILE_UNEQUAL_REJECT")
@@ -60,7 +64,7 @@ for label, file_index, offset in (("claim", 3, 8),
     tampered_file.write_bytes(altered)
     tampered_paths = list(first_files)
     tampered_paths[file_index] = tampered_file
-    rejected = invoke(VERIFIER, tampered_paths)
+    rejected = invoke(VERIFIER, tampered_paths, cpu_only=True)
     assert rejected.returncode == 2 and "LINEAR_FILE_REJECT" in rejected.stdout, \
         (label, rejected.returncode, rejected.stdout)
     print("LINEAR_FILE_TAMPER_REJECT", label)

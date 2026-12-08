@@ -26,7 +26,11 @@ make ARCH=sm_80 test-hadamard-file
 ./build/verilora-verify-hadamard results/hadamard-file/first
 ```
 
-The public generator construction still reveals its discrete-log relations,
-and serialized curve points are not validated for curve or subgroup
-membership. This standalone test therefore does not establish soundness for
-the full training statement.
+`verilora-verify-hadamard` runs purely on CPU (zero GPU kernels), derives
+suite-1 (`sha256-tai-cofactor-v1`) safe generators, and enforces BLS12-381
+canonical, canonical-infinity, on-curve, and prime-order subgroup checks on all
+serialized points. However, because it still checks openings with the legacy v1
+folding protocol (which lacks evaluation binding when cross terms are chosen
+after the challenge point is known) and has no zero-knowledge blinding/masking,
+this standalone test does not establish soundness for the full training
+statement.

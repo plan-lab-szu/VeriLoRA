@@ -20,8 +20,10 @@ OPENING_FIXTURE_TARGET := $(BUILD_DIR)/write-opening-fixture
 OPENING_FILE_OBJ := $(BUILD_DIR)/opening-file.o
 LEGACY_CPU_OBJ := $(BUILD_DIR)/legacy-opening-cpu.o
 LINEAR_VERIFY_TARGET := $(BUILD_DIR)/verilora-verify-linear
+LINEAR_VERIFY_OBJ := $(BUILD_DIR)/verilora-verify-linear.o
 LINEAR_FIXTURE_TARGET := $(BUILD_DIR)/write-linear-fixture
 HADAMARD_VERIFY_TARGET := $(BUILD_DIR)/verilora-verify-hadamard
+HADAMARD_VERIFY_OBJ := $(BUILD_DIR)/verilora-verify-hadamard.o
 HADAMARD_FIXTURE_TARGET := $(BUILD_DIR)/write-hadamard-fixture
 HADAMARD_FILE_OBJ := $(BUILD_DIR)/hadamard-file.o
 TRACE_REPLAY_TARGET := $(BUILD_DIR)/verilora-replay-transcript
@@ -31,6 +33,7 @@ LOOKUP_TERMINAL_TARGET := $(BUILD_DIR)/test-lookup-terminal
 G1_COMMIT_TARGET := $(BUILD_DIR)/test-g1-commit
 G1_COMMIT_OBJ := $(BUILD_DIR)/test-g1-commit.o
 LOOKUP_VERIFY_TARGET := $(BUILD_DIR)/verilora-verify-lookup
+LOOKUP_VERIFY_OBJ := $(BUILD_DIR)/verilora-verify-lookup.o
 LOOKUP_FIXTURE_TARGET := $(BUILD_DIR)/write-lookup-fixture
 LOOKUP_FILE_OBJ := $(BUILD_DIR)/lookup-file.o
 OPENING_TRACE_OBJ := $(BUILD_DIR)/opening-trace.o
@@ -66,6 +69,15 @@ $(OPENING_TRACE_OBJ): src/opening-trace.cu src/opening-trace.cuh src/legacy-open
 $(OPENING_VERIFY_OBJ): src/verilora-verify-opening.cu src/legacy-opening-cpu.hpp src/unit-bls12-381.hpp
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CPU_FLAGS) $(INCLUDES) -x c++ -c src/verilora-verify-opening.cu -o $@
+$(LINEAR_VERIFY_OBJ): src/verilora-verify-linear.cu src/legacy-opening-cpu.hpp src/unit-bls12-381.hpp
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CPU_FLAGS) $(INCLUDES) -x c++ -c src/verilora-verify-linear.cu -o $@
+$(HADAMARD_VERIFY_OBJ): src/verilora-verify-hadamard.cu src/legacy-opening-cpu.hpp src/unit-bls12-381.hpp
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CPU_FLAGS) $(INCLUDES) -x c++ -c src/verilora-verify-hadamard.cu -o $@
+$(LOOKUP_VERIFY_OBJ): src/verilora-verify-lookup.cu src/legacy-opening-cpu.hpp src/unit-bls12-381.hpp src/unit-ipa.hpp
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CPU_FLAGS) $(INCLUDES) -x c++ -c src/verilora-verify-lookup.cu -o $@
 $(TRACE_REPLAY_OBJ): src/verilora-replay-transcript.cu src/opening-trace.cuh src/legacy-opening-cpu.hpp src/unit-bls12-381.hpp
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CPU_FLAGS) $(INCLUDES) -x c++ -c src/verilora-replay-transcript.cu -o $@
@@ -96,14 +108,14 @@ $(OPENING_VERIFY_TARGET): $(OPENING_VERIFY_OBJ) $(LEGACY_CPU_OBJ) $(UNIT_CPU_OBJ
 $(OPENING_FIXTURE_TARGET): scripts/write-opening-fixture.cu $(OPENING_FILE_OBJ) $(COMMON_OBJS)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
 
-$(LINEAR_VERIFY_TARGET): src/verilora-verify-linear.cu $(OPENING_FILE_OBJ) $(COMMON_OBJS)
-	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
+$(LINEAR_VERIFY_TARGET): $(LINEAR_VERIFY_OBJ) $(LEGACY_CPU_OBJ) $(UNIT_CPU_OBJS)
+	$(CXX) $(CPU_FLAGS) $^ -o $@
 
 $(LINEAR_FIXTURE_TARGET): scripts/write-linear-fixture.cu $(OPENING_FILE_OBJ) $(COMMON_OBJS)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
 
-$(HADAMARD_VERIFY_TARGET): src/verilora-verify-hadamard.cu $(HADAMARD_FILE_OBJ) $(OPENING_FILE_OBJ) $(COMMON_OBJS)
-	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
+$(HADAMARD_VERIFY_TARGET): $(HADAMARD_VERIFY_OBJ) $(LEGACY_CPU_OBJ) $(UNIT_CPU_OBJS)
+	$(CXX) $(CPU_FLAGS) $^ -o $@
 
 $(HADAMARD_FIXTURE_TARGET): scripts/write-hadamard-fixture.cu $(HADAMARD_FILE_OBJ) $(OPENING_FILE_OBJ) $(COMMON_OBJS)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
@@ -124,8 +136,8 @@ $(G1_COMMIT_OBJ): scripts/test-g1-commit.cu
 $(G1_COMMIT_TARGET): $(G1_COMMIT_OBJ) $(COMMON_OBJS)
 	$(NVCC) $(NVCC_FLAGS) $^ -o $@
 
-$(LOOKUP_VERIFY_TARGET): src/verilora-verify-lookup.cu $(LOOKUP_FILE_OBJ) $(OPENING_FILE_OBJ) $(COMMON_OBJS)
-	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
+$(LOOKUP_VERIFY_TARGET): $(LOOKUP_VERIFY_OBJ) $(LEGACY_CPU_OBJ) $(UNIT_CPU_OBJS)
+	$(CXX) $(CPU_FLAGS) $^ -o $@
 
 $(LOOKUP_FIXTURE_TARGET): scripts/write-lookup-fixture.cu $(LOOKUP_FILE_OBJ) $(OPENING_FILE_OBJ) $(COMMON_OBJS)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@

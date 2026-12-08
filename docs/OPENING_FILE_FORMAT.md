@@ -37,13 +37,18 @@ make ARCH=sm_80 test-opening-file
 ```
 
 While suite-1 safe generators and full BLS12-381 canonical/on-curve/subgroup
-checks are now enforced at the file boundary, this legacy v1 opening format
-still carries important limitations: commitments have no blinding factors
-(not zero-knowledge), the opening uses the legacy evaluation-folding format
-rather than the frozen `VLUNIT v1.0` Bulletproofs/Hyrax IPA opening, and it is
-not wired into a full training-step unit proof. Treat this binary only as a
-standalone legacy opening check rather than a full zero-knowledge training
-verifier.
+checks are now enforced at the file boundary, **this legacy v1 opening protocol
+still lacks evaluation binding and is NOT sound against a malicious prover**:
+the prover supplies the cross terms `(C00, C01, C10, C11)` after the challenge
+point `u_in` is already known, and the verifier only enforces
+`C00 + C11 == current` and the combined cross-term contribution
+`u(1-u)(C01 + C10)` without binding individual cross terms to the committed
+tensor, allowing a malicious prover to forge an arbitrary claimed evaluation.
+In addition, commitments have no blinding factors (not zero-knowledge), and this
+legacy v1 format is not wired into a full training-step unit proof. Treat
+`verilora-verify-opening` and `verilora-verify-linear` strictly as legacy
+cross-process regression checks; provably evaluation-binding openings use the
+frozen `VLUNIT v1.0` Bulletproofs/Hyrax IPA module (`src/unit-ipa.*`).
 
 The same two record types support a separate linear equality demonstration.
 It uses the `verilora-linear-file-v1` program domain, absorbs two row

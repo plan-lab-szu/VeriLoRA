@@ -110,7 +110,14 @@ std::vector<std::uint8_t> unit_ipa_serialize(const UnitIpaProof& proof) {
         proof.L.size() > kUnitMaxIpaRounds) {
         throw UnitProofError("ERR_RECORD_FRAMING", "invalid IPA round count");
     }
+    if (!fr_is_canonical(proof.claim) || !fr_is_canonical(proof.a_final)) {
+        throw UnitProofError("ERR_NONCANONICAL_FR", "non-canonical IPA scalar");
+    }
     const std::size_t d = proof.L.size();
+    for (std::size_t k = 0; k < d; ++k) {
+        g1_validate_or_throw(proof.L[k]);
+        g1_validate_or_throw(proof.R[k]);
+    }
     std::vector<std::uint8_t> out(64 + 192 * d);
     std::size_t off = 0;
     fr_to_bytes_le32(proof.claim, out.data() + off);

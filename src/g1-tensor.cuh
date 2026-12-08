@@ -65,7 +65,7 @@ const Fp_t G1_ONE = {196605, 1980301312, 3289120770, 3958636555, 1405573306, 159
 const G1Affine_t G1Affine_generator {G1_generator_x_mont, G1_generator_y_mont};
 const G1Jacobian_t G1Jacobian_generator {G1_generator_x_mont, G1_generator_y_mont, G1_ONE};
 
-const G1Jacobian_t G1Jacobian_ZERO {};
+const G1Jacobian_t G1Jacobian_ZERO {Fp_t{}, G1_ONE, Fp_t{}};
 
 class G1Tensor
 {

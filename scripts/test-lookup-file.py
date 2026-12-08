@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Cross-process range lookup sumcheck and opening regression."""
 
+import os
 import pathlib
 import re
 import shutil
@@ -15,10 +16,13 @@ VERIFIER = ROOT / "build" / "verilora-verify-lookup"
 DIGEST = re.compile(r"transcript_digest=(0x[0-9a-f]{64})")
 
 
-def invoke(executable, directory, *arguments):
+def invoke(executable, directory, *arguments, cpu_only=False):
+    env = os.environ.copy()
+    if cpu_only:
+        env["CUDA_VISIBLE_DEVICES"] = ""
     return subprocess.run([str(executable), str(directory), *arguments], cwd=ROOT,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          text=True, timeout=120)
+                          env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, timeout=120)
 
 
 first_dir = OUTPUT / "first"
@@ -33,7 +37,7 @@ filenames = ("rounds.proof", "query.public", "query.proof",
              "multiplicity.public", "multiplicity.proof")
 assert all((first_dir / name).read_bytes() == (second_dir / name).read_bytes()
            for name in filenames)
-accepted = invoke(VERIFIER, first_dir, "0", "4")
+accepted = invoke(VERIFIER, first_dir, "0", "4", cpu_only=True)
 assert accepted.returncode == 0 and "LOOKUP_FILE_ACCEPT" in accepted.stdout, \
     accepted.stdout
 prover_digest = DIGEST.search(first.stdout)
@@ -49,12 +53,12 @@ rounds_path = noncanonical_dir / "rounds.proof"
 invalid_rounds = bytearray(rounds_path.read_bytes())
 invalid_rounds[24:56] = b"\xff" * 32
 rounds_path.write_bytes(invalid_rounds)
-rejected = invoke(VERIFIER, noncanonical_dir, "0", "4")
+rejected = invoke(VERIFIER, noncanonical_dir, "0", "4", cpu_only=True)
 assert rejected.returncode == 2 and "non-canonical scalar field element" in rejected.stdout
 print("LOOKUP_FILE_NONCANONICAL_REJECT")
 
 for low, size in (("1", "4"), ("0", "8")):
-    rejected = invoke(VERIFIER, first_dir, low, size)
+    rejected = invoke(VERIFIER, first_dir, low, size, cpu_only=True)
     assert rejected.returncode == 2 and "LOOKUP_FILE_REJECT" in rejected.stdout
     print("LOOKUP_FILE_PUBLIC_RANGE_REJECT", low, size)
 
@@ -77,7 +81,7 @@ for label, filename, offset in cases:
     altered = bytearray(target.read_bytes())
     altered[offset] ^= 1
     target.write_bytes(altered)
-    rejected = invoke(VERIFIER, tampered_dir, "0", "4")
+    rejected = invoke(VERIFIER, tampered_dir, "0", "4", cpu_only=True)
     assert rejected.returncode == 2 and "LOOKUP_FILE_REJECT" in rejected.stdout, \
         (label, rejected.returncode, rejected.stdout)
     print("LOOKUP_FILE_TAMPER_REJECT", label)
@@ -86,6 +90,6 @@ truncated_dir = OUTPUT / "truncated"
 shutil.copytree(first_dir, truncated_dir, dirs_exist_ok=True)
 rounds_path = truncated_dir / "rounds.proof"
 rounds_path.write_bytes(rounds_path.read_bytes()[:-1])
-rejected = invoke(VERIFIER, truncated_dir, "0", "4")
+rejected = invoke(VERIFIER, truncated_dir, "0", "4", cpu_only=True)
 assert rejected.returncode == 2 and "LOOKUP_FILE_REJECT" in rejected.stdout
 print("LOOKUP_FILE_TRUNCATION_REJECT")

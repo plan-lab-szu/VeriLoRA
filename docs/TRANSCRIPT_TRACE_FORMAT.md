@@ -7,11 +7,15 @@ that the final digest matches the footer. A party able to rewrite the whole
 file can recompute those values, so replay acceptance does not establish
 relation soundness.
 
-With `--check-openings`, the replayer also reconstructs the three public
-generator vectors from their recorded transcript challenges, matches each of
-the twelve opening commitments to its earlier commitment record, derives each
-opening point and checks its opening equation. It still does not verify the
-matrix, lookup, rescaling or other training relations.
+With `--check-openings`, the pure-CPU replayer (zero GPU kernels) also
+reconstructs the suite-1 (`sha256-tai-cofactor-v1`) safe generator vectors for
+each recorded `commitment.generator-width` (rejecting legacy
+`commitment.public-generators.` challenges), validates all serialized points for
+canonical Montgomery `Fp` limbs, canonical `(0, Fp_ONE_mont, 0)` infinity, curve
+membership, and prime-order subgroup membership, matches each of the twelve
+opening commitments to its earlier commitment record, derives each opening point
+and checks its legacy opening equation. It still does not verify the matrix,
+lookup, rescaling or other training relations.
 Lookup terminal scalars are recorded and checked inside the training process;
 the replayer does not yet bind them to query and multiplicity commitments.
 
@@ -53,5 +57,10 @@ and must equal the verifier's own Fiat-Shamir domain state, including its
 independently configured `VERILORA_FS_ROOT` when set. A whole-step verifier
 must also start from a defined public statement and check every typed relation
 record.
-The public generator scalars reveal their discrete-log relationships, so the
-current commitments do not provide a computational binding guarantee.
+Although commitment generators now use suite-1 (`sha256-tai-cofactor-v1`)
+independent derivation and full curve/subgroup checks, the legacy opening
+folding protocol checked by `--check-openings` and `--check-update` **lacks
+evaluation binding** (cross terms are supplied after `u_in` is known, so a
+malicious prover can forge claimed evaluations). Sound, provably
+evaluation-binding openings belong to the frozen `VLUNIT v1.0` Bulletproofs/Hyrax
+IPA unit-proof verifier.

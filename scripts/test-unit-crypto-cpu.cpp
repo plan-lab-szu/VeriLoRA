@@ -793,6 +793,29 @@ void test_ipa_layouts_and_exhaustive_tamper() {
         require_reject_code(
             [&]() { (void)unit_commit_rows_cpu(G, mat, 4096, 32768); },
             "ERR_BOUNDS", "commit_rows_cpu rejects rows*cols=2^27 > 2^26");
+        // uint64 index wrap in derive_safe_generators_range rejected.
+        require_reject_code(
+            [&]() {
+                (void)derive_safe_generators_range(
+                    kGeneratorSuiteSha256TaiCofactorV1, "hyrax-col",
+                    0xffffffffffffffffULL, 2);
+            },
+            "ERR_BOUNDS", "derive_safe_generators_range rejects uint64 wrap");
+        // unit_ipa_serialize validates canonical Fr and valid G1 subgroup.
+        {
+            UnitIpaProof bad_ser = proof;
+            bad_ser.claim.limbs.fill(0xffffffffU);
+            require_reject_code(
+                [&]() { (void)unit_ipa_serialize(bad_ser); },
+                "ERR_NONCANONICAL_FR", "serialize rejects non-canonical claim");
+            bad_ser = proof;
+            UnitFp two{};
+            two.limbs[0] = 2U;
+            bad_ser.L[0] = UnitG1Affine{fp_zero(), two, false};
+            require_reject_code(
+                [&]() { (void)unit_ipa_serialize(bad_ser); },
+                "ERR_POINT_NOT_IN_SUBGROUP", "serialize rejects order-3 L[0]");
+        }
     }
 
     // Exhaustive tamper rejections on the 4x16 proof using its dedicated padded_base_fs.

@@ -1,29 +1,36 @@
-#include "hadamard-file.cuh"
-#include "polynomial.cuh"
-#include "proof-transcript.cuh"
+#include "legacy-opening-cpu.hpp"
+#include "unit-bls12-381.hpp"
 
+#include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
-bool equal_fr(const Fr_t& left, const Fr_t& right) {
-    for (unsigned i = 0; i < 8; ++i)
-        if (left.val[i] != right.val[i]) return false;
-    return true;
+using namespace verilora_legacy_cpu;
+using namespace verilora_unit;
+
+std::vector<UnitG1Affine> absorb_opening(LegacyTranscriptCpu& transcript,
+                                         const std::string& label,
+                                         const LegacyOpeningProofFile& proof) {
+    transcript.absorb_fr(label + ".claim", proof.claim);
+    transcript.absorb_uint(label + ".size",
+                           static_cast<std::uint32_t>(proof.elements.size()));
+    std::vector<UnitG1Affine> out;
+    out.reserve(proof.elements.size());
+    for (const LegacyG1Jacobian& point : proof.elements) {
+        transcript.absorb_g1(label + ".element", point);
+        out.push_back(legacy_g1_to_unit_checked(point));
+    }
+    return out;
 }
 
-void absorb_opening(const std::string& label, const OpeningProofFile& proof) {
-    proof_transcript_absorb_fr(label + ".claim", proof.claim);
-    proof_transcript_absorb_uint(label + ".size", proof.elements.size());
-    for (const G1Jacobian_t& point : proof.elements)
-        proof_transcript_absorb_g1(label + ".element", point);
-}
-
-void require_shape(const OpeningPublicFile& value, std::uint32_t size) {
-    if (value.rows != 1 || value.cols != size)
+void require_shape(const LegacyOpeningPublicFile& value, std::uint32_t size) {
+    if (value.rows != 1 || value.cols != size) {
         throw std::runtime_error("hadamard commitment shape mismatch");
+    }
 }
 
 }  // namespace
@@ -35,77 +42,106 @@ int main(int argc, char** argv) {
     }
     try {
         const std::string dir = argv[1];
-        const HadamardProofFile rounds =
-            read_hadamard_proof_file(dir + "/rounds.proof");
-        const OpeningPublicFile output =
-            read_opening_public_file(dir + "/output.public");
-        const OpeningPublicFile left =
-            read_opening_public_file(dir + "/left.public");
-        const OpeningPublicFile right =
-            read_opening_public_file(dir + "/right.public");
-        const OpeningProofFile output_proof =
-            read_opening_proof_file(dir + "/output.proof");
-        const OpeningProofFile left_proof =
-            read_opening_proof_file(dir + "/left.proof");
-        const OpeningProofFile right_proof =
-            read_opening_proof_file(dir + "/right.proof");
+        const LegacyHadamardProofFile rounds =
+            read_legacy_hadamard_proof_file(dir + "/rounds.proof");
+        const LegacyOpeningPublicFile output =
+            read_legacy_opening_public_file(dir + "/output.public");
+        const LegacyOpeningPublicFile left =
+            read_legacy_opening_public_file(dir + "/left.public");
+        const LegacyOpeningPublicFile right =
+            read_legacy_opening_public_file(dir + "/right.public");
+        const LegacyOpeningProofFile output_proof =
+            read_legacy_opening_proof_file(dir + "/output.proof");
+        const LegacyOpeningProofFile left_proof =
+            read_legacy_opening_proof_file(dir + "/left.proof");
+        const LegacyOpeningProofFile right_proof =
+            read_legacy_opening_proof_file(dir + "/right.proof");
         require_shape(output, rounds.size);
         require_shape(left, rounds.size);
         require_shape(right, rounds.size);
 
-        ProofTranscript transcript;
+        LegacyTranscriptCpu transcript;
         transcript.absorb("program", "verilora-hadamard-file-v1");
-        proof_transcript_activate(transcript);
-        Commitment generators = Commitment::random(rounds.size);
-        proof_transcript_absorb("relation", "hadamard");
-        proof_transcript_absorb_uint("hadamard.size", rounds.size);
-        proof_transcript_absorb_g1("hadamard.output-commitment",
-                                    output.commitments[0]);
-        proof_transcript_absorb_g1("hadamard.left-commitment",
-                                    left.commitments[0]);
-        proof_transcript_absorb_g1("hadamard.right-commitment",
-                                    right.commitments[0]);
-        const std::vector<Fr_t> u = random_vec(rounds.rounds.size());
-        std::vector<Fr_t> v(rounds.rounds.size());
-        Fr_t claim = output_proof.claim;
-        proof_transcript_absorb_fr("hadamard.output-claim", claim);
-        const Fr_t zero{0, 0, 0, 0, 0, 0, 0, 0};
-        const Fr_t one{1, 0, 0, 0, 0, 0, 0, 0};
-        for (std::size_t i = 0; i < rounds.rounds.size(); ++i) {
-            Polynomial q(std::vector<Fr_t>(rounds.rounds[i].begin(),
-                                           rounds.rounds[i].end()));
-            proof_transcript_absorb_poly("sumcheck.hadamard.round", q);
-            Polynomial weighted = q * Polynomial::eq(u[rounds.rounds.size() - 1 - i]);
-            if (!equal_fr(claim, weighted(zero) + weighted(one)))
-                throw std::runtime_error("hadamard round mismatch");
-            const std::size_t index = rounds.rounds.size() - 1 - i;
-            v[index] = random_vec(1)[0];
-            claim = q(v[index]);
+        transcript.absorb("commitment.generator-suite",
+                          "sha256-tai-cofactor-v1");
+        transcript.absorb_uint("commitment.generator-width", rounds.size);
+        const std::vector<UnitG1Affine> generators = derive_safe_generators(
+            kGeneratorSuiteSha256TaiCofactorV1, "hyrax-col", rounds.size);
+
+        transcript.absorb("relation", "hadamard");
+        transcript.absorb_uint("hadamard.size", rounds.size);
+        transcript.absorb_g1("hadamard.output-commitment",
+                             output.commitments[0]);
+        transcript.absorb_g1("hadamard.left-commitment", left.commitments[0]);
+        transcript.absorb_g1("hadamard.right-commitment", right.commitments[0]);
+
+        const std::vector<LegacyFr> u_raw = transcript.random_vec(
+            static_cast<std::uint32_t>(rounds.rounds.size()));
+        std::vector<UnitFr> u(u_raw.size()), v(u_raw.size());
+        for (std::size_t i = 0; i < u_raw.size(); ++i) {
+            u[i] = legacy_fr_to_unit_checked(u_raw[i]);
         }
-        if (!equal_fr(claim, rounds.final_claim))
+
+        UnitFr claim = legacy_fr_to_unit_checked(output_proof.claim);
+        transcript.absorb_fr("hadamard.output-claim", output_proof.claim);
+        const UnitFr zero = fr_zero();
+        const UnitFr one = fr_one();
+        for (std::size_t i = 0; i < rounds.rounds.size(); ++i) {
+            const std::vector<LegacyFr> raw_coeffs(
+                rounds.rounds[i].begin(), rounds.rounds[i].end());
+            transcript.absorb_poly("sumcheck.hadamard.round", raw_coeffs);
+            std::vector<UnitFr> q(3);
+            for (std::size_t c = 0; c < 3; ++c) {
+                q[c] = legacy_fr_to_unit_checked(raw_coeffs[c]);
+            }
+            const std::size_t index = rounds.rounds.size() - 1 - i;
+            const UnitFr u_cur = u[index];
+            const UnitFr weighted_sum = fr_add(
+                fr_mul(fr_sub(one, u_cur), eval_poly_cpu(q, zero)),
+                fr_mul(u_cur, eval_poly_cpu(q, one)));
+            if (claim != weighted_sum) {
+                throw std::runtime_error("hadamard round mismatch");
+            }
+            v[index] = legacy_fr_to_unit_checked(transcript.random_vec(1)[0]);
+            claim = eval_poly_cpu(q, v[index]);
+        }
+        const UnitFr final_claim = legacy_fr_to_unit_checked(rounds.final_claim);
+        if (claim != final_claim) {
             throw std::runtime_error("hadamard final claim mismatch");
-        proof_transcript_absorb_fr("hadamard.final-claim", rounds.final_claim);
-        proof_transcript_absorb_fr("hadamard.left-claim", left_proof.claim);
-        proof_transcript_absorb_fr("hadamard.right-claim", right_proof.claim);
-        if (!equal_fr(claim, left_proof.claim * right_proof.claim))
+        }
+        transcript.absorb_fr("hadamard.final-claim", rounds.final_claim);
+        transcript.absorb_fr("hadamard.left-claim", left_proof.claim);
+        transcript.absorb_fr("hadamard.right-claim", right_proof.claim);
+
+        const UnitFr left_claim = legacy_fr_to_unit_checked(left_proof.claim);
+        const UnitFr right_claim = legacy_fr_to_unit_checked(right_proof.claim);
+        if (claim != fr_mul(left_claim, right_claim)) {
             throw std::runtime_error("hadamard terminal mismatch");
-        absorb_opening("hadamard.output-opening", output_proof);
-        absorb_opening("hadamard.left-opening", left_proof);
-        absorb_opening("hadamard.right-opening", right_proof);
-        G1TensorJacobian output_commitment(1, output.commitments.data());
-        G1TensorJacobian left_commitment(1, left.commitments.data());
-        G1TensorJacobian right_commitment(1, right.commitments.data());
-        const bool valid = verify_multilinear_opening(
-                generators, output_commitment, u,
-                output_proof.claim, output_proof.elements) &&
-            verify_multilinear_opening(
-                generators, left_commitment, v,
-                left_proof.claim, left_proof.elements) &&
-            verify_multilinear_opening(
-                generators, right_commitment, v,
-                right_proof.claim, right_proof.elements);
+        }
+
+        const std::vector<UnitG1Affine> output_elems =
+            absorb_opening(transcript, "hadamard.output-opening", output_proof);
+        const std::vector<UnitG1Affine> left_elems =
+            absorb_opening(transcript, "hadamard.left-opening", left_proof);
+        const std::vector<UnitG1Affine> right_elems =
+            absorb_opening(transcript, "hadamard.right-opening", right_proof);
+
+        const std::vector<UnitG1Affine> output_com(
+            1, legacy_g1_to_unit_checked(output.commitments[0]));
+        const std::vector<UnitG1Affine> left_com(
+            1, legacy_g1_to_unit_checked(left.commitments[0]));
+        const std::vector<UnitG1Affine> right_com(
+            1, legacy_g1_to_unit_checked(right.commitments[0]));
+        const UnitFr output_claim = legacy_fr_to_unit_checked(output_proof.claim);
+
+        const bool valid =
+            verify_legacy_multilinear_opening_cpu(
+                generators, output_com, u, output_claim, output_elems) &&
+            verify_legacy_multilinear_opening_cpu(
+                generators, left_com, v, left_claim, left_elems) &&
+            verify_legacy_multilinear_opening_cpu(
+                generators, right_com, v, right_claim, right_elems);
         const std::string digest = transcript.digest_hex();
-        proof_transcript_deactivate();
         if (!valid) {
             std::cout << "HADAMARD_FILE_REJECT invalid opening\n";
             return 2;
@@ -113,7 +149,6 @@ int main(int argc, char** argv) {
         std::cout << "HADAMARD_FILE_ACCEPT transcript_digest=" << digest << '\n';
         return 0;
     } catch (const std::exception& error) {
-        proof_transcript_deactivate();
         std::cout << "HADAMARD_FILE_REJECT " << error.what() << '\n';
         return 2;
     }

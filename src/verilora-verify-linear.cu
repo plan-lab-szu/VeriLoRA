@@ -1,23 +1,30 @@
-#include "opening-file.cuh"
-#include "proof-transcript.cuh"
+#include "legacy-opening-cpu.hpp"
+#include "unit-bls12-381.hpp"
 
+#include <cstdint>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace {
 
-bool equal_fr(const Fr_t& left, const Fr_t& right) {
-    for (unsigned i = 0; i < 8; ++i)
-        if (left.val[i] != right.val[i]) return false;
-    return true;
-}
+using namespace verilora_legacy_cpu;
+using namespace verilora_unit;
 
-void absorb_opening(const char* label, const OpeningProofFile& proof) {
-    proof_transcript_absorb_fr(std::string(label) + ".claim", proof.claim);
-    proof_transcript_absorb_uint(std::string(label) + ".proof-size",
-                                 proof.elements.size());
-    for (const G1Jacobian_t& point : proof.elements)
-        proof_transcript_absorb_g1(std::string(label) + ".proof-element", point);
+std::vector<UnitG1Affine> absorb_opening(LegacyTranscriptCpu& transcript,
+                                         const char* label,
+                                         const LegacyOpeningProofFile& proof) {
+    transcript.absorb_fr(std::string(label) + ".claim", proof.claim);
+    transcript.absorb_uint(std::string(label) + ".proof-size",
+                           static_cast<std::uint32_t>(proof.elements.size()));
+    std::vector<UnitG1Affine> out;
+    out.reserve(proof.elements.size());
+    for (const LegacyG1Jacobian& point : proof.elements) {
+        transcript.absorb_g1(std::string(label) + ".proof-element", point);
+        out.push_back(legacy_g1_to_unit_checked(point));
+    }
+    return out;
 }
 
 }  // namespace
@@ -29,37 +36,58 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
-        const OpeningPublicFile left = read_opening_public_file(argv[1]);
-        const OpeningProofFile left_proof = read_opening_proof_file(argv[2]);
-        const OpeningPublicFile right = read_opening_public_file(argv[3]);
-        const OpeningProofFile right_proof = read_opening_proof_file(argv[4]);
-        if (left.rows != 1 || right.rows != 1 || left.cols != right.cols)
+        const LegacyOpeningPublicFile left =
+            read_legacy_opening_public_file(argv[1]);
+        const LegacyOpeningProofFile left_proof =
+            read_legacy_opening_proof_file(argv[2]);
+        const LegacyOpeningPublicFile right =
+            read_legacy_opening_public_file(argv[3]);
+        const LegacyOpeningProofFile right_proof =
+            read_legacy_opening_proof_file(argv[4]);
+        if (left.rows != 1 || right.rows != 1 || left.cols != right.cols) {
             throw std::runtime_error("linear statement shape mismatch");
+        }
 
-        ProofTranscript transcript;
+        LegacyTranscriptCpu transcript;
         transcript.absorb("program", "verilora-linear-file-v1");
-        proof_transcript_activate(transcript);
-        Commitment generators = Commitment::random(left.cols);
-        proof_transcript_absorb("relation", "linear-equal");
-        proof_transcript_absorb_uint("linear.size", left.cols);
-        proof_transcript_absorb_g1("linear.left-commitment",
-                                    left.commitments[0]);
-        proof_transcript_absorb_g1("linear.right-commitment",
-                                    right.commitments[0]);
-        const auto point = random_vec(ceilLog2(left.cols));
-        absorb_opening("linear.left", left_proof);
-        absorb_opening("linear.right", right_proof);
-        G1TensorJacobian left_commitment(1, left.commitments.data());
-        G1TensorJacobian right_commitment(1, right.commitments.data());
-        const bool valid = verify_multilinear_opening(
-                generators, left_commitment, point,
-                left_proof.claim, left_proof.elements) &&
-            verify_multilinear_opening(
-                generators, right_commitment, point,
-                right_proof.claim, right_proof.elements) &&
-            equal_fr(left_proof.claim, right_proof.claim);
+        transcript.absorb("commitment.generator-suite",
+                          "sha256-tai-cofactor-v1");
+        transcript.absorb_uint("commitment.generator-width", left.cols);
+        const std::vector<UnitG1Affine> generators = derive_safe_generators(
+            kGeneratorSuiteSha256TaiCofactorV1, "hyrax-col", left.cols);
+
+        transcript.absorb("relation", "linear-equal");
+        transcript.absorb_uint("linear.size", left.cols);
+        transcript.absorb_g1("linear.left-commitment", left.commitments[0]);
+        transcript.absorb_g1("linear.right-commitment", right.commitments[0]);
+
+        const std::vector<LegacyFr> point_raw =
+            transcript.random_vec(ceil_log2(left.cols));
+        std::vector<UnitFr> point;
+        point.reserve(point_raw.size());
+        for (const LegacyFr& coord : point_raw) {
+            point.push_back(legacy_fr_to_unit_checked(coord));
+        }
+
+        const std::vector<UnitG1Affine> left_elems =
+            absorb_opening(transcript, "linear.left", left_proof);
+        const std::vector<UnitG1Affine> right_elems =
+            absorb_opening(transcript, "linear.right", right_proof);
+
+        const std::vector<UnitG1Affine> left_com(
+            1, legacy_g1_to_unit_checked(left.commitments[0]));
+        const std::vector<UnitG1Affine> right_com(
+            1, legacy_g1_to_unit_checked(right.commitments[0]));
+        const UnitFr left_claim = legacy_fr_to_unit_checked(left_proof.claim);
+        const UnitFr right_claim = legacy_fr_to_unit_checked(right_proof.claim);
+
+        const bool valid =
+            verify_legacy_multilinear_opening_cpu(
+                generators, left_com, point, left_claim, left_elems) &&
+            verify_legacy_multilinear_opening_cpu(
+                generators, right_com, point, right_claim, right_elems) &&
+            left_claim == right_claim;
         const std::string digest = transcript.digest_hex();
-        proof_transcript_deactivate();
         if (!valid) {
             std::cout << "LINEAR_FILE_REJECT invalid equality proof\n";
             return 2;
@@ -67,7 +95,6 @@ int main(int argc, char** argv) {
         std::cout << "LINEAR_FILE_ACCEPT transcript_digest=" << digest << '\n';
         return 0;
     } catch (const std::exception& error) {
-        proof_transcript_deactivate();
         std::cout << "LINEAR_FILE_REJECT " << error.what() << '\n';
         return 2;
     }

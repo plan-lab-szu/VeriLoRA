@@ -50,10 +50,13 @@ yet satisfy the whole-step verifier acceptance gate.
 
 ## Security prerequisites
 
-The current public generator scalars reveal the discrete-log relationships
-between generators. Until generators with unknown relationships are used, the
-curve commitments cannot support a computational binding claim. The file
-readers now reject non-canonical scalar and base-field encodings. Curve and
-subgroup checks are still needed before accepting untrusted points. These
-limits apply to the standalone relation
-programs as well as to a future whole-step verifier.
+Suite-1 (`sha256-tai-cofactor-v1`) independent safe generators and full
+BLS12-381 canonical, canonical-infinity, on-curve, and prime-order subgroup
+checks are now enforced across all file readers and pure-CPU standalone
+verifiers (`verilora-verify-opening`, `verilora-verify-linear`,
+`verilora-verify-hadamard`, `verilora-verify-lookup`, and
+`verilora-replay-transcript`). However, the legacy v1 opening folding protocol
+used by those standalone tools still **lacks evaluation binding** (cross terms
+are provided after `u_in` is known), and commitments/sumchecks have no
+zero-knowledge blinding or masking. Provably evaluation-binding openings use the
+frozen `VLUNIT v1.0` Bulletproofs/Hyrax IPA module (`src/unit-ipa.*`).

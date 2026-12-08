@@ -267,6 +267,12 @@ G1TensorJacobian derive_safe_generators_gpu(std::uint16_t suite_id,
         throw verilora_unit::UnitProofError(
             "ERR_BOUNDS", "safe generator family_tag length out of range");
     }
+    if (count > 0 &&
+        start_index > std::numeric_limits<std::uint64_t>::max() -
+                          static_cast<std::uint64_t>(count - 1)) {
+        throw verilora_unit::UnitProofError(
+            "ERR_BOUNDS", "safe generator index range overflows uint64");
+    }
     G1TensorJacobian out(count);
     if (count == 0) return out;
 

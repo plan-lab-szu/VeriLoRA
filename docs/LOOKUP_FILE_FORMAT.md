@@ -33,8 +33,9 @@ make ARCH=sm_80 test-lookup-file
 ./build/verilora-verify-lookup results/lookup-file/first 0 4
 ```
 
-This exercises one standalone range lookup. The training trace does not yet
-contain these lookup commitments and openings, so its lookup relations are
-not independently verified. The current public generator scalars reveal
-their discrete-log relationships, and readers do not yet validate curve
-subgroup membership.
+This exercises one standalone range lookup on pure CPU (zero GPU kernels) using
+suite-1 (`sha256-tai-cofactor-v1`) safe generators and full BLS12-381
+canonical, on-curve, and prime-order subgroup validation. The training trace does
+not yet contain these lookup commitments and openings, and the legacy v1 opening
+folding protocol checked here still lacks evaluation binding against a malicious
+prover (replaced by Bulletproofs/Hyrax IPA in `VLUNIT v1.0`).

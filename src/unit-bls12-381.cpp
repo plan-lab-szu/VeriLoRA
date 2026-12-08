@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cstring>
 #include <exception>
+#include <limits>
+#include <system_error>
 #include <thread>
 
 namespace verilora_unit {
@@ -941,6 +943,15 @@ std::size_t worker_count_for(std::size_t work_items, std::size_t min_per_worker)
     return std::max<std::size_t>(1, std::min(max_threads, needed));
 }
 
+struct ThreadPoolJoiner {
+    std::vector<std::thread> threads;
+    ~ThreadPoolJoiner() noexcept {
+        for (std::thread& th : threads) {
+            if (th.joinable()) th.join();
+        }
+    }
+};
+
 }  // namespace
 
 UnitG1Affine g1_msm(const std::vector<UnitG1Affine>& points,
@@ -956,17 +967,34 @@ UnitG1Affine g1_msm(const std::vector<UnitG1Affine>& points,
     }
 
     std::vector<UnitG1Affine> partials(threads, g1_infinity());
-    std::vector<std::thread> workers;
-    workers.reserve(threads);
-    for (std::size_t t = 0; t < threads; ++t) {
-        const std::size_t begin = (n * t) / threads;
-        const std::size_t end = (n * (t + 1)) / threads;
-        workers.emplace_back([&, t, begin, end]() {
-            partials[t] = g1_msm_range(points.data() + begin,
-                                       scalars.data() + begin, end - begin);
-        });
+    std::vector<std::exception_ptr> errors(threads);
+    {
+        ThreadPoolJoiner pool;
+        pool.threads.reserve(threads);
+        for (std::size_t t = 0; t < threads; ++t) {
+            const std::size_t begin = (n * t) / threads;
+            const std::size_t end = (n * (t + 1)) / threads;
+            auto task = [&, t, begin, end]() {
+                try {
+                    partials[t] = g1_msm_range(points.data() + begin,
+                                               scalars.data() + begin,
+                                               end - begin);
+                } catch (...) {
+                    errors[t] = std::current_exception();
+                }
+            };
+            try {
+                pool.threads.emplace_back(task);
+            } catch (const std::system_error&) {
+                // Graceful fallback under thread/address-space limits: run synchronously
+                // while ThreadPoolJoiner guarantees already-started workers are joined.
+                task();
+            }
+        }
     }
-    for (std::thread& th : workers) th.join();
+    for (std::exception_ptr& err : errors) {
+        if (err) std::rethrow_exception(err);
+    }
 
     // Accumulate in fixed deterministic chunk order.
     UnitG1Affine acc = g1_infinity();
@@ -1045,6 +1073,12 @@ std::vector<UnitG1Affine> derive_safe_generators_range(
                              "unsupported generator_suite_id=" +
                                  std::to_string(suite_id));
     }
+    if (count > 0 &&
+        start_index > std::numeric_limits<std::uint64_t>::max() -
+                          static_cast<std::uint64_t>(count - 1)) {
+        throw UnitProofError("ERR_BOUNDS",
+                             "safe generator index range overflows uint64");
+    }
     std::vector<UnitG1Affine> out(count);
     if (count == 0) return out;
     const std::size_t threads = worker_count_for(count, 32);
@@ -1058,24 +1092,30 @@ std::vector<UnitG1Affine> derive_safe_generators_range(
     }
 
     std::vector<std::exception_ptr> errors(threads);
-    std::vector<std::thread> workers;
-    workers.reserve(threads);
-    for (std::size_t t = 0; t < threads; ++t) {
-        const std::size_t begin = (count * t) / threads;
-        const std::size_t end = (count * (t + 1)) / threads;
-        workers.emplace_back([&, t, begin, end]() {
-            try {
-                for (std::size_t i = begin; i < end; ++i) {
-                    out[i] = derive_safe_generator(
-                        suite_id, family_tag,
-                        start_index + static_cast<std::uint64_t>(i));
+    {
+        ThreadPoolJoiner pool;
+        pool.threads.reserve(threads);
+        for (std::size_t t = 0; t < threads; ++t) {
+            const std::size_t begin = (count * t) / threads;
+            const std::size_t end = (count * (t + 1)) / threads;
+            auto task = [&, t, begin, end]() {
+                try {
+                    for (std::size_t i = begin; i < end; ++i) {
+                        out[i] = derive_safe_generator(
+                            suite_id, family_tag,
+                            start_index + static_cast<std::uint64_t>(i));
+                    }
+                } catch (...) {
+                    errors[t] = std::current_exception();
                 }
-            } catch (...) {
-                errors[t] = std::current_exception();
+            };
+            try {
+                pool.threads.emplace_back(task);
+            } catch (const std::system_error&) {
+                task();
             }
-        });
+        }
     }
-    for (std::thread& th : workers) th.join();
     for (std::exception_ptr& err : errors) {
         if (err) std::rethrow_exception(err);
     }

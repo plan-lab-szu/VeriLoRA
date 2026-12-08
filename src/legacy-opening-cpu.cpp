@@ -17,6 +17,10 @@ const std::array<unsigned char, 8> kPublicMagic = {
     {'V', 'L', 'O', 'P', 'U', 'B', 1, 0}};
 const std::array<unsigned char, 8> kProofMagic = {
     {'V', 'L', 'O', 'P', 'R', 'F', 1, 0}};
+const std::array<unsigned char, 8> kHadamardMagic = {
+    {'V', 'L', 'H', 'A', 'D', 'M', 1, 0}};
+const std::array<unsigned char, 8> kLookupMagic = {
+    {'V', 'L', 'L', 'O', 'O', 'K', 1, 0}};
 
 std::string sha256_hex(const std::string& input) {
     return verilora_sha256::hex(verilora_sha256::hash(input));
@@ -184,6 +188,18 @@ void LegacyTranscriptCpu::absorb_g1(const std::string& tag,
     absorb(tag, format_g1(value));
 }
 
+void LegacyTranscriptCpu::absorb_poly(const std::string& tag,
+                                      const std::vector<LegacyFr>& coefficients) {
+    if (coefficients.empty()) {
+        throw std::runtime_error("empty polynomial in transcript");
+    }
+    absorb_uint(tag + ".degree",
+                static_cast<std::uint32_t>(coefficients.size() - 1));
+    for (std::size_t i = 0; i < coefficients.size(); ++i) {
+        absorb_fr(tag + ".coefficient." + std::to_string(i), coefficients[i]);
+    }
+}
+
 std::vector<LegacyFr> LegacyTranscriptCpu::challenge_vec(
     const std::string& tag, std::uint32_t len) const {
     std::vector<LegacyFr> out;
@@ -242,6 +258,92 @@ LegacyOpeningProofFile read_legacy_opening_proof_file(
     }
     expect_end(in);
     return value;
+}
+
+LegacyHadamardProofFile read_legacy_hadamard_proof_file(
+    const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("hadamard file could not be opened");
+    std::array<unsigned char, 8> found{};
+    read_bytes(in, found.data(), found.size());
+    if (found != kHadamardMagic) {
+        throw std::runtime_error("hadamard file version mismatch");
+    }
+    LegacyHadamardProofFile value{};
+    value.size = read_u32(in);
+    const std::uint32_t count = read_u32(in);
+    if (value.size < 2 || value.size > (1U << 20) ||
+        (value.size & (value.size - 1)) != 0 ||
+        count != ceil_log2(value.size)) {
+        throw std::runtime_error("invalid hadamard proof shape");
+    }
+    value.rounds.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        std::array<LegacyFr, 3> round{};
+        for (LegacyFr& coeff : round) coeff = read_fr(in);
+        value.rounds.push_back(round);
+    }
+    value.final_claim = read_fr(in);
+    if (in.peek() != std::char_traits<char>::eof()) {
+        throw std::runtime_error("hadamard file has trailing bytes");
+    }
+    return value;
+}
+
+LegacyLookupProofFile read_legacy_lookup_proof_file(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("lookup file could not be opened");
+    std::array<unsigned char, 8> found{};
+    read_bytes(in, found.data(), found.size());
+    if (found != kLookupMagic) {
+        throw std::runtime_error("lookup file version mismatch");
+    }
+    LegacyLookupProofFile value{};
+    value.query_size = read_u32(in);
+    value.table_size = read_u32(in);
+    value.table_low = static_cast<std::int32_t>(read_u32(in));
+    const std::uint32_t count = read_u32(in);
+    if (count > 20) {
+        throw std::runtime_error("lookup round count too large");
+    }
+    if (value.query_size < 2 || value.query_size > (1U << 20) ||
+        value.table_size < 2 || value.table_size > (1U << 16) ||
+        (value.query_size & (value.query_size - 1)) != 0 ||
+        (value.table_size & (value.table_size - 1)) != 0 ||
+        value.query_size < value.table_size ||
+        count != ceil_log2(value.query_size) ||
+        value.table_low < -(1 << 20) || value.table_low > (1 << 20)) {
+        throw std::runtime_error("invalid lookup proof shape");
+    }
+    value.rounds.resize(count);
+    for (auto& round : value.rounds) {
+        for (LegacyFr& coeff : round) coeff = read_fr(in);
+    }
+    value.multiplicity_claim = read_fr(in);
+    value.final_claim = read_fr(in);
+    for (LegacyFr& scalar : value.terminal) scalar = read_fr(in);
+    if (in.peek() != std::char_traits<char>::eof()) {
+        throw std::runtime_error("lookup file has trailing bytes");
+    }
+    return value;
+}
+
+verilora_unit::UnitFr eval_poly_cpu(
+    const std::vector<verilora_unit::UnitFr>& coeffs,
+    const verilora_unit::UnitFr& x) {
+    using namespace verilora_unit;
+    UnitFr acc = fr_zero();
+    for (std::size_t i = coeffs.size(); i > 0; --i) {
+        acc = fr_add(fr_mul(acc, x), coeffs[i - 1]);
+    }
+    return acc;
+}
+
+verilora_unit::UnitFr eq_scalar_cpu(const verilora_unit::UnitFr& u,
+                                    const verilora_unit::UnitFr& v) {
+    using namespace verilora_unit;
+    const UnitFr one = fr_one();
+    return fr_add(fr_mul(fr_sub(one, u), fr_sub(one, v)), fr_mul(u, v));
 }
 
 bool verify_legacy_multilinear_opening_cpu(
