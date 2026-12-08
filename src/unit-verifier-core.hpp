@@ -1,0 +1,144 @@
+#ifndef VERILORA_UNIT_VERIFIER_CORE_HPP
+#define VERILORA_UNIT_VERIFIER_CORE_HPP
+
+#include "unit-bls12-381.hpp"
+#include "unit-format.hpp"
+#include "unit-ipa.hpp"
+#include "unit-schedule.hpp"
+#include "unit-transcript.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace verilora_unit {
+
+struct UnitVerifyResult {
+    std::uint32_t record_count = 0;
+    std::size_t ipa_opening_count = 0;
+    std::string transcript_digest_hex;
+    double verify_s = 0.0;
+};
+
+// Pure-CPU verification session for VLUNIT v1.0 records (zero CUDA, zero GPU
+// kernels, reads public commitments & proof bytes only).
+// Supports both standalone record-level verification (e.g., KAT A/B and T1.4a
+// per-record unit/tamper tests) and strict S1 schedule-enforced verification.
+class UnitRecordVerifierSession {
+   public:
+    UnitRecordVerifierSession(
+        const std::array<std::uint8_t, 32>& statement_sha256,
+        const std::vector<UnitTensorDecl>& initial_decls,
+        std::uint32_t batch_size,
+        std::uint32_t layer_start,
+        const std::vector<UnitG1Affine>& G_col,
+        const UnitG1Affine& U_ipa,
+        bool batch_ipa = true);
+
+    // Verify one top-level RecordFrame from `reader`. If `expected_srec` is
+    // non-null, strictly enforces exact schedule slot match (seq_idx, record_type,
+    // metadata, operand views, coefficients, constants, scales, and table IDs).
+    void verify_next_frame(UnitByteReader& reader,
+                           const UnitScheduledRecord* expected_srec = nullptr);
+
+    // Absorb ("summary.record_count", u32_le(record_count)) and assert exact
+    // transcript digest match. If `batch_ipa` is enabled, also executes the
+    // combined post-proof randomized IPA MSM check bound to
+    // (statement_sha256 || proof_sha256 || expected_transcript_digest).
+    void finalize_and_check(
+        std::uint32_t record_count,
+        const std::array<std::uint8_t, 32>& proof_sha256,
+        const std::array<std::uint8_t, 32>& expected_transcript_digest);
+
+    const UnitTranscript& transcript() const noexcept { return fs_; }
+    std::uint32_t next_seq() const noexcept { return next_seq_; }
+    std::size_t registered_tensor_count() const noexcept { return decls_.size(); }
+    std::size_t ipa_opening_count() const noexcept { return ipa_count_; }
+
+   private:
+    std::array<std::uint8_t, 32> statement_sha256_{};
+    std::uint32_t batch_size_ = 1;
+    std::uint32_t layer_start_ = 0;
+    const UnitPublicTables& tables_;
+    const std::vector<UnitG1Affine>& G_col_;
+    UnitG1Affine U_ipa_{};
+    bool batch_ipa_ = true;
+
+    UnitTranscript fs_;
+    std::vector<UnitTensorDecl> decls_;
+    std::vector<std::vector<UnitG1Affine>> registered_rows_;
+    std::vector<std::vector<UnitG1Affine>> inline_rows_;
+    UnitIpaBatchVerifier ipa_batch_;
+    std::uint32_t next_seq_ = 0;
+    std::size_t ipa_count_ = 0;
+
+    const UnitTensorDecl& require_decl(std::uint32_t tid) const;
+
+    void verify_ipa_registered(const std::string& prefix,
+                               const std::array<std::uint8_t, 48>& view48,
+                               std::uint32_t tid,
+                               const std::vector<UnitFr>& p_col,
+                               const std::vector<UnitFr>& p_row,
+                               const UnitIpaProof& proof);
+
+    void verify_ipa_inline(const std::string& prefix,
+                           std::uint32_t inline_id,
+                           const std::vector<UnitFr>& p_col,
+                           const std::vector<UnitFr>& p_row,
+                           const UnitIpaProof& proof);
+
+    void verify_commit_tensor(UnitByteReader& pr,
+                              const UnitScheduledRecord* srec);
+    void verify_opening(UnitByteReader& pr,
+                        const UnitScheduledRecord* srec);
+    void verify_affine_body(UnitByteReader& pr,
+                            const std::string& prefix,
+                            const std::uint32_t* exp_rows,
+                            const std::uint32_t* exp_cols,
+                            const UnitFr* exp_const,
+                            const std::vector<UnitAffineTermSpec>* exp_terms);
+    void verify_transpose(UnitByteReader& pr,
+                          const UnitScheduledRecord* srec);
+    void verify_rope_pair_perm(UnitByteReader& pr,
+                               const UnitScheduledRecord* srec);
+    void verify_hadamard(UnitByteReader& pr,
+                         const UnitScheduledRecord* srec);
+    void verify_mask_zero(UnitByteReader& pr,
+                          const UnitScheduledRecord* srec);
+    void verify_matmul(UnitByteReader& pr,
+                       const UnitScheduledRecord* srec);
+    void verify_lookup_range_body(UnitByteReader& pr,
+                                  const std::string& prefix,
+                                  const std::uint32_t* exp_query_D,
+                                  const std::uint32_t* exp_table_N,
+                                  const std::int32_t* exp_table_low,
+                                  const UnitTensorView* exp_query,
+                                  const UnitTensorView* exp_mult);
+    void verify_lookup_mapping(UnitByteReader& pr,
+                               const UnitScheduledRecord* srec);
+    void verify_rescale(UnitByteReader& pr,
+                        const UnitScheduledRecord* srec);
+};
+
+// Verify a complete VLUNIT v1.0 single-layer unit proof (VLUSTM + VLUPRF bytes)
+// against the frozen Section 8.3 deterministic S1 schedule on pure CPU.
+UnitVerifyResult unit_verify_unit_proof_bytes(
+    const std::vector<std::uint8_t>& statement_bytes,
+    const std::vector<std::uint8_t>& proof_bytes,
+    const std::vector<UnitG1Affine>& G_col,
+    const UnitG1Affine& U_ipa,
+    bool batch_ipa = true);
+
+// Convenience file wrapper: reads both files, validates & verifies completely.
+UnitVerifyResult unit_verify_unit_proof_files(
+    const std::string& statement_path,
+    const std::string& proof_path,
+    const std::vector<UnitG1Affine>& G_col,
+    const UnitG1Affine& U_ipa,
+    bool batch_ipa = true);
+
+}  // namespace verilora_unit
+
+#endif

@@ -43,15 +43,17 @@ UNIT_IPA_GPU_TARGET := $(BUILD_DIR)/test-unit-ipa-gpu
 UNIT_IPA_GPU_OBJ := $(BUILD_DIR)/test-unit-ipa-gpu.o
 UNIT_REGISTRY_GPU_TARGET := $(BUILD_DIR)/test-unit-registry-gpu
 UNIT_REGISTRY_GPU_OBJ := $(BUILD_DIR)/test-unit-registry-gpu.o
+UNIT_RELATIONS_GPU_TARGET := $(BUILD_DIR)/test-unit-relations-gpu
+UNIT_RELATIONS_GPU_OBJ := $(BUILD_DIR)/test-unit-relations-gpu.o
 .DEFAULT_GOAL := all
 
-UNIT_CPU_NAMES := unit-bls12-381 unit-transcript unit-ipa unit-format unit-schedule
+UNIT_CPU_NAMES := unit-bls12-381 unit-transcript unit-ipa unit-format unit-schedule unit-verifier-core
 UNIT_CPU_OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(UNIT_CPU_NAMES)))
 
 COMMON_NAMES := bls12-381 ioutils commitment fr-tensor g1-tensor proof \
                 polynomial zkfc tlookup rescaling zk-relations verify-timing \
                 proof-transcript multilinear-opening safe-generators unit-ipa-gpu \
-                unit-prover-registry unit-layer-driver
+                unit-prover-registry unit-layer-driver unit-relation-prover
 COMMON_OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(COMMON_NAMES))) $(LEGACY_CPU_OBJ) $(UNIT_CPU_OBJS)
 TRAIN_OBJ := $(BUILD_DIR)/verilora-zk-training.o
 
@@ -60,14 +62,16 @@ $(BUILD_DIR)/tlookup.o: src/tlookup.cuh src/unit-bls12-381.hpp
 $(BUILD_DIR)/proof-transcript.o: src/sha256.hpp
 $(BUILD_DIR)/unit-bls12-381.o: src/unit-bls12-381.hpp src/sha256.hpp
 $(BUILD_DIR)/unit-transcript.o: src/unit-transcript.hpp src/unit-bls12-381.hpp src/sha256.hpp
-$(BUILD_DIR)/unit-ipa.o: src/unit-ipa.hpp src/unit-transcript.hpp src/unit-bls12-381.hpp
+$(BUILD_DIR)/unit-ipa.o: src/unit-ipa.hpp src/unit-transcript.hpp src/unit-bls12-381.hpp src/sha256.hpp
 $(BUILD_DIR)/unit-format.o: src/unit-format.hpp src/unit-ipa.hpp src/unit-bls12-381.hpp src/sha256.hpp
 $(BUILD_DIR)/unit-schedule.o: src/unit-schedule.hpp src/unit-format.hpp src/unit-ipa.hpp src/unit-bls12-381.hpp
+$(BUILD_DIR)/unit-verifier-core.o: src/unit-verifier-core.hpp src/unit-schedule.hpp src/unit-format.hpp src/unit-ipa.hpp src/unit-transcript.hpp src/unit-bls12-381.hpp
 $(LEGACY_CPU_OBJ): src/legacy-opening-cpu.hpp src/unit-bls12-381.hpp src/unit-ipa.hpp src/sha256.hpp
 $(BUILD_DIR)/safe-generators.o: src/safe-generators.cuh src/unit-bls12-381.hpp
 $(BUILD_DIR)/unit-ipa-gpu.o: src/unit-ipa-gpu.cuh src/safe-generators.cuh src/unit-ipa.hpp
 $(BUILD_DIR)/unit-prover-registry.o: src/unit-prover-registry.cuh src/unit-format.hpp src/unit-schedule.hpp src/unit-transcript.hpp src/unit-ipa-gpu.cuh src/safe-generators.cuh
 $(BUILD_DIR)/unit-layer-driver.o: src/unit-layer-driver.cuh src/unit-prover-registry.cuh src/unit-format.hpp src/unit-schedule.hpp src/unit-transcript.hpp src/safe-generators.cuh
+$(BUILD_DIR)/unit-relation-prover.o: src/unit-relation-prover.cuh src/unit-layer-driver.cuh src/unit-prover-registry.cuh src/unit-format.hpp src/unit-schedule.hpp src/unit-transcript.hpp src/unit-ipa-gpu.cuh src/safe-generators.cuh
 $(BUILD_DIR)/commitment.o: src/commitment.cuh src/safe-generators.cuh
 $(BUILD_DIR)/g1-tensor.o: src/g1-tensor.cuh src/proof-file-validation.cuh src/unit-bls12-381.hpp
 $(BUILD_DIR)/multilinear-opening.o: src/multilinear-opening.cuh src/legacy-opening-cpu.hpp src/proof-file-validation.cuh src/unit-bls12-381.hpp
@@ -172,6 +176,13 @@ $(UNIT_REGISTRY_GPU_OBJ): scripts/test-unit-registry-gpu.cu src/unit-layer-drive
 $(UNIT_REGISTRY_GPU_TARGET): $(UNIT_REGISTRY_GPU_OBJ) $(COMMON_OBJS)
 	$(NVCC) $(NVCC_FLAGS) $^ -o $@
 
+$(UNIT_RELATIONS_GPU_OBJ): scripts/test-unit-relations-gpu.cu src/unit-relation-prover.cuh src/unit-verifier-core.hpp src/unit-layer-driver.cuh src/unit-prover-registry.cuh src/unit-schedule.hpp src/unit-format.hpp src/unit-ipa-gpu.cuh src/safe-generators.cuh
+	@mkdir -p $(BUILD_DIR)
+	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) -dc $< -o $@
+
+$(UNIT_RELATIONS_GPU_TARGET): $(UNIT_RELATIONS_GPU_OBJ) $(COMMON_OBJS)
+	$(NVCC) $(NVCC_FLAGS) $^ -o $@
+
 $(BUILD_DIR)/%.o: src/%.cpp
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CPU_FLAGS) $(INCLUDES) -c $< -o $@
@@ -247,6 +258,10 @@ test-unit-format-cpu: $(UNIT_FORMAT_CPU_TARGET)
 .PHONY: test-unit-ipa-gpu
 test-unit-ipa-gpu: $(UNIT_IPA_GPU_TARGET)
 	$(UNIT_IPA_GPU_TARGET)
+
+.PHONY: test-unit-relations-gpu
+test-unit-relations-gpu: $(UNIT_RELATIONS_GPU_TARGET)
+	$(UNIT_RELATIONS_GPU_TARGET)
 
 .PHONY: test-unit-registry-gpu
 test-unit-registry-gpu: $(UNIT_REGISTRY_GPU_TARGET)

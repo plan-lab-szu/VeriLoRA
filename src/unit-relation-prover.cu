@@ -1,0 +1,2425 @@
+#include "unit-relation-prover.cuh"
+
+#include "safe-generators.cuh"
+#include "unit-ipa-gpu.cuh"
+
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+#include <utility>
+
+namespace verilora_gpu {
+namespace {
+
+using namespace verilora_unit;
+
+constexpr uint kRedBlock = 128U;
+constexpr uint kMaxRedBlocks = 512U;
+
+void check_rp_cuda(cudaError_t status, const char* context) {
+    if (status != cudaSuccess) {
+        throw std::runtime_error(std::string("unit_relation_prover: ") + context +
+                                 ": " + cudaGetErrorString(status));
+    }
+}
+
+uint rp_grid(std::uint64_t n, uint block = 256U) {
+    return static_cast<uint>((n + block - 1ULL) / block);
+}
+
+struct RpDevMemGuard {
+    void* ptr = nullptr;
+    ~RpDevMemGuard() noexcept {
+        if (ptr) cudaFree(ptr);
+    }
+};
+
+UnitFr fr_to_unit_fr(const Fr_t& x) noexcept {
+    UnitFr out{};
+    for (int i = 0; i < 8; ++i) out.limbs[i] = x.val[i];
+    return out;
+}
+
+// Safe device Fr arithmetic (plain C++ limb negation avoids inline PTX earlyclobber).
+__device__ inline Fr_t rp_fr_zero() { return Fr_t{0, 0, 0, 0, 0, 0, 0, 0}; }
+__device__ inline Fr_t rp_fr_one() { return Fr_t{1, 0, 0, 0, 0, 0, 0, 0}; }
+
+__device__ inline bool rp_fr_is_zero(const Fr_t& x) {
+    return (x.val[0] | x.val[1] | x.val[2] | x.val[3] |
+            x.val[4] | x.val[5] | x.val[6] | x.val[7]) == 0U;
+}
+
+__device__ inline Fr_t rp_fr_neg(const Fr_t& x) {
+    if (rp_fr_is_zero(x)) return rp_fr_zero();
+    const uint kR[8] = {
+        0x00000001U, 0xffffffffU, 0xfffe5bfeU, 0x53bda402U,
+        0x09a1d805U, 0x3339d808U, 0x299d7d48U, 0x73eda753U
+    };
+    Fr_t out{};
+    std::int64_t borrow = 0;
+    for (int i = 0; i < 8; ++i) {
+        const std::int64_t diff =
+            static_cast<std::int64_t>(kR[i]) -
+            static_cast<std::int64_t>(x.val[i]) - borrow;
+        if (diff < 0) {
+            out.val[i] = static_cast<uint>(diff + (1LL << 32));
+            borrow = 1;
+        } else {
+            out.val[i] = static_cast<uint>(diff);
+            borrow = 0;
+        }
+    }
+    return out;
+}
+
+__device__ inline Fr_t rp_fr_add(const Fr_t& a, const Fr_t& b) {
+    return blstrs__scalar__Scalar_add(a, b);
+}
+
+__device__ inline Fr_t rp_fr_sub(const Fr_t& a, const Fr_t& b) {
+    return blstrs__scalar__Scalar_add(a, rp_fr_neg(b));
+}
+
+__device__ inline Fr_t rp_fr_mul(const Fr_t& a, const Fr_t& b) {
+    return blstrs__scalar__Scalar_mul(blstrs__scalar__Scalar_mont(a), b);
+}
+
+__device__ inline Fr_t rp_fr_inv(const Fr_t& a) {
+    return blstrs__scalar__Scalar_unmont(
+        blstrs__scalar__Scalar_inverse(blstrs__scalar__Scalar_mont(a)));
+}
+
+__device__ inline Fr_t rp_i64_to_fr(std::int64_t v) {
+    if (v >= 0) {
+        const std::uint64_t u = static_cast<std::uint64_t>(v);
+        return Fr_t{static_cast<uint>(u & 0xFFFFFFFFULL),
+                    static_cast<uint>(u >> 32), 0, 0, 0, 0, 0, 0};
+    }
+    const std::uint64_t mag = static_cast<std::uint64_t>(-(v + 1)) + 1ULL;
+    const Fr_t pos{static_cast<uint>(mag & 0xFFFFFFFFULL),
+                   static_cast<uint>(mag >> 32), 0, 0, 0, 0, 0, 0};
+    return rp_fr_neg(pos);
+}
+
+// ---- GPU Eq-Table & Folding Kernels ----
+
+__global__ void eq_expand_level_kernel(const Fr_t* prev,
+                                       Fr_t* cur,
+                                       uint prev_size,
+                                       Fr_t one_minus_u,
+                                       Fr_t u_val) {
+    const uint gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= prev_size) return;
+    const Fr_t w = prev[gid];
+    cur[gid] = rp_fr_mul(w, one_minus_u);
+    cur[gid + prev_size] = rp_fr_mul(w, u_val);
+}
+
+// Build contiguous eq_levels of length (1 << d) - 1:
+// level `lev` in [0, d-1] sits at offset `(1 << lev) - 1` with size `1 << lev`
+// and stores eq(u[0..lev-1], j).
+FrTensor build_eq_levels_gpu(const std::vector<UnitFr>& u) {
+    const std::size_t d = u.size();
+    if (d == 0U || d > kUnitMaxTotalBits) {
+        throw UnitProofError("ERR_BOUNDS", "invalid eq_levels dimension");
+    }
+    const uint total = (1U << d) - 1U;
+    FrTensor levels(total);
+
+    const std::size_t cpu_max_lev = std::min<std::size_t>(d - 1U, 10U);
+    const std::size_t cpu_total = (static_cast<std::size_t>(1U) << (cpu_max_lev + 1U)) - 1U;
+    std::vector<Fr_t> host_buf(cpu_total);
+    std::vector<UnitFr> cur(1U, fr_one());
+    host_buf[0] = unit_fr_to_fr(cur[0]);
+    const UnitFr one = fr_one();
+    for (std::size_t lev = 1U; lev <= cpu_max_lev; ++lev) {
+        const UnitFr ub = u[lev - 1U];
+        const UnitFr omu = fr_sub(one, ub);
+        const std::size_t prev_sz = cur.size();
+        std::vector<UnitFr> next(prev_sz * 2U);
+        const std::size_t off = (static_cast<std::size_t>(1U) << lev) - 1U;
+        for (std::size_t j = 0; j < prev_sz; ++j) {
+            next[j] = fr_mul(cur[j], omu);
+            next[j + prev_sz] = fr_mul(cur[j], ub);
+            host_buf[off + j] = unit_fr_to_fr(next[j]);
+            host_buf[off + j + prev_sz] = unit_fr_to_fr(next[j + prev_sz]);
+        }
+        cur.swap(next);
+    }
+    check_rp_cuda(cudaMemcpy(levels.gpu_data, host_buf.data(),
+                             sizeof(Fr_t) * cpu_total, cudaMemcpyHostToDevice),
+                  "eq_levels host upload");
+
+    for (std::size_t lev = cpu_max_lev + 1U; lev < d; ++lev) {
+        const uint prev_sz = 1U << (lev - 1U);
+        const uint prev_off = prev_sz - 1U;
+        const uint cur_off = (1U << lev) - 1U;
+        const Fr_t ub = unit_fr_to_fr(u[lev - 1U]);
+        const Fr_t omu = unit_fr_to_fr(fr_sub(one, u[lev - 1U]));
+        eq_expand_level_kernel<<<rp_grid(prev_sz), 256>>>(
+            levels.gpu_data + prev_off, levels.gpu_data + cur_off,
+            prev_sz, omu, ub);
+    }
+    if (d - 1U > cpu_max_lev) {
+        check_rp_cuda(cudaGetLastError(), "eq_levels expand launch");
+        check_rp_cuda(cudaDeviceSynchronize(), "eq_levels expand sync");
+    }
+    return levels;
+}
+
+// Build single eq(u, j) vector of length (1 << u.size()).
+FrTensor build_eq_vec_gpu(const std::vector<UnitFr>& u) {
+    const std::size_t d = u.size();
+    if (d == 0U) {
+        const Fr_t one_fr = {1, 0, 0, 0, 0, 0, 0, 0};
+        return FrTensor(1U, &one_fr);
+    }
+    if (d <= 12U) {
+        const std::vector<UnitFr> w = unit_mle_weights(u);
+        std::vector<Fr_t> h(w.size());
+        for (std::size_t i = 0; i < w.size(); ++i) h[i] = unit_fr_to_fr(w[i]);
+        return FrTensor(static_cast<uint>(h.size()), h.data());
+    }
+    // Use eq_levels of length (1 << (d + 1)) - 1? Better: ping-pong two buffers of size 2^d.
+    const uint full = 1U << d;
+    std::vector<UnitFr> u_low(u.begin(), u.begin() + 10);
+    const std::vector<UnitFr> w10 = unit_mle_weights(u_low);
+    std::vector<Fr_t> h10(w10.size());
+    for (std::size_t i = 0; i < w10.size(); ++i) h10[i] = unit_fr_to_fr(w10[i]);
+
+    FrTensor buf_a(full), buf_b(full);
+    check_rp_cuda(cudaMemcpy(buf_a.gpu_data, h10.data(), sizeof(Fr_t) * h10.size(),
+                             cudaMemcpyHostToDevice),
+                  "eq_vec upload");
+    Fr_t* src = buf_a.gpu_data;
+    Fr_t* dst = buf_b.gpu_data;
+    const UnitFr one = fr_one();
+    for (std::size_t bit = 10U; bit < d; ++bit) {
+        const uint prev_sz = 1U << bit;
+        const Fr_t ub = unit_fr_to_fr(u[bit]);
+        const Fr_t omu = unit_fr_to_fr(fr_sub(one, u[bit]));
+        eq_expand_level_kernel<<<rp_grid(prev_sz), 256>>>(src, dst, prev_sz, omu, ub);
+        std::swap(src, dst);
+    }
+    check_rp_cuda(cudaGetLastError(), "eq_vec expand launch");
+    check_rp_cuda(cudaDeviceSynchronize(), "eq_vec expand sync");
+    if (src == buf_a.gpu_data) return buf_a;
+    return buf_b;
+}
+
+// ---- Block-Reduced Sumcheck & Dot-Product Kernels ----
+
+__global__ void dot_product_reduce_kernel(const Fr_t* a,
+                                          const Fr_t* b,
+                                          uint n,
+                                          Fr_t* block_out) {
+    __shared__ Fr_t smem[kRedBlock];
+    Fr_t acc = rp_fr_zero();
+    const uint stride = gridDim.x * blockDim.x;
+    for (uint i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        acc = rp_fr_add(acc, rp_fr_mul(a[i], b[i]));
+    }
+    smem[threadIdx.x] = acc;
+    __syncthreads();
+    for (uint off = blockDim.x >> 1; off > 0U; off >>= 1) {
+        if (threadIdx.x < off) {
+            smem[threadIdx.x] = rp_fr_add(smem[threadIdx.x], smem[threadIdx.x + off]);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0U) block_out[blockIdx.x] = smem[0];
+}
+
+UnitFr dot_product_gpu(const Fr_t* a, const Fr_t* b, uint n) {
+    if (n == 0U) return fr_zero();
+    const uint blocks = std::min<uint>(kMaxRedBlocks, rp_grid(n, kRedBlock));
+    FrTensor partials(blocks);
+    dot_product_reduce_kernel<<<blocks, kRedBlock>>>(a, b, n, partials.gpu_data);
+    check_rp_cuda(cudaGetLastError(), "dot_product launch");
+    check_rp_cuda(cudaDeviceSynchronize(), "dot_product sync");
+    std::vector<Fr_t> h(blocks);
+    check_rp_cuda(cudaMemcpy(h.data(), partials.gpu_data, sizeof(Fr_t) * blocks,
+                             cudaMemcpyDeviceToHost),
+                  "dot_product copy");
+    UnitFr sum = fr_zero();
+    for (uint i = 0; i < blocks; ++i) sum = fr_add(sum, fr_to_unit_fr(h[i]));
+    return sum;
+}
+
+__global__ void hadamard_round_reduce_kernel(const Fr_t* L,
+                                             const Fr_t* R,
+                                             const Fr_t* eq_u,
+                                             uint H,
+                                             Fr_t* block_out) {
+    __shared__ Fr_t s0[kRedBlock];
+    __shared__ Fr_t s1[kRedBlock];
+    __shared__ Fr_t s2[kRedBlock];
+    Fr_t a0 = rp_fr_zero(), a1 = rp_fr_zero(), a2 = rp_fr_zero();
+    const uint stride = gridDim.x * blockDim.x;
+    for (uint j = blockIdx.x * blockDim.x + threadIdx.x; j < H; j += stride) {
+        const Fr_t l0 = L[j];
+        const Fr_t l1 = rp_fr_sub(L[j + H], l0);
+        const Fr_t r0 = R[j];
+        const Fr_t r1 = rp_fr_sub(R[j + H], r0);
+        const Fr_t w = eq_u[j];
+        const Fr_t p0 = rp_fr_mul(l0, r0);
+        const Fr_t p1 = rp_fr_add(rp_fr_mul(l0, r1), rp_fr_mul(l1, r0));
+        const Fr_t p2 = rp_fr_mul(l1, r1);
+        a0 = rp_fr_add(a0, rp_fr_mul(w, p0));
+        a1 = rp_fr_add(a1, rp_fr_mul(w, p1));
+        a2 = rp_fr_add(a2, rp_fr_mul(w, p2));
+    }
+    s0[threadIdx.x] = a0;
+    s1[threadIdx.x] = a1;
+    s2[threadIdx.x] = a2;
+    __syncthreads();
+    for (uint off = blockDim.x >> 1; off > 0U; off >>= 1) {
+        if (threadIdx.x < off) {
+            s0[threadIdx.x] = rp_fr_add(s0[threadIdx.x], s0[threadIdx.x + off]);
+            s1[threadIdx.x] = rp_fr_add(s1[threadIdx.x], s1[threadIdx.x + off]);
+            s2[threadIdx.x] = rp_fr_add(s2[threadIdx.x], s2[threadIdx.x + off]);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0U) {
+        block_out[3U * blockIdx.x + 0U] = s0[0];
+        block_out[3U * blockIdx.x + 1U] = s1[0];
+        block_out[3U * blockIdx.x + 2U] = s2[0];
+    }
+}
+
+__global__ void matmul_round_reduce_kernel(const Fr_t* A,
+                                           const Fr_t* B,
+                                           uint H,
+                                           Fr_t* block_out) {
+    __shared__ Fr_t s0[kRedBlock];
+    __shared__ Fr_t s1[kRedBlock];
+    __shared__ Fr_t s2[kRedBlock];
+    Fr_t c0 = rp_fr_zero(), c1 = rp_fr_zero(), c2 = rp_fr_zero();
+    const uint stride = gridDim.x * blockDim.x;
+    for (uint j = blockIdx.x * blockDim.x + threadIdx.x; j < H; j += stride) {
+        const Fr_t a0 = A[j];
+        const Fr_t a1 = rp_fr_sub(A[j + H], a0);
+        const Fr_t b0 = B[j];
+        const Fr_t b1 = rp_fr_sub(B[j + H], b0);
+        c0 = rp_fr_add(c0, rp_fr_mul(a0, b0));
+        c1 = rp_fr_add(c1, rp_fr_add(rp_fr_mul(a0, b1), rp_fr_mul(a1, b0)));
+        c2 = rp_fr_add(c2, rp_fr_mul(a1, b1));
+    }
+    s0[threadIdx.x] = c0;
+    s1[threadIdx.x] = c1;
+    s2[threadIdx.x] = c2;
+    __syncthreads();
+    for (uint off = blockDim.x >> 1; off > 0U; off >>= 1) {
+        if (threadIdx.x < off) {
+            s0[threadIdx.x] = rp_fr_add(s0[threadIdx.x], s0[threadIdx.x + off]);
+            s1[threadIdx.x] = rp_fr_add(s1[threadIdx.x], s1[threadIdx.x + off]);
+            s2[threadIdx.x] = rp_fr_add(s2[threadIdx.x], s2[threadIdx.x + off]);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0U) {
+        block_out[3U * blockIdx.x + 0U] = s0[0];
+        block_out[3U * blockIdx.x + 1U] = s1[0];
+        block_out[3U * blockIdx.x + 2U] = s2[0];
+    }
+}
+
+__global__ void fold_pair_kernel(const Fr_t* a_in,
+                                 const Fr_t* b_in,
+                                 Fr_t* a_out,
+                                 Fr_t* b_out,
+                                 Fr_t ch,
+                                 uint H) {
+    const uint j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= H) return;
+    const Fr_t a0 = a_in[j];
+    const Fr_t a1 = rp_fr_sub(a_in[j + H], a0);
+    a_out[j] = rp_fr_add(a0, rp_fr_mul(ch, a1));
+    const Fr_t b0 = b_in[j];
+    const Fr_t b1 = rp_fr_sub(b_in[j + H], b0);
+    b_out[j] = rp_fr_add(b0, rp_fr_mul(ch, b1));
+}
+
+__global__ void fold_quint_kernel(const Fr_t* A_in,
+                                  const Fr_t* S_in,
+                                  const Fr_t* B_in,
+                                  const Fr_t* T_in,
+                                  const Fr_t* m_in,
+                                  Fr_t* A_out,
+                                  Fr_t* S_out,
+                                  Fr_t* B_out,
+                                  Fr_t* T_out,
+                                  Fr_t* m_out,
+                                  Fr_t ch,
+                                  uint H) {
+    const uint j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= H) return;
+    auto fold1 = [&](const Fr_t* src, Fr_t* dst) {
+        const Fr_t v0 = src[j];
+        const Fr_t v1 = rp_fr_sub(src[j + H], v0);
+        dst[j] = rp_fr_add(v0, rp_fr_mul(ch, v1));
+    };
+    fold1(A_in, A_out);
+    fold1(S_in, S_out);
+    fold1(B_in, B_out);
+    fold1(T_in, T_out);
+    fold1(m_in, m_out);
+}
+
+__global__ void lookup_phase1_reduce_kernel(const Fr_t* A,
+                                            const Fr_t* S,
+                                            const Fr_t* eq_u,
+                                            Fr_t beta,
+                                            uint H,
+                                            Fr_t* block_out) {
+    __shared__ Fr_t sm[5][kRedBlock];
+    Fr_t q0 = rp_fr_zero(), q1 = rp_fr_zero(), q2 = rp_fr_zero();
+    Fr_t p0 = rp_fr_zero(), p1 = rp_fr_zero();
+    const uint stride = gridDim.x * blockDim.x;
+    for (uint j = blockIdx.x * blockDim.x + threadIdx.x; j < H; j += stride) {
+        const Fr_t a0 = A[j];
+        const Fr_t a1 = rp_fr_sub(A[j + H], a0);
+        const Fr_t s0 = rp_fr_add(S[j], beta);
+        const Fr_t s1 = rp_fr_sub(S[j + H], S[j]);
+        const Fr_t w = eq_u[j];
+        q0 = rp_fr_add(q0, rp_fr_mul(w, rp_fr_mul(a0, s0)));
+        q1 = rp_fr_add(q1, rp_fr_mul(w, rp_fr_add(rp_fr_mul(a0, s1), rp_fr_mul(a1, s0))));
+        q2 = rp_fr_add(q2, rp_fr_mul(w, rp_fr_mul(a1, s1)));
+        p0 = rp_fr_add(p0, a0);
+        p1 = rp_fr_add(p1, a1);
+    }
+    sm[0][threadIdx.x] = q0;
+    sm[1][threadIdx.x] = q1;
+    sm[2][threadIdx.x] = q2;
+    sm[3][threadIdx.x] = p0;
+    sm[4][threadIdx.x] = p1;
+    __syncthreads();
+    for (uint off = blockDim.x >> 1; off > 0U; off >>= 1) {
+        if (threadIdx.x < off) {
+            for (int k = 0; k < 5; ++k) {
+                sm[k][threadIdx.x] = rp_fr_add(sm[k][threadIdx.x], sm[k][threadIdx.x + off]);
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0U) {
+        for (int k = 0; k < 5; ++k) block_out[5U * blockIdx.x + k] = sm[k][0];
+    }
+}
+
+__global__ void lookup_phase2_reduce_kernel(const Fr_t* A,
+                                            const Fr_t* S,
+                                            const Fr_t* B,
+                                            const Fr_t* T,
+                                            const Fr_t* m,
+                                            const Fr_t* eq_u,
+                                            Fr_t alpha_cur,
+                                            Fr_t coef_B,
+                                            Fr_t beta,
+                                            uint H,
+                                            Fr_t* block_out) {
+    __shared__ Fr_t sm[8][kRedBlock];
+    Fr_t q0 = rp_fr_zero(), q1 = rp_fr_zero(), q2 = rp_fr_zero();
+    Fr_t p10 = rp_fr_zero(), p11 = rp_fr_zero();
+    Fr_t p20 = rp_fr_zero(), p21 = rp_fr_zero(), p22 = rp_fr_zero();
+    const uint stride = gridDim.x * blockDim.x;
+    for (uint j = blockIdx.x * blockDim.x + threadIdx.x; j < H; j += stride) {
+        const Fr_t a0 = A[j];
+        const Fr_t a1 = rp_fr_sub(A[j + H], a0);
+        const Fr_t s0 = rp_fr_add(S[j], beta);
+        const Fr_t s1 = rp_fr_sub(S[j + H], S[j]);
+
+        const Fr_t b0 = B[j];
+        const Fr_t b1 = rp_fr_sub(B[j + H], b0);
+        const Fr_t t0 = rp_fr_add(T[j], beta);
+        const Fr_t t1 = rp_fr_sub(T[j + H], T[j]);
+
+        const Fr_t m0 = m[j];
+        const Fr_t m1 = rp_fr_sub(m[j + H], m0);
+
+        const Fr_t w = eq_u[j];
+        const Fr_t wa = rp_fr_mul(w, alpha_cur);
+        const Fr_t wb = rp_fr_mul(w, coef_B);
+
+        q0 = rp_fr_add(q0, rp_fr_add(rp_fr_mul(wa, rp_fr_mul(a0, s0)),
+                                     rp_fr_mul(wb, rp_fr_mul(b0, t0))));
+        q1 = rp_fr_add(q1, rp_fr_add(
+                               rp_fr_mul(wa, rp_fr_add(rp_fr_mul(a0, s1), rp_fr_mul(a1, s0))),
+                               rp_fr_mul(wb, rp_fr_add(rp_fr_mul(b0, t1), rp_fr_mul(b1, t0)))));
+        q2 = rp_fr_add(q2, rp_fr_add(rp_fr_mul(wa, rp_fr_mul(a1, s1)),
+                                     rp_fr_mul(wb, rp_fr_mul(b1, t1))));
+
+        p10 = rp_fr_add(p10, a0);
+        p11 = rp_fr_add(p11, a1);
+
+        p20 = rp_fr_add(p20, rp_fr_mul(m0, b0));
+        p21 = rp_fr_add(p21, rp_fr_add(rp_fr_mul(m0, b1), rp_fr_mul(m1, b0)));
+        p22 = rp_fr_add(p22, rp_fr_mul(m1, b1));
+    }
+    sm[0][threadIdx.x] = q0;
+    sm[1][threadIdx.x] = q1;
+    sm[2][threadIdx.x] = q2;
+    sm[3][threadIdx.x] = p10;
+    sm[4][threadIdx.x] = p11;
+    sm[5][threadIdx.x] = p20;
+    sm[6][threadIdx.x] = p21;
+    sm[7][threadIdx.x] = p22;
+    __syncthreads();
+    for (uint off = blockDim.x >> 1; off > 0U; off >>= 1) {
+        if (threadIdx.x < off) {
+            for (int k = 0; k < 8; ++k) {
+                sm[k][threadIdx.x] = rp_fr_add(sm[k][threadIdx.x], sm[k][threadIdx.x + off]);
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0U) {
+        for (int k = 0; k < 8; ++k) block_out[8U * blockIdx.x + k] = sm[k][0];
+    }
+}
+
+// ---- Matrix Fold & Materialization Kernels ----
+
+__global__ void fold_rows_by_eq_kernel(const Fr_t* A,
+                                       const Fr_t* eq_r,
+                                       Fr_t* out,
+                                       uint mp,
+                                       uint kp) {
+    const uint j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= kp) return;
+    Fr_t acc = rp_fr_zero();
+    for (uint r = 0; r < mp; ++r) {
+        acc = rp_fr_add(acc, rp_fr_mul(eq_r[r], A[static_cast<std::size_t>(r) * kp + j]));
+    }
+    out[j] = acc;
+}
+
+__global__ void fold_cols_by_eq_kernel(const Fr_t* B,
+                                       const Fr_t* eq_c,
+                                       Fr_t* out,
+                                       uint kp,
+                                       uint np) {
+    const uint j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= kp) return;
+    Fr_t acc = rp_fr_zero();
+    const std::size_t base = static_cast<std::size_t>(j) * np;
+    for (uint c = 0; c < np; ++c) {
+        acc = rp_fr_add(acc, rp_fr_mul(eq_c[c], B[base + c]));
+    }
+    out[j] = acc;
+}
+
+__global__ void rp_materialize_direct_kernel(const Fr_t* src,
+                                             Fr_t* dst,
+                                             uint src_log_r,
+                                             uint src_log_c,
+                                             uint src_stride,
+                                             uint dst_log_r,
+                                             uint dst_log_c,
+                                             uint dst_phys_r,
+                                             uint dst_phys_c,
+                                             bool transpose) {
+    const std::size_t gid =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total =
+        static_cast<std::size_t>(dst_phys_r) * dst_phys_c;
+    if (gid >= total) return;
+    const uint r = static_cast<uint>(gid / dst_phys_c);
+    const uint c = static_cast<uint>(gid % dst_phys_c);
+    if (r >= dst_log_r || c >= dst_log_c) {
+        dst[gid] = rp_fr_zero();
+        return;
+    }
+    const uint sr = transpose ? c : r;
+    const uint sc = transpose ? r : c;
+    if (sr < src_log_r && sc < src_log_c) {
+        dst[gid] = src[static_cast<std::size_t>(sr) * src_stride + sc];
+    } else {
+        dst[gid] = rp_fr_zero();
+    }
+}
+
+__global__ void rp_materialize_broadcast_kernel(const Fr_t* src_1d,
+                                                Fr_t* dst,
+                                                uint log_r,
+                                                uint log_c,
+                                                uint phys_r,
+                                                uint phys_c,
+                                                bool by_row) {
+    const std::size_t gid =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total =
+        static_cast<std::size_t>(phys_r) * phys_c;
+    if (gid >= total) return;
+    const uint r = static_cast<uint>(gid / phys_c);
+    const uint c = static_cast<uint>(gid % phys_c);
+    if (r < log_r && c < log_c) {
+        dst[gid] = by_row ? src_1d[r] : src_1d[c];
+    } else {
+        dst[gid] = rp_fr_zero();
+    }
+}
+
+__global__ void rp_materialize_head_slice_kernel(const Fr_t* parent,
+                                                 Fr_t* dst,
+                                                 uint b,
+                                                 uint h,
+                                                 bool transpose) {
+    const uint gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= 64U * 128U) return;
+    const uint out_cols = transpose ? 64U : 128U;
+    const uint r = gid / out_cols;
+    const uint c = gid % out_cols;
+    const uint s = transpose ? c : r;
+    const uint hd = transpose ? r : c;
+    const std::size_t tok = static_cast<std::size_t>(b) * 64U + s;
+    const std::size_t col = static_cast<std::size_t>(h) * 128U + hd;
+    dst[gid] = parent[tok * 4096U + col];
+}
+
+__global__ void rp_materialize_bhs_slice_kernel(const Fr_t* parent,
+                                                Fr_t* dst,
+                                                uint b,
+                                                uint h,
+                                                bool transpose) {
+    const uint gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= 64U * 64U) return;
+    const uint r = gid / 64U;
+    const uint c = gid % 64U;
+    const uint sr = transpose ? c : r;
+    const uint sc = transpose ? r : c;
+    const std::size_t base_row = (static_cast<std::size_t>(b) * 32U + h) * 64U;
+    dst[gid] = parent[(base_row + sr) * 64U + sc];
+}
+
+__global__ void rp_materialize_row_select_kernel(const Fr_t* src,
+                                                 Fr_t* dst,
+                                                 uint block_idx,
+                                                 uint block_rows,
+                                                 uint src_log_r,
+                                                 uint src_log_c,
+                                                 uint src_phys_c,
+                                                 uint dst_log_r,
+                                                 uint dst_log_c,
+                                                 uint dst_phys_r,
+                                                 uint dst_phys_c,
+                                                 bool transpose) {
+    const std::size_t gid =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total =
+        static_cast<std::size_t>(dst_phys_r) * dst_phys_c;
+    if (gid >= total) return;
+    const uint r = static_cast<uint>(gid / dst_phys_c);
+    const uint c = static_cast<uint>(gid % dst_phys_c);
+    if (r >= dst_log_r || c >= dst_log_c) {
+        dst[gid] = rp_fr_zero();
+        return;
+    }
+    const uint sr_local = transpose ? c : r;
+    const uint sc = transpose ? r : c;
+    const uint sr = block_idx * block_rows + sr_local;
+    if (sr < src_log_r && sc < src_log_c) {
+        dst[gid] = src[static_cast<std::size_t>(sr) * src_phys_c + sc];
+    } else {
+        dst[gid] = rp_fr_zero();
+    }
+}
+
+__global__ void rp_materialize_const_pad_flat_kernel(const Fr_t* src,
+                                                     Fr_t* dst,
+                                                     uint src_log_r,
+                                                     uint src_log_c,
+                                                     uint src_phys_r,
+                                                     uint src_phys_c,
+                                                     uint flat_D,
+                                                     Fr_t pad_const) {
+    const uint gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= flat_D) return;
+    const std::uint64_t plane = static_cast<std::uint64_t>(src_phys_r) * src_phys_c;
+    if (gid < plane) {
+        const uint r = gid / src_phys_c;
+        const uint c = gid % src_phys_c;
+        if (r < src_log_r && c < src_log_c) {
+            dst[gid] = src[gid];
+            return;
+        }
+    }
+    dst[gid] = pad_const;
+}
+
+__global__ void rp_materialize_public_kernel(Fr_t* dst,
+                                             uint sentinel_tid,
+                                             uint req_r,
+                                             uint req_c,
+                                             uint phys_r,
+                                             uint phys_c,
+                                             const Fr_t* rope_cos,
+                                             const Fr_t* rope_sin) {
+    const std::size_t gid =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(phys_r) * phys_c;
+    if (gid >= total) return;
+    const uint r = static_cast<uint>(gid / phys_c);
+    const uint c = static_cast<uint>(gid % phys_c);
+    if (r >= req_r || c >= req_c) {
+        dst[gid] = rp_fr_zero();
+        return;
+    }
+    if (sentinel_tid == kPubZero) {
+        dst[gid] = rp_fr_zero();
+    } else if (sentinel_tid == kPubOnes || sentinel_tid == kPubOnesS) {
+        dst[gid] = rp_fr_one();
+    } else if (sentinel_tid == kPubCausalMask) {
+        dst[gid] = (r >= c) ? rp_fr_one() : rp_fr_zero();
+    } else if (sentinel_tid == kPubRopeCos) {
+        dst[gid] = rope_cos[(r & 63U) * 64U + (c & 63U)];
+    } else if (sentinel_tid == kPubRopeSinFwd || sentinel_tid == kPubRopeSinInv) {
+        const Fr_t s = rope_sin[(r & 63U) * 64U + (c & 63U)];
+        const bool second_half = ((c >> 6) & 1U) != 0U;
+        const bool pos_sign = (sentinel_tid == kPubRopeSinFwd) ? second_half : !second_half;
+        dst[gid] = pos_sign ? s : rp_fr_neg(s);
+    } else if (sentinel_tid == kPubRmsTarget) {
+        dst[gid] = Fr_t{0, 0, 16384U, 0, 0, 0, 0, 0};
+    } else {
+        dst[gid] = rp_fr_zero();
+    }
+}
+
+__global__ void rp_materialize_mask_indicator_kernel(Fr_t* dst,
+                                                     uint M,
+                                                     uint N,
+                                                     uint Mp,
+                                                     uint Np) {
+    const std::size_t gid =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(Mp) * Np;
+    if (gid >= total) return;
+    const uint r = static_cast<uint>(gid / Np);
+    const uint c = static_cast<uint>(gid % Np);
+    dst[gid] = (r < M && c < N) ? rp_fr_one() : rp_fr_zero();
+}
+
+__global__ void rp_fill_range_table_kernel(Fr_t* out,
+                                           std::int32_t table_low,
+                                           uint table_N) {
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= table_N) return;
+    out[i] = rp_i64_to_fr(static_cast<std::int64_t>(table_low) + static_cast<std::int64_t>(i));
+}
+
+__global__ void rp_combine_mapping_table_kernel(Fr_t* out,
+                                                std::int32_t table_low,
+                                                const Fr_t* dev_M,
+                                                Fr_t r_c,
+                                                uint table_N) {
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= table_N) return;
+    const Fr_t x = rp_i64_to_fr(static_cast<std::int64_t>(table_low) + static_cast<std::int64_t>(i));
+    out[i] = rp_fr_add(x, rp_fr_mul(r_c, dev_M[i]));
+}
+
+__global__ void rp_combine_linear_kernel(Fr_t* out,
+                                         const Fr_t* a,
+                                         const Fr_t* b,
+                                         Fr_t r_c,
+                                         uint n) {
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = rp_fr_add(a[i], rp_fr_mul(r_c, b[i]));
+}
+
+__global__ void rp_inv_plus_beta_kernel(const Fr_t* in,
+                                        Fr_t beta,
+                                        Fr_t* out,
+                                        uint n,
+                                        int* zero_flag) {
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const Fr_t d = rp_fr_add(in[i], beta);
+    if (rp_fr_is_zero(d)) {
+        atomicExch(zero_flag, 1);
+        out[i] = rp_fr_zero();
+        return;
+    }
+    out[i] = rp_fr_inv(d);
+}
+
+std::unique_ptr<FrTensor> compute_inv_plus_beta_gpu(const FrTensor& vec,
+                                                    const UnitFr& beta,
+                                                    const char* label) {
+    std::unique_ptr<FrTensor> out(new FrTensor(vec.size));
+    RpDevMemGuard g_zero;
+    check_rp_cuda(cudaMalloc(&g_zero.ptr, sizeof(int)), "inv zero_flag malloc");
+    int* d_zero = static_cast<int*>(g_zero.ptr);
+    check_rp_cuda(cudaMemset(d_zero, 0, sizeof(int)), "inv zero_flag memset");
+    rp_inv_plus_beta_kernel<<<rp_grid(vec.size), 256>>>(
+        vec.gpu_data, unit_fr_to_fr(beta), out->gpu_data, vec.size, d_zero);
+    check_rp_cuda(cudaGetLastError(), "inv_plus_beta launch");
+    check_rp_cuda(cudaDeviceSynchronize(), "inv_plus_beta sync");
+    int zero_hit = 0;
+    check_rp_cuda(cudaMemcpy(&zero_hit, d_zero, sizeof(int), cudaMemcpyDeviceToHost),
+                  "inv zero_flag copy");
+    if (zero_hit != 0) {
+        throw UnitProofError("ERR_LOOKUP_ZERO_DENOM",
+                             std::string(label) + ": zero denominator encountered");
+    }
+    return out;
+}
+
+std::unique_ptr<FrTensor> materialize_view_2d_gpu(const UnitProverBackend& backend,
+                                                  const UnitTensorView& view,
+                                                  uint req_rows,
+                                                  uint req_cols) {
+    const uint Mp = (req_rows == 1U) ? 1U : unit_next_pow2_u32(req_rows);
+    const uint Np = (req_cols == 1U) ? 1U : std::max<uint>(2U, unit_next_pow2_u32(req_cols));
+    const std::uint64_t total = static_cast<std::uint64_t>(Mp) * Np;
+
+    if (view.is_public_sentinel()) {
+        std::unique_ptr<FrTensor> out(new FrTensor(static_cast<uint>(total)));
+        rp_materialize_public_kernel<<<rp_grid(total), 256>>>(
+            out->gpu_data, view.tensor_id, req_rows, req_cols, Mp, Np,
+            backend.ctx().pub_rope_cos.gpu_data, backend.ctx().pub_rope_sin.gpu_data);
+        check_rp_cuda(cudaGetLastError(), "rp_materialize_public launch");
+        check_rp_cuda(cudaDeviceSynchronize(), "rp_materialize_public sync");
+        return out;
+    }
+
+    const UnitTensorMeta& m = backend.meta(view.tensor_id);
+    const FrTensor& src = backend.witness(view.tensor_id);
+
+    if (view.view_mode == kViewDirect) {
+        if (!view.is_transposed() &&
+            m.layout_kind == static_cast<std::uint8_t>(UnitLayoutKind::Padded2D) &&
+            m.phys_rows == Mp && m.phys_cols == Np) {
+            return unit_clone_fr_tensor_checked(src);
+        }
+        const uint src_stride =
+            (m.layout_kind == static_cast<std::uint8_t>(UnitLayoutKind::FlatFolded))
+                ? m.logical_cols
+                : m.phys_cols;
+        std::unique_ptr<FrTensor> out(new FrTensor(static_cast<uint>(total)));
+        rp_materialize_direct_kernel<<<rp_grid(total), 256>>>(
+            src.gpu_data, out->gpu_data, m.logical_rows, m.logical_cols, src_stride,
+            req_rows, req_cols, Mp, Np, view.is_transposed());
+        check_rp_cuda(cudaGetLastError(), "rp_materialize_direct launch");
+        check_rp_cuda(cudaDeviceSynchronize(), "rp_materialize_direct sync");
+        return out;
+    }
+    if (view.view_mode == kViewRowBroadcast || view.view_mode == kViewColBroadcast) {
+        const bool by_row = (view.view_mode == kViewRowBroadcast) ^ view.is_transposed();
+        std::unique_ptr<FrTensor> out(new FrTensor(static_cast<uint>(total)));
+        rp_materialize_broadcast_kernel<<<rp_grid(total), 256>>>(
+            src.gpu_data, out->gpu_data, req_rows, req_cols, Mp, Np, by_row);
+        check_rp_cuda(cudaGetLastError(), "rp_materialize_broadcast launch");
+        check_rp_cuda(cudaDeviceSynchronize(), "rp_materialize_broadcast sync");
+        return out;
+    }
+    if (view.view_mode == kViewHeadSlice) {
+        std::unique_ptr<FrTensor> out(new FrTensor(64U * 128U));
+        rp_materialize_head_slice_kernel<<<rp_grid(64U * 128U), 256>>>(
+            src.gpu_data, out->gpu_data, view.param0, view.param1, view.is_transposed());
+        check_rp_cuda(cudaGetLastError(), "rp_materialize_head_slice launch");
+        check_rp_cuda(cudaDeviceSynchronize(), "rp_materialize_head_slice sync");
+        return out;
+    }
+    if (view.view_mode == kViewBhsSlice) {
+        std::unique_ptr<FrTensor> out(new FrTensor(64U * 64U));
+        rp_materialize_bhs_slice_kernel<<<rp_grid(64U * 64U), 256>>>(
+            src.gpu_data, out->gpu_data, view.param0, view.param1, view.is_transposed());
+        check_rp_cuda(cudaGetLastError(), "rp_materialize_bhs_slice launch");
+        check_rp_cuda(cudaDeviceSynchronize(), "rp_materialize_bhs_slice sync");
+        return out;
+    }
+    if (view.view_mode == kViewRowSelect) {
+        std::unique_ptr<FrTensor> out(new FrTensor(static_cast<uint>(total)));
+        rp_materialize_row_select_kernel<<<rp_grid(total), 256>>>(
+            src.gpu_data, out->gpu_data, view.param0, view.param1,
+            m.logical_rows, m.logical_cols, m.phys_cols,
+            req_rows, req_cols, Mp, Np, view.is_transposed());
+        check_rp_cuda(cudaGetLastError(), "rp_materialize_row_select launch");
+        check_rp_cuda(cudaDeviceSynchronize(), "rp_materialize_row_select sync");
+        return out;
+    }
+    if (view.view_mode == kViewConstPad) {
+        const uint flat_D = 1U << view.param0;
+        if (static_cast<std::uint64_t>(flat_D) != total) {
+            throw UnitProofError("ERR_VIEW_MISMATCH",
+                                 "VIEW_CONST_PAD flat size mismatch in materialize_view_2d_gpu");
+        }
+        std::unique_ptr<FrTensor> flat(new FrTensor(flat_D));
+        rp_materialize_const_pad_flat_kernel<<<rp_grid(flat_D), 256>>>(
+            src.gpu_data, flat->gpu_data, m.logical_rows, m.logical_cols,
+            m.phys_rows, m.phys_cols, flat_D, unit_fr_to_fr(view.pad_const));
+        check_rp_cuda(cudaGetLastError(), "rp_materialize_const_pad launch");
+        check_rp_cuda(cudaDeviceSynchronize(), "rp_materialize_const_pad sync");
+        if (!view.is_transposed()) return flat;
+        std::unique_ptr<FrTensor> tr(new FrTensor(static_cast<uint>(total)));
+        rp_materialize_direct_kernel<<<rp_grid(total), 256>>>(
+            flat->gpu_data, tr->gpu_data, req_cols, req_rows, Mp,
+            req_rows, req_cols, Mp, Np, true);
+        check_rp_cuda(cudaGetLastError(), "rp_materialize_const_pad tr launch");
+        check_rp_cuda(cudaDeviceSynchronize(), "rp_materialize_const_pad tr sync");
+        return tr;
+    }
+    throw UnitProofError("ERR_VIEW_MISMATCH", "unsupported view_mode in relation prover");
+}
+
+std::unique_ptr<FrTensor> materialize_flat_lookup_query_gpu(
+    const UnitProverBackend& backend,
+    const UnitTensorView& view,
+    uint query_D) {
+    const UnitTensorMeta& m = backend.meta(view.tensor_id);
+    const FrTensor& src = backend.witness(view.tensor_id);
+    if (view.view_mode == kViewDirect) {
+        if (src.size != query_D) {
+            throw UnitProofError("ERR_BOUNDS", "direct lookup query size != query_D");
+        }
+        return unit_clone_fr_tensor_checked(src);
+    }
+    if (view.view_mode == kViewConstPad) {
+        std::unique_ptr<FrTensor> flat(new FrTensor(query_D));
+        rp_materialize_const_pad_flat_kernel<<<rp_grid(query_D), 256>>>(
+            src.gpu_data, flat->gpu_data, m.logical_rows, m.logical_cols,
+            m.phys_rows, m.phys_cols, query_D, unit_fr_to_fr(view.pad_const));
+        check_rp_cuda(cudaGetLastError(), "rp_materialize_lookup_pad launch");
+        check_rp_cuda(cudaDeviceSynchronize(), "rp_materialize_lookup_pad sync");
+        return flat;
+    }
+    throw UnitProofError("ERR_VIEW_MISMATCH", "unsupported lookup query view_mode");
+}
+
+// ---- Serialization Helpers ----
+
+void append_ipa_bytes(UnitByteWriter& w, const UnitIpaProof& proof) {
+    const std::vector<std::uint8_t> bytes = unit_ipa_serialize(proof);
+    w.write_bytes(bytes.data(), bytes.size());
+}
+
+void emit_framed_record(std::uint16_t record_type,
+                        std::uint32_t seq_idx,
+                        const std::vector<std::uint8_t>& payload,
+                        std::vector<std::uint8_t>& record_stream) {
+    UnitByteWriter frame_w;
+    UnitRecordFrameHeader hdr{};
+    hdr.record_type = record_type;
+    hdr.record_flags = 0U;
+    hdr.seq_idx = seq_idx;
+    hdr.payload_len = static_cast<std::uint32_t>(payload.size());
+    hdr.serialize(frame_w);
+    frame_w.write_bytes(payload.data(), payload.size());
+    record_stream.insert(record_stream.end(), frame_w.buf.begin(), frame_w.buf.end());
+}
+
+void absorb_rec_hdr(UnitProverBackend& backend,
+                    std::uint16_t record_type,
+                    std::uint32_t seq_idx) {
+    UnitByteWriter rw;
+    rw.write_u16(record_type);
+    rw.write_u32(seq_idx);
+    backend.absorb("rec.hdr", rw.buf.data(), rw.buf.size());
+}
+
+// ---- Core Body Provers (shared by top-level and nested REC_RESCALE) ----
+
+void prove_affine_body_gpu(UnitProverBackend& backend,
+                           const std::string& prefix,
+                           std::uint32_t M,
+                           std::uint32_t N,
+                           const UnitFr& const_term,
+                           const std::vector<UnitAffineTermSpec>& terms,
+                           UnitByteWriter& payload_w) {
+    if (M == 0U || N == 0U || terms.empty()) {
+        throw UnitProofError("ERR_BOUNDS", "invalid affine body parameters");
+    }
+    const std::uint32_t Mp = (M == 1U) ? 1U : unit_next_pow2_u32(M);
+    const std::uint32_t Np = std::max<std::uint32_t>(2U, unit_next_pow2_u32(N));
+    const std::uint32_t d_c = unit_log2_pow2(Np);
+    const std::uint32_t d_r = unit_log2_pow2(Mp);
+    const std::uint16_t tc = static_cast<std::uint16_t>(terms.size());
+
+    payload_w.write_u32(M);
+    payload_w.write_u32(N);
+    payload_w.write_u16(tc);
+    payload_w.write_u16(0U);
+    payload_w.write_fr(const_term);
+    for (const auto& t : terms) {
+        payload_w.write_fr(t.coeff);
+        t.view.serialize(payload_w);
+    }
+
+    UnitByteWriter meta_w;
+    meta_w.write_u32(M);
+    meta_w.write_u32(N);
+    meta_w.write_u16(tc);
+    meta_w.write_fr(const_term);
+    backend.absorb(prefix + "aff.meta", meta_w.buf.data(), meta_w.buf.size());
+
+    std::vector<std::array<std::uint8_t, 48>> v48s(tc);
+    for (std::uint16_t i = 0; i < tc; ++i) {
+        v48s[i] = terms[i].view.encode48();
+        UnitByteWriter tw;
+        tw.write_fr(terms[i].coeff);
+        tw.write_bytes(v48s[i].data(), v48s[i].size());
+        backend.absorb(prefix + "aff.term." + std::to_string(i), tw.buf.data(), tw.buf.size());
+    }
+
+    const std::vector<UnitFr> u = backend.challenge(prefix + "aff.u", d_c + d_r);
+    const std::vector<UnitFr> u_c(u.begin(), u.begin() + static_cast<std::ptrdiff_t>(d_c));
+    const std::vector<UnitFr> u_r(u.begin() + static_cast<std::ptrdiff_t>(d_c), u.end());
+
+    const UnitPublicTables& tables = UnitPublicTables::get();
+    UnitFr acc = fr_zero();
+    for (std::uint16_t i = 0; i < tc; ++i) {
+        UnitFr v_i{};
+        if (terms[i].view.is_public_sentinel()) {
+            v_i = unit_eval_public_sentinel(tables, terms[i].view.tensor_id, M, N, u_c, u_r);
+        } else {
+            const UnitTensorMeta& m = backend.meta(terms[i].view.tensor_id);
+            const UnitResolvedViewOpening res = unit_resolve_view_opening(
+                terms[i].view, m, M, N, u_c, u_r, backend.batch_size());
+            const UnitIpaProof open = backend.prove_ipa_registered(
+                prefix + "aff.t." + std::to_string(i), terms[i].view, res.p_col, res.p_row);
+            append_ipa_bytes(payload_w, open);
+            v_i = fr_add(fr_mul(res.scale, open.claim), res.addend);
+        }
+        acc = fr_add(acc, fr_mul(terms[i].coeff, v_i));
+    }
+    const UnitFr chi_D = fr_mul(unit_eval_prefix_indicator(M, u_r),
+                                unit_eval_prefix_indicator(N, u_c));
+    acc = fr_add(acc, fr_mul(const_term, chi_D));
+    if (!fr_is_zero(acc)) {
+        throw UnitProofError("ERR_AFFINE_MISMATCH",
+                             "prover self-check failed in prove_affine_body_gpu");
+    }
+}
+
+// Shared two-phase cubic lookup sumcheck prover (exact VLUNIT v1.0 Section 6.3/7.3).
+struct LookupSumcheckOut {
+    std::vector<std::array<UnitFr, 4>> rounds;
+    UnitFr final_claim{};
+    std::array<UnitFr, 5> terminal{};
+    std::vector<UnitFr> v_full;
+    std::vector<UnitFr> v2;
+};
+
+LookupSumcheckOut run_lookup_sumcheck_gpu(UnitProverBackend& backend,
+                                          const std::string& round_prefix,
+                                          const FrTensor& A_init,
+                                          const FrTensor& S_init,
+                                          const FrTensor& B_init,
+                                          const FrTensor& T_init,
+                                          const FrTensor& m_init,
+                                          const UnitFr& alpha,
+                                          const UnitFr& beta,
+                                          const std::vector<UnitFr>& u) {
+    const uint D = A_init.size;
+    const uint N = B_init.size;
+    const uint K = unit_log2_pow2(D);
+    const uint n = unit_log2_pow2(N);
+    const uint d1 = K - n;
+    const uint d2 = n;
+
+    const UnitFr alpha_sq_init = fr_sqr(alpha);
+    const UnitFr init_claim = fr_add(alpha, alpha_sq_init);
+    backend.absorb_fr(round_prefix + "init-claim", init_claim);
+
+    const UnitFr inv_ratio = fr_mul(fr_from_u64(N), fr_inv(fr_from_u64(D)));
+    const UnitFr two_inv = fr_inv(fr_from_u64(2ULL));
+    const UnitFr one = fr_one();
+
+    const FrTensor eq_levels = build_eq_levels_gpu(u);
+
+    // Ping-pong buffers for A, S (size D -> D/2 -> ... -> 1) and B, T, m (size N -> ... -> 1).
+    std::unique_ptr<FrTensor> A0 = unit_clone_fr_tensor_checked(A_init);
+    std::unique_ptr<FrTensor> S0 = unit_clone_fr_tensor_checked(S_init);
+    FrTensor A1(std::max<uint>(1U, D >> 1));
+    FrTensor S1(std::max<uint>(1U, D >> 1));
+    Fr_t* A_cur = A0->gpu_data;
+    Fr_t* S_cur = S0->gpu_data;
+    Fr_t* A_nxt = A1.gpu_data;
+    Fr_t* S_nxt = S1.gpu_data;
+
+    std::unique_ptr<FrTensor> B0 = unit_clone_fr_tensor_checked(B_init);
+    std::unique_ptr<FrTensor> T0 = unit_clone_fr_tensor_checked(T_init);
+    std::unique_ptr<FrTensor> m0 = unit_clone_fr_tensor_checked(m_init);
+    FrTensor B1(std::max<uint>(1U, N >> 1));
+    FrTensor T1(std::max<uint>(1U, N >> 1));
+    FrTensor m1(std::max<uint>(1U, N >> 1));
+    Fr_t* B_cur = B0->gpu_data;
+    Fr_t* T_cur = T0->gpu_data;
+    Fr_t* m_cur = m0->gpu_data;
+    Fr_t* B_nxt = B1.gpu_data;
+    Fr_t* T_nxt = T1.gpu_data;
+    Fr_t* m_nxt = m1.gpu_data;
+
+    FrTensor partials(kMaxRedBlocks * 8U);
+    std::vector<Fr_t> h_part(kMaxRedBlocks * 8U);
+    const Fr_t beta_fr = unit_fr_to_fr(beta);
+
+    LookupSumcheckOut out{};
+    out.rounds.resize(K);
+    std::vector<UnitFr> v1(d1);
+    out.v2.resize(d2);
+
+    UnitFr alpha_cur = alpha;
+    UnitFr alpha_sq_cur = alpha_sq_init;
+    UnitFr cur_claim = init_claim;
+
+    // Phase 1: d1 = K - n rounds reducing A, S from size D down to N.
+    if (d1 > 0U) {
+        const UnitFr dot_bm = dot_product_gpu(B_cur, m_cur, N);
+        UnitFr C_cur = fr_sub(alpha_sq_init, dot_bm);
+        uint cur_sz = D;
+        for (uint i = 0; i < d1; ++i) {
+            const uint H = cur_sz >> 1;
+            const uint u_idx = K - 1U - i;
+            const UnitFr u_bit = u[u_idx];
+            const uint blocks = std::min<uint>(kMaxRedBlocks, rp_grid(H, kRedBlock));
+            lookup_phase1_reduce_kernel<<<blocks, kRedBlock>>>(
+                A_cur, S_cur, eq_levels.gpu_data + (H - 1U), beta_fr, H, partials.gpu_data);
+            check_rp_cuda(cudaGetLastError(), "lu_p1 reduce launch");
+            check_rp_cuda(cudaDeviceSynchronize(), "lu_p1 reduce sync");
+            check_rp_cuda(cudaMemcpy(h_part.data(), partials.gpu_data,
+                                     sizeof(Fr_t) * blocks * 5U, cudaMemcpyDeviceToHost),
+                          "lu_p1 reduce copy");
+            UnitFr sum[5] = {fr_zero(), fr_zero(), fr_zero(), fr_zero(), fr_zero()};
+            for (uint b = 0; b < blocks; ++b) {
+                for (int k = 0; k < 5; ++k) {
+                    sum[k] = fr_add(sum[k], fr_to_unit_fr(h_part[5U * b + k]));
+                }
+            }
+            const UnitFr q0 = fr_mul(alpha_cur, sum[0]);
+            const UnitFr q1 = fr_mul(alpha_cur, sum[1]);
+            const UnitFr q2 = fr_mul(alpha_cur, sum[2]);
+            const UnitFr p1_0 = sum[3];
+            const UnitFr p1_1 = sum[4];
+            const UnitFr e0 = fr_sub(one, u_bit);
+            const UnitFr e1 = fr_sub(fr_add(u_bit, u_bit), one);
+            const UnitFr half_C = fr_mul(C_cur, two_inv);
+
+            out.rounds[i][0] = fr_add(fr_add(fr_mul(e0, q0), p1_0), half_C);
+            out.rounds[i][1] = fr_add(fr_add(fr_mul(e0, q1), fr_mul(e1, q0)), p1_1);
+            out.rounds[i][2] = fr_add(fr_mul(e0, q2), fr_mul(e1, q1));
+            out.rounds[i][3] = fr_mul(e1, q2);
+
+            const UnitFr p0 = out.rounds[i][0];
+            const UnitFr p1 = fr_add(fr_add(out.rounds[i][0], out.rounds[i][1]),
+                                     fr_add(out.rounds[i][2], out.rounds[i][3]));
+            if (cur_claim != fr_add(p0, p1)) {
+                throw UnitProofError("ERR_SUMCHECK_ROUND",
+                                     "lookup phase1 prover self-check failed at round " +
+                                         std::to_string(i));
+            }
+
+            const std::vector<UnitFr> rv(out.rounds[i].begin(), out.rounds[i].end());
+            backend.absorb_fr_vec(round_prefix + "round." + std::to_string(i), rv);
+            const UnitFr ch = backend.challenge_one(round_prefix + "v." + std::to_string(i));
+            v1[d1 - 1U - i] = ch;
+
+            cur_claim = fr_add(out.rounds[i][0],
+                               fr_mul(ch, fr_add(out.rounds[i][1],
+                                                 fr_mul(ch, fr_add(out.rounds[i][2],
+                                                                   fr_mul(ch, out.rounds[i][3]))))));
+            const UnitFr eq_step =
+                fr_add(fr_mul(fr_sub(one, u_bit), fr_sub(one, ch)), fr_mul(u_bit, ch));
+            alpha_cur = fr_mul(alpha_cur, eq_step);
+            C_cur = half_C;
+
+            fold_pair_kernel<<<rp_grid(H), 256>>>(A_cur, S_cur, A_nxt, S_nxt,
+                                                  unit_fr_to_fr(ch), H);
+            check_rp_cuda(cudaGetLastError(), "lu_p1 fold launch");
+            check_rp_cuda(cudaDeviceSynchronize(), "lu_p1 fold sync");
+            std::swap(A_cur, A_nxt);
+            std::swap(S_cur, S_nxt);
+            cur_sz = H;
+        }
+    }
+
+    // Phase 2: d2 = n rounds reducing A, S, B, T, m from size N down to 1.
+    uint cur_n = N;
+    for (uint r = 0; r < d2; ++r) {
+        const uint i = d1 + r;
+        const uint H = cur_n >> 1;
+        const uint u_idx = n - 1U - r;
+        const UnitFr u_bit = u[u_idx];
+        const UnitFr coef_B = fr_mul(inv_ratio, alpha_sq_cur);
+        const uint blocks = std::min<uint>(kMaxRedBlocks, rp_grid(H, kRedBlock));
+        lookup_phase2_reduce_kernel<<<blocks, kRedBlock>>>(
+            A_cur, S_cur, B_cur, T_cur, m_cur,
+            eq_levels.gpu_data + (H - 1U),
+            unit_fr_to_fr(alpha_cur), unit_fr_to_fr(coef_B), beta_fr,
+            H, partials.gpu_data);
+        check_rp_cuda(cudaGetLastError(), "lu_p2 reduce launch");
+        check_rp_cuda(cudaDeviceSynchronize(), "lu_p2 reduce sync");
+        check_rp_cuda(cudaMemcpy(h_part.data(), partials.gpu_data,
+                                 sizeof(Fr_t) * blocks * 8U, cudaMemcpyDeviceToHost),
+                      "lu_p2 reduce copy");
+        UnitFr sum[8];
+        for (int k = 0; k < 8; ++k) sum[k] = fr_zero();
+        for (uint b = 0; b < blocks; ++b) {
+            for (int k = 0; k < 8; ++k) {
+                sum[k] = fr_add(sum[k], fr_to_unit_fr(h_part[8U * b + k]));
+            }
+        }
+        const UnitFr q0 = sum[0], q1 = sum[1], q2 = sum[2];
+        const UnitFr p1_0 = sum[3], p1_1 = sum[4];
+        const UnitFr p2_0 = sum[5], p2_1 = sum[6], p2_2 = sum[7];
+        const UnitFr e0 = fr_sub(one, u_bit);
+        const UnitFr e1 = fr_sub(fr_add(u_bit, u_bit), one);
+
+        out.rounds[i][0] = fr_sub(fr_add(fr_mul(e0, q0), p1_0), fr_mul(inv_ratio, p2_0));
+        out.rounds[i][1] = fr_sub(fr_add(fr_add(fr_mul(e0, q1), fr_mul(e1, q0)), p1_1),
+                                  fr_mul(inv_ratio, p2_1));
+        out.rounds[i][2] = fr_sub(fr_add(fr_mul(e0, q2), fr_mul(e1, q1)),
+                                  fr_mul(inv_ratio, p2_2));
+        out.rounds[i][3] = fr_mul(e1, q2);
+
+        const UnitFr p0 = out.rounds[i][0];
+        const UnitFr p1 = fr_add(fr_add(out.rounds[i][0], out.rounds[i][1]),
+                                 fr_add(out.rounds[i][2], out.rounds[i][3]));
+        if (cur_claim != fr_add(p0, p1)) {
+            throw UnitProofError("ERR_SUMCHECK_ROUND",
+                                 "lookup phase2 prover self-check failed at round " +
+                                     std::to_string(i));
+        }
+
+        const std::vector<UnitFr> rv(out.rounds[i].begin(), out.rounds[i].end());
+        backend.absorb_fr_vec(round_prefix + "round." + std::to_string(i), rv);
+        const UnitFr ch = backend.challenge_one(round_prefix + "v." + std::to_string(i));
+        out.v2[d2 - 1U - r] = ch;
+
+        cur_claim = fr_add(out.rounds[i][0],
+                           fr_mul(ch, fr_add(out.rounds[i][1],
+                                             fr_mul(ch, fr_add(out.rounds[i][2],
+                                                               fr_mul(ch, out.rounds[i][3]))))));
+        const UnitFr eq_step =
+            fr_add(fr_mul(fr_sub(one, u_bit), fr_sub(one, ch)), fr_mul(u_bit, ch));
+        alpha_cur = fr_mul(alpha_cur, eq_step);
+        alpha_sq_cur = fr_mul(alpha_sq_cur, eq_step);
+
+        fold_quint_kernel<<<rp_grid(H), 256>>>(
+            A_cur, S_cur, B_cur, T_cur, m_cur,
+            A_nxt, S_nxt, B_nxt, T_nxt, m_nxt,
+            unit_fr_to_fr(ch), H);
+        check_rp_cuda(cudaGetLastError(), "lu_p2 fold launch");
+        check_rp_cuda(cudaDeviceSynchronize(), "lu_p2 fold sync");
+        std::swap(A_cur, A_nxt);
+        std::swap(S_cur, S_nxt);
+        std::swap(B_cur, B_nxt);
+        std::swap(T_cur, T_nxt);
+        std::swap(m_cur, m_nxt);
+        cur_n = H;
+    }
+
+    Fr_t t_h[5];
+    check_rp_cuda(cudaMemcpy(&t_h[0], A_cur, sizeof(Fr_t), cudaMemcpyDeviceToHost), "lu term A");
+    check_rp_cuda(cudaMemcpy(&t_h[1], S_cur, sizeof(Fr_t), cudaMemcpyDeviceToHost), "lu term S");
+    check_rp_cuda(cudaMemcpy(&t_h[2], B_cur, sizeof(Fr_t), cudaMemcpyDeviceToHost), "lu term B");
+    check_rp_cuda(cudaMemcpy(&t_h[3], T_cur, sizeof(Fr_t), cudaMemcpyDeviceToHost), "lu term T");
+    check_rp_cuda(cudaMemcpy(&t_h[4], m_cur, sizeof(Fr_t), cudaMemcpyDeviceToHost), "lu term m");
+    for (int k = 0; k < 5; ++k) out.terminal[k] = fr_to_unit_fr(t_h[k]);
+    out.final_claim = cur_claim;
+
+    const std::vector<UnitFr> term_vec(out.terminal.begin(), out.terminal.end());
+    backend.absorb_fr_vec(round_prefix + "terminal", term_vec);
+    backend.absorb_fr(round_prefix + "final-claim", out.final_claim);
+
+    out.v_full.reserve(K);
+    out.v_full.insert(out.v_full.end(), out.v2.begin(), out.v2.end());
+    out.v_full.insert(out.v_full.end(), v1.begin(), v1.end());
+    return out;
+}
+
+void prove_lookup_range_body_gpu(UnitProverBackend& backend,
+                                 const std::string& prefix,
+                                 std::uint32_t query_D,
+                                 std::uint32_t table_N,
+                                 std::int32_t table_low,
+                                 const UnitTensorView& query_view,
+                                 const UnitTensorView& mult_view,
+                                 UnitByteWriter& payload_w) {
+    const std::uint32_t K = unit_log2_pow2(query_D);
+    const std::uint32_t inv_c = std::min<std::uint32_t>(query_D, kUnitMaxPhysCols);
+    const std::uint32_t inv_r = query_D / inv_c;
+    const std::uint32_t d_inv_c = unit_log2_pow2(inv_c);
+
+    const auto vq48 = query_view.encode48();
+    const auto vm48 = mult_view.encode48();
+    UnitByteWriter meta_w;
+    meta_w.write_u32(query_D);
+    meta_w.write_u32(table_N);
+    meta_w.write_i32(table_low);
+    meta_w.write_bytes(vq48.data(), vq48.size());
+    meta_w.write_bytes(vm48.data(), vm48.size());
+    backend.absorb(prefix + "lu.meta", meta_w.buf.data(), meta_w.buf.size());
+
+    const UnitFr beta = backend.challenge_one(prefix + "lu.beta");
+
+    // Materialize S (size query_D), T (size table_N), compute A = (S+beta)^-1, B = (T+beta)^-1.
+    std::unique_ptr<FrTensor> S_flat =
+        materialize_flat_lookup_query_gpu(backend, query_view, query_D);
+    FrTensor T_vec(table_N);
+    rp_fill_range_table_kernel<<<rp_grid(table_N), 256>>>(T_vec.gpu_data, table_low, table_N);
+    check_rp_cuda(cudaGetLastError(), "lu_range fill T launch");
+    check_rp_cuda(cudaDeviceSynchronize(), "lu_range fill T sync");
+
+    std::unique_ptr<FrTensor> B_vec = compute_inv_plus_beta_gpu(T_vec, beta, "REC_LOOKUP_RANGE T");
+    std::unique_ptr<FrTensor> A_vec = compute_inv_plus_beta_gpu(*S_flat, beta, "REC_LOOKUP_RANGE S");
+
+    // Commit inline inv_rows BEFORE alpha and u.
+    const std::vector<UnitG1Affine> inv_rows =
+        unit_commit_rows_gpu(backend.ctx().G_col, *A_vec, inv_r, inv_c);
+    for (std::uint32_t r = 0; r < inv_r; ++r) {
+        backend.absorb_g1_aff96(prefix + "lu.inv." + std::to_string(r), inv_rows[r]);
+    }
+
+    const UnitFr alpha = backend.challenge_one(prefix + "lu.alpha");
+    const std::vector<UnitFr> u = backend.challenge(prefix + "lu.u", K);
+
+    const FrTensor& m_vec = backend.witness(mult_view.tensor_id);
+    const LookupSumcheckOut sc = run_lookup_sumcheck_gpu(
+        backend, prefix + "lu.", *A_vec, *S_flat, *B_vec, T_vec, m_vec, alpha, beta, u);
+
+    // Serialize header, inv_rows, rounds, final_claim, terminal.
+    payload_w.write_u32(query_D);
+    payload_w.write_u32(table_N);
+    payload_w.write_i32(table_low);
+    query_view.serialize(payload_w);
+    mult_view.serialize(payload_w);
+    for (std::uint32_t r = 0; r < inv_r; ++r) payload_w.write_g1(inv_rows[r]);
+    for (std::uint32_t i = 0; i < K; ++i) {
+        for (int j = 0; j < 4; ++j) payload_w.write_fr(sc.rounds[i][j]);
+    }
+    payload_w.write_fr(sc.final_claim);
+    for (int k = 0; k < 5; ++k) payload_w.write_fr(sc.terminal[k]);
+
+    // Prove 3 IPA openings in exact Section 7.3 order.
+    const UnitTensorMeta& q_meta = backend.meta(query_view.tensor_id);
+    const UnitTensorMeta& m_meta = backend.meta(mult_view.tensor_id);
+    const UnitResolvedViewOpening res_q =
+        unit_resolve_flat_view_opening(query_view, q_meta, sc.v_full, backend.batch_size());
+    const std::vector<UnitFr> p_inv_col(
+        sc.v_full.begin(), sc.v_full.begin() + static_cast<std::ptrdiff_t>(d_inv_c));
+    const std::vector<UnitFr> p_inv_row(
+        sc.v_full.begin() + static_cast<std::ptrdiff_t>(d_inv_c), sc.v_full.end());
+    const UnitResolvedViewOpening res_m =
+        unit_resolve_flat_view_opening(mult_view, m_meta, sc.v2, backend.batch_size());
+
+    const UnitIpaProof open_q = backend.prove_ipa_registered(
+        prefix + "lu.open.q", query_view, res_q.p_col, res_q.p_row);
+    static const char kInlineTag[] = "inline.inv";
+    const UnitIpaProof open_inv = backend.prove_ipa_inline(
+        prefix + "lu.open.inv", reinterpret_cast<const std::uint8_t*>(kInlineTag),
+        sizeof(kInlineTag) - 1U, *A_vec, inv_r, inv_c, p_inv_col, p_inv_row);
+    const UnitIpaProof open_m = backend.prove_ipa_registered(
+        prefix + "lu.open.m", mult_view, res_m.p_col, res_m.p_row);
+
+    append_ipa_bytes(payload_w, open_q);
+    append_ipa_bytes(payload_w, open_inv);
+    append_ipa_bytes(payload_w, open_m);
+}
+
+// Shared unweighted Hadamard sumcheck runner (0x06 REC_HADAMARD & 0x0C REC_MASK_ZERO).
+struct HadamardSumcheckOut {
+    std::vector<std::array<UnitFr, 3>> rounds;
+    UnitFr final_claim{};
+    std::vector<UnitFr> v;
+};
+
+HadamardSumcheckOut run_hadamard_sumcheck_gpu(UnitProverBackend& backend,
+                                              const std::string& prefix,
+                                              const FrTensor& L_init,
+                                              const FrTensor& R_init,
+                                              const std::vector<UnitFr>& u,
+                                              const UnitFr& init_claim) {
+    const uint d = static_cast<uint>(u.size());
+    const uint N = L_init.size;
+    const FrTensor eq_levels = build_eq_levels_gpu(u);
+
+    std::unique_ptr<FrTensor> L0 = unit_clone_fr_tensor_checked(L_init);
+    std::unique_ptr<FrTensor> R0 = unit_clone_fr_tensor_checked(R_init);
+    FrTensor L1(std::max<uint>(1U, N >> 1));
+    FrTensor R1(std::max<uint>(1U, N >> 1));
+    Fr_t* L_cur = L0->gpu_data;
+    Fr_t* R_cur = R0->gpu_data;
+    Fr_t* L_nxt = L1.gpu_data;
+    Fr_t* R_nxt = R1.gpu_data;
+
+    FrTensor partials(kMaxRedBlocks * 3U);
+    std::vector<Fr_t> h_part(kMaxRedBlocks * 3U);
+
+    HadamardSumcheckOut out{};
+    out.rounds.resize(d);
+    out.v.resize(d);
+
+    UnitFr cur = init_claim;
+    const UnitFr one = fr_one();
+    uint cur_sz = N;
+    for (uint i = 0; i < d; ++i) {
+        const uint H = cur_sz >> 1;
+        const uint idx = d - 1U - i;
+        const uint blocks = std::min<uint>(kMaxRedBlocks, rp_grid(H, kRedBlock));
+        hadamard_round_reduce_kernel<<<blocks, kRedBlock>>>(
+            L_cur, R_cur, eq_levels.gpu_data + (H - 1U), H, partials.gpu_data);
+        check_rp_cuda(cudaGetLastError(), "had reduce launch");
+        check_rp_cuda(cudaDeviceSynchronize(), "had reduce sync");
+        check_rp_cuda(cudaMemcpy(h_part.data(), partials.gpu_data,
+                                 sizeof(Fr_t) * blocks * 3U, cudaMemcpyDeviceToHost),
+                      "had reduce copy");
+        UnitFr c0 = fr_zero(), c1 = fr_zero(), c2 = fr_zero();
+        for (uint b = 0; b < blocks; ++b) {
+            c0 = fr_add(c0, fr_to_unit_fr(h_part[3U * b + 0U]));
+            c1 = fr_add(c1, fr_to_unit_fr(h_part[3U * b + 1U]));
+            c2 = fr_add(c2, fr_to_unit_fr(h_part[3U * b + 2U]));
+        }
+        out.rounds[i] = {c0, c1, c2};
+        const UnitFr q0 = c0;
+        const UnitFr q1 = fr_add(fr_add(c0, c1), c2);
+        const UnitFr p0 = fr_mul(fr_sub(one, u[idx]), q0);
+        const UnitFr p1 = fr_mul(u[idx], q1);
+        if (cur != fr_add(p0, p1)) {
+            throw UnitProofError("ERR_SUMCHECK_ROUND",
+                                 "Hadamard prover self-check failed at round " +
+                                     std::to_string(i));
+        }
+
+        const std::vector<UnitFr> rv = {c0, c1, c2};
+        backend.absorb_fr_vec(prefix + "round." + std::to_string(i), rv);
+        const UnitFr ch = backend.challenge_one(prefix + "v." + std::to_string(i));
+        out.v[idx] = ch;
+        cur = fr_add(c0, fr_mul(ch, fr_add(c1, fr_mul(ch, c2))));
+
+        fold_pair_kernel<<<rp_grid(H), 256>>>(L_cur, R_cur, L_nxt, R_nxt,
+                                              unit_fr_to_fr(ch), H);
+        check_rp_cuda(cudaGetLastError(), "had fold launch");
+        check_rp_cuda(cudaDeviceSynchronize(), "had fold sync");
+        std::swap(L_cur, L_nxt);
+        std::swap(R_cur, R_nxt);
+        cur_sz = H;
+    }
+
+    out.final_claim = cur;
+    backend.absorb_fr(prefix + "final-claim", out.final_claim);
+    return out;
+}
+
+// Adapter bridging `UnitTensorRegistry`'s append-only session transcript to `UnitProverBackend`.
+class UnitRegistryProverAdapter : public UnitProverBackend {
+   public:
+    explicit UnitRegistryProverAdapter(UnitTensorRegistry& reg) : reg_(reg) {}
+    const UnitProverContext& ctx() const override { return reg_.ctx(); }
+    std::uint32_t batch_size() const override { return reg_.batch_size(); }
+    const UnitTensorMeta& meta(std::uint32_t tid) const override {
+        return reg_.require_committed(tid).decl.meta;
+    }
+    const FrTensor& witness(std::uint32_t tid) const override {
+        return reg_.require_witness(tid);
+    }
+    void absorb(const std::string& tag, const std::uint8_t* data, std::size_t len) override {
+        reg_.transcript_absorb(tag, data, len);
+    }
+    void absorb_fr(const std::string& tag, const UnitFr& v) override {
+        reg_.transcript_absorb_fr(tag, v);
+    }
+    void absorb_fr_vec(const std::string& tag, const std::vector<UnitFr>& vs) override {
+        reg_.transcript_absorb_fr_vec(tag, vs);
+    }
+    void absorb_g1_aff96(const std::string& tag, const UnitG1Affine& pt) override {
+        reg_.transcript_absorb_g1_aff96(tag, pt);
+    }
+    std::vector<UnitFr> challenge(const std::string& tag, std::size_t count) override {
+        return reg_.transcript_challenge(tag, count);
+    }
+    UnitFr challenge_one(const std::string& tag) override {
+        return reg_.transcript_challenge_one(tag);
+    }
+    UnitIpaProof prove_ipa_registered(const std::string& prefix,
+                                      const UnitTensorView& view,
+                                      const std::vector<UnitFr>& p_col,
+                                      const std::vector<UnitFr>& p_row) override {
+        return reg_.prove_ipa_opening_registered(prefix, view, p_col, p_row);
+    }
+    UnitIpaProof prove_ipa_inline(const std::string& prefix,
+                                  const std::uint8_t* target_bytes,
+                                  std::size_t target_len,
+                                  const FrTensor& phys_tensor,
+                                  uint phys_rows,
+                                  uint phys_cols,
+                                  const std::vector<UnitFr>& p_col,
+                                  const std::vector<UnitFr>& p_row) override {
+        return reg_.prove_ipa_opening_inline(prefix, target_bytes, target_len,
+                                             phys_tensor, phys_rows, phys_cols, p_col, p_row);
+    }
+
+   private:
+    UnitTensorRegistry& reg_;
+};
+
+}  // namespace
+
+// ---- UnitStandaloneProverBackend ----
+
+UnitStandaloneProverBackend::UnitStandaloneProverBackend(
+    const UnitProverContext& ctx,
+    std::uint32_t batch_size,
+    const std::array<std::uint8_t, 32>& statement_sha256)
+    : ctx_(ctx), batch_size_(batch_size) {
+    fs_.absorb("statement.sha256", statement_sha256.data(), statement_sha256.size());
+}
+
+UnitTensorDecl UnitStandaloneProverBackend::register_initial_phys(
+    const UnitTensorMeta& meta,
+    std::unique_ptr<FrTensor> phys_tensor) {
+    if (!phys_tensor) {
+        throw UnitProofError("ERR_BOUNDS", "null standalone tensor witness");
+    }
+    if (meta.tensor_id >= slots_.size()) slots_.resize(meta.tensor_id + 1U);
+    if (slots_[meta.tensor_id].present) {
+        throw UnitProofError("ERR_UNEXPECTED_RECORD", "duplicate standalone tensor_id");
+    }
+    UnitTensorDecl decl{};
+    decl.meta = meta;
+    decl.row_commitments = unit_commit_rows_gpu(
+        ctx_.G_col, *phys_tensor, meta.phys_rows, meta.phys_cols);
+    decl.validate(meta.layer_idx);
+    slots_[meta.tensor_id].decl = decl;
+    slots_[meta.tensor_id].witness = std::move(phys_tensor);
+    slots_[meta.tensor_id].present = true;
+    return decl;
+}
+
+UnitTensorDecl UnitStandaloneProverBackend::emit_commit_tensor(
+    std::uint32_t seq_idx,
+    const UnitTensorMeta& meta,
+    std::unique_ptr<FrTensor> phys_tensor,
+    std::vector<std::uint8_t>& record_stream) {
+    UnitTensorDecl decl = register_initial_phys(meta, std::move(phys_tensor));
+    UnitByteWriter pw;
+    decl.serialize(pw);
+    emit_framed_record(kRecCommitTensor, seq_idx, pw.buf, record_stream);
+
+    absorb_rec_hdr(*this, kRecCommitTensor, seq_idx);
+    UnitByteWriter mw;
+    mw.write_u32(decl.meta.tensor_id);
+    mw.write_u16(decl.meta.role_id);
+    mw.write_u16(decl.meta.layer_idx);
+    mw.write_u8(decl.meta.layout_kind);
+    mw.write_u32(decl.meta.logical_rows);
+    mw.write_u32(decl.meta.logical_cols);
+    mw.write_u32(decl.meta.phys_rows);
+    mw.write_u32(decl.meta.phys_cols);
+    fs_.absorb("commit.meta", mw.buf.data(), mw.buf.size());
+    for (std::size_t r = 0; r < decl.row_commitments.size(); ++r) {
+        fs_.absorb_g1_aff96("commit.row." + std::to_string(r), decl.row_commitments[r]);
+    }
+    return decl;
+}
+
+void UnitStandaloneProverBackend::absorb_summary_record_count(std::uint32_t record_count) {
+    UnitByteWriter w;
+    w.write_u32(record_count);
+    fs_.absorb("summary.record_count", w.buf.data(), w.buf.size());
+}
+
+const UnitTensorMeta& UnitStandaloneProverBackend::meta(std::uint32_t tid) const {
+    if (tid >= slots_.size() || !slots_[tid].present) {
+        throw UnitProofError("ERR_UNKNOWN_TENSOR_ID",
+                             "unknown standalone tid=" + std::to_string(tid));
+    }
+    return slots_[tid].decl.meta;
+}
+
+const FrTensor& UnitStandaloneProverBackend::witness(std::uint32_t tid) const {
+    if (tid >= slots_.size() || !slots_[tid].present || !slots_[tid].witness) {
+        throw UnitProofError("ERR_UNKNOWN_TENSOR_ID",
+                             "missing standalone witness tid=" + std::to_string(tid));
+    }
+    return *slots_[tid].witness;
+}
+
+void UnitStandaloneProverBackend::absorb(const std::string& tag,
+                                         const std::uint8_t* data,
+                                         std::size_t len) {
+    fs_.absorb(tag, data, len);
+}
+
+void UnitStandaloneProverBackend::absorb_fr(const std::string& tag, const UnitFr& value) {
+    fs_.absorb_fr(tag, value);
+}
+
+void UnitStandaloneProverBackend::absorb_fr_vec(const std::string& tag,
+                                                const std::vector<UnitFr>& values) {
+    fs_.absorb_fr_vec(tag, values);
+}
+
+void UnitStandaloneProverBackend::absorb_g1_aff96(const std::string& tag,
+                                                  const UnitG1Affine& pt) {
+    fs_.absorb_g1_aff96(tag, pt);
+}
+
+std::vector<UnitFr> UnitStandaloneProverBackend::challenge(const std::string& tag,
+                                                           std::size_t count) {
+    return fs_.challenge(tag, count);
+}
+
+UnitFr UnitStandaloneProverBackend::challenge_one(const std::string& tag) {
+    return fs_.challenge_one(tag);
+}
+
+UnitIpaProof UnitStandaloneProverBackend::prove_ipa_registered(
+    const std::string& prefix,
+    const UnitTensorView& view,
+    const std::vector<UnitFr>& p_col,
+    const std::vector<UnitFr>& p_row) {
+    const UnitTensorMeta& m = meta(view.tensor_id);
+    const FrTensor& w = witness(view.tensor_id);
+    const auto v48 = view.encode48();
+    return unit_ipa_prove_gpu(fs_, prefix, v48.data(), v48.size(), w,
+                              m.phys_rows, m.phys_cols, p_col, p_row,
+                              ctx_.G_col, ctx_.U_ipa);
+}
+
+UnitIpaProof UnitStandaloneProverBackend::prove_ipa_inline(
+    const std::string& prefix,
+    const std::uint8_t* target_bytes,
+    std::size_t target_len,
+    const FrTensor& phys_tensor,
+    uint phys_rows,
+    uint phys_cols,
+    const std::vector<UnitFr>& p_col,
+    const std::vector<UnitFr>& p_row) {
+    return unit_ipa_prove_gpu(fs_, prefix, target_bytes, target_len, phys_tensor,
+                              phys_rows, phys_cols, p_col, p_row,
+                              ctx_.G_col, ctx_.U_ipa);
+}
+
+// ---- Top-Level Typed Record Provers (0x02..0x0A, 0x0C) ----
+
+void unit_prove_opening_record_gpu(UnitProverBackend& backend,
+                                   std::uint32_t seq_idx,
+                                   const UnitTensorView& view,
+                                   std::vector<std::uint8_t>& record_stream) {
+    view.validate_syntax();
+    if (view.is_public_sentinel()) {
+        throw UnitProofError("ERR_VIEW_MISMATCH", "REC_OPENING requires non-sentinel view");
+    }
+    const UnitTensorMeta& m = backend.meta(view.tensor_id);
+    std::uint32_t req_r = 0, req_c = 0, d_c = 0, d_r = 0;
+    bool is_flat_cp = false;
+    switch (view.view_mode) {
+        case kViewDirect:
+            req_r = view.is_transposed() ? m.logical_cols : m.logical_rows;
+            req_c = view.is_transposed() ? m.logical_rows : m.logical_cols;
+            d_c = unit_log2_pow2(std::max<std::uint32_t>(2U, unit_next_pow2_u32(req_c)));
+            d_r = unit_log2_pow2((req_r == 1U) ? 1U : unit_next_pow2_u32(req_r));
+            break;
+        case kViewRowBroadcast:
+        case kViewColBroadcast:
+            req_r = view.is_transposed() ? view.param1 : view.param0;
+            req_c = view.is_transposed() ? view.param0 : view.param1;
+            d_c = unit_log2_pow2(std::max<std::uint32_t>(2U, unit_next_pow2_u32(req_c)));
+            d_r = unit_log2_pow2((req_r == 1U) ? 1U : unit_next_pow2_u32(req_r));
+            break;
+        case kViewConstPad:
+            if (view.is_transposed() || view.param0 == 0U ||
+                view.param0 > kUnitMaxTotalBits) {
+                throw UnitProofError("ERR_VIEW_MISMATCH",
+                                     "REC_OPENING VIEW_CONST_PAD requires untransposed 1<=K<=26");
+            }
+            is_flat_cp = true;
+            d_c = view.param0;
+            d_r = 0U;
+            break;
+        case kViewHeadSlice:
+            req_r = view.is_transposed() ? kUnitS1HeadDim : kUnitS1SeqLen;
+            req_c = view.is_transposed() ? kUnitS1SeqLen : kUnitS1HeadDim;
+            d_c = unit_log2_pow2(req_c);
+            d_r = unit_log2_pow2(req_r);
+            break;
+        case kViewBhsSlice:
+            req_r = kUnitS1SeqLen;
+            req_c = kUnitS1SeqLen;
+            d_c = unit_log2_pow2(kUnitS1SeqLen);
+            d_r = unit_log2_pow2(kUnitS1SeqLen);
+            break;
+        case kViewRowSelect:
+            req_r = view.is_transposed() ? m.logical_cols : view.param1;
+            req_c = view.is_transposed() ? view.param1 : m.logical_cols;
+            d_c = unit_log2_pow2(std::max<std::uint32_t>(2U, unit_next_pow2_u32(req_c)));
+            d_r = unit_log2_pow2((req_r == 1U) ? 1U : unit_next_pow2_u32(req_r));
+            break;
+        default:
+            throw UnitProofError("ERR_VIEW_MISMATCH", "unsupported view_mode in REC_OPENING");
+    }
+    const std::uint32_t point_len = d_c + d_r;
+    absorb_rec_hdr(backend, kRecOpening, seq_idx);
+
+    const auto v48 = view.encode48();
+    UnitByteWriter mw;
+    mw.write_bytes(v48.data(), v48.size());
+    mw.write_u8(0U);
+    mw.write_u32(point_len);
+    backend.absorb("open.meta", mw.buf.data(), mw.buf.size());
+
+    const std::vector<UnitFr> u = backend.challenge("open.u", point_len);
+    UnitResolvedViewOpening res{};
+    if (is_flat_cp) {
+        res = unit_resolve_flat_view_opening(view, m, u, backend.batch_size());
+    } else {
+        const std::vector<UnitFr> u_c(u.begin(), u.begin() + static_cast<std::ptrdiff_t>(d_c));
+        const std::vector<UnitFr> u_r(u.begin() + static_cast<std::ptrdiff_t>(d_c), u.end());
+        res = unit_resolve_view_opening(view, m, req_r, req_c, u_c, u_r, backend.batch_size());
+    }
+    const UnitIpaProof open = backend.prove_ipa_registered("open", view, res.p_col, res.p_row);
+
+    UnitByteWriter pw;
+    view.serialize(pw);
+    pw.write_u8(0U);
+    pw.write_u8(0U);
+    pw.write_u8(0U);
+    pw.write_u8(0U);
+    pw.write_u32(point_len);
+    append_ipa_bytes(pw, open);
+    emit_framed_record(kRecOpening, seq_idx, pw.buf, record_stream);
+}
+
+void unit_prove_affine_equal_record_gpu(UnitProverBackend& backend,
+                                        std::uint32_t seq_idx,
+                                        std::uint32_t logical_rows,
+                                        std::uint32_t logical_cols,
+                                        const UnitFr& const_term,
+                                        const std::vector<UnitAffineTermSpec>& terms,
+                                        std::vector<std::uint8_t>& record_stream) {
+    absorb_rec_hdr(backend, kRecAffineEqual, seq_idx);
+    UnitByteWriter pw;
+    prove_affine_body_gpu(backend, "", logical_rows, logical_cols, const_term, terms, pw);
+    emit_framed_record(kRecAffineEqual, seq_idx, pw.buf, record_stream);
+}
+
+void unit_prove_transpose_record_gpu(UnitProverBackend& backend,
+                                     std::uint32_t seq_idx,
+                                     std::uint32_t rows,
+                                     std::uint32_t cols,
+                                     const UnitTensorView& a_view,
+                                     const UnitTensorView& b_view,
+                                     std::vector<std::uint8_t>& record_stream) {
+    if (rows < 2U || cols < 2U || a_view.is_public_sentinel() || b_view.is_public_sentinel()) {
+        throw UnitProofError("ERR_VIEW_MISMATCH", "invalid REC_TRANSPOSE dims or views");
+    }
+    const std::uint32_t d_r = unit_log2_pow2(unit_next_pow2_u32(rows));
+    const std::uint32_t d_c = unit_log2_pow2(unit_next_pow2_u32(cols));
+    absorb_rec_hdr(backend, kRecTranspose, seq_idx);
+
+    const auto va48 = a_view.encode48();
+    const auto vb48 = b_view.encode48();
+    UnitByteWriter mw;
+    mw.write_u32(rows);
+    mw.write_u32(cols);
+    mw.write_bytes(va48.data(), va48.size());
+    mw.write_bytes(vb48.data(), vb48.size());
+    backend.absorb("tr.meta", mw.buf.data(), mw.buf.size());
+
+    const std::vector<UnitFr> u_c = backend.challenge("tr.uc", d_c);
+    const std::vector<UnitFr> u_r = backend.challenge("tr.ur", d_r);
+
+    const UnitResolvedViewOpening res_a = unit_resolve_view_opening(
+        a_view, backend.meta(a_view.tensor_id), rows, cols, u_c, u_r, backend.batch_size());
+    const UnitResolvedViewOpening res_b = unit_resolve_view_opening(
+        b_view, backend.meta(b_view.tensor_id), cols, rows, u_r, u_c, backend.batch_size());
+    const UnitIpaProof open_a =
+        backend.prove_ipa_registered("tr.a", a_view, res_a.p_col, res_a.p_row);
+    const UnitIpaProof open_b =
+        backend.prove_ipa_registered("tr.b", b_view, res_b.p_col, res_b.p_row);
+
+    const UnitFr v_a = fr_add(fr_mul(res_a.scale, open_a.claim), res_a.addend);
+    const UnitFr v_b = fr_add(fr_mul(res_b.scale, open_b.claim), res_b.addend);
+    if (v_a != v_b) {
+        throw UnitProofError("ERR_PERM_MISMATCH", "REC_TRANSPOSE prover self-check failed");
+    }
+
+    UnitByteWriter pw;
+    pw.write_u32(rows);
+    pw.write_u32(cols);
+    a_view.serialize(pw);
+    b_view.serialize(pw);
+    append_ipa_bytes(pw, open_a);
+    append_ipa_bytes(pw, open_b);
+    emit_framed_record(kRecTranspose, seq_idx, pw.buf, record_stream);
+}
+
+void unit_prove_rope_pair_perm_record_gpu(UnitProverBackend& backend,
+                                          std::uint32_t seq_idx,
+                                          std::uint32_t num_tokens_heads,
+                                          std::uint32_t half_hd,
+                                          const UnitTensorView& in_view,
+                                          const UnitTensorView& paired_view,
+                                          std::vector<std::uint8_t>& record_stream) {
+    if (!unit_is_pow2(num_tokens_heads) || !unit_is_pow2(half_hd) ||
+        in_view.is_public_sentinel() || paired_view.is_public_sentinel()) {
+        throw UnitProofError("ERR_VIEW_MISMATCH", "invalid REC_ROPE_PAIR_PERM dims or views");
+    }
+    const std::uint32_t d_l = unit_log2_pow2(half_hd);
+    const std::uint32_t d_t = unit_log2_pow2(num_tokens_heads);
+    absorb_rec_hdr(backend, kRecRopePairPerm, seq_idx);
+
+    const auto vin48 = in_view.encode48();
+    const auto vpr48 = paired_view.encode48();
+    UnitByteWriter mw;
+    mw.write_u32(num_tokens_heads);
+    mw.write_u32(half_hd);
+    mw.write_bytes(vin48.data(), vin48.size());
+    mw.write_bytes(vpr48.data(), vpr48.size());
+    backend.absorb("rope.meta", mw.buf.data(), mw.buf.size());
+
+    const std::vector<UnitFr> u_lane = backend.challenge("rope.ulane", d_l);
+    const UnitFr u_half = backend.challenge_one("rope.uhalf");
+    const std::vector<UnitFr> u_th = backend.challenge("rope.uth", d_t);
+
+    std::vector<UnitFr> p_in, p_pair;
+    p_in.reserve(d_l + 1U + d_t);
+    p_pair.reserve(d_l + 1U + d_t);
+    p_in.insert(p_in.end(), u_lane.begin(), u_lane.end());
+    p_in.push_back(fr_sub(fr_one(), u_half));
+    p_in.insert(p_in.end(), u_th.begin(), u_th.end());
+    p_pair.insert(p_pair.end(), u_lane.begin(), u_lane.end());
+    p_pair.push_back(u_half);
+    p_pair.insert(p_pair.end(), u_th.begin(), u_th.end());
+
+    const std::uint32_t dc_in = unit_log2_pow2(backend.meta(in_view.tensor_id).phys_cols);
+    const std::uint32_t dc_pr = unit_log2_pow2(backend.meta(paired_view.tensor_id).phys_cols);
+    const std::vector<UnitFr> p_col_in(
+        p_in.begin(), p_in.begin() + static_cast<std::ptrdiff_t>(dc_in));
+    const std::vector<UnitFr> p_row_in(
+        p_in.begin() + static_cast<std::ptrdiff_t>(dc_in), p_in.end());
+    const std::vector<UnitFr> p_col_pr(
+        p_pair.begin(), p_pair.begin() + static_cast<std::ptrdiff_t>(dc_pr));
+    const std::vector<UnitFr> p_row_pr(
+        p_pair.begin() + static_cast<std::ptrdiff_t>(dc_pr), p_pair.end());
+
+    const UnitIpaProof open_in =
+        backend.prove_ipa_registered("rope.in", in_view, p_col_in, p_row_in);
+    const UnitIpaProof open_pr =
+        backend.prove_ipa_registered("rope.pair", paired_view, p_col_pr, p_row_pr);
+    if (open_in.claim != open_pr.claim) {
+        throw UnitProofError("ERR_PERM_MISMATCH",
+                             "REC_ROPE_PAIR_PERM prover self-check failed");
+    }
+
+    UnitByteWriter pw;
+    pw.write_u32(num_tokens_heads);
+    pw.write_u32(half_hd);
+    in_view.serialize(pw);
+    paired_view.serialize(pw);
+    append_ipa_bytes(pw, open_in);
+    append_ipa_bytes(pw, open_pr);
+    emit_framed_record(kRecRopePairPerm, seq_idx, pw.buf, record_stream);
+}
+
+void unit_prove_hadamard_record_gpu(UnitProverBackend& backend,
+                                    std::uint32_t seq_idx,
+                                    std::uint32_t M,
+                                    std::uint32_t N,
+                                    const UnitTensorView& out_view,
+                                    const UnitTensorView& left_view,
+                                    const UnitTensorView& right_view,
+                                    std::vector<std::uint8_t>& record_stream) {
+    const std::uint32_t Mp = (M == 1U) ? 1U : unit_next_pow2_u32(M);
+    const std::uint32_t Np = std::max<std::uint32_t>(2U, unit_next_pow2_u32(N));
+    const std::uint32_t d_c = unit_log2_pow2(Np);
+    const std::uint32_t d_r = unit_log2_pow2(Mp);
+    const std::uint32_t d = d_c + d_r;
+    absorb_rec_hdr(backend, kRecHadamard, seq_idx);
+
+    const auto vo48 = out_view.encode48();
+    const auto vl48 = left_view.encode48();
+    const auto vr48 = right_view.encode48();
+    UnitByteWriter mw;
+    mw.write_u32(M);
+    mw.write_u32(N);
+    mw.write_bytes(vo48.data(), vo48.size());
+    mw.write_bytes(vl48.data(), vl48.size());
+    mw.write_bytes(vr48.data(), vr48.size());
+    backend.absorb("had.meta", mw.buf.data(), mw.buf.size());
+
+    const std::vector<UnitFr> u = backend.challenge("had.u", d);
+    const std::vector<UnitFr> u_c(u.begin(), u.begin() + static_cast<std::ptrdiff_t>(d_c));
+    const std::vector<UnitFr> u_r(u.begin() + static_cast<std::ptrdiff_t>(d_c), u.end());
+
+    // Materialize left & right (Mp x Np) and evaluate init_claim = eval(out, u).
+    auto L_mat = materialize_view_2d_gpu(backend, left_view, M, N);
+    auto R_mat = materialize_view_2d_gpu(backend, right_view, M, N);
+    UnitFr init_claim{};
+    if (out_view.is_public_sentinel()) {
+        init_claim = unit_eval_public_sentinel(
+            UnitPublicTables::get(), out_view.tensor_id, M, N, u_c, u_r);
+    } else {
+        auto O_mat = materialize_view_2d_gpu(backend, out_view, M, N);
+        const FrTensor eq_u = build_eq_vec_gpu(u);
+        init_claim = dot_product_gpu(O_mat->gpu_data, eq_u.gpu_data, O_mat->size);
+    }
+    backend.absorb_fr("had.init-claim", init_claim);
+
+    const HadamardSumcheckOut sc =
+        run_hadamard_sumcheck_gpu(backend, "had.", *L_mat, *R_mat, u, init_claim);
+
+    const std::vector<UnitFr> v_c(sc.v.begin(), sc.v.begin() + static_cast<std::ptrdiff_t>(d_c));
+    const std::vector<UnitFr> v_r(sc.v.begin() + static_cast<std::ptrdiff_t>(d_c), sc.v.end());
+
+    UnitByteWriter pw;
+    pw.write_u32(M);
+    pw.write_u32(N);
+    out_view.serialize(pw);
+    left_view.serialize(pw);
+    right_view.serialize(pw);
+    for (std::uint32_t i = 0; i < d; ++i) {
+        for (int j = 0; j < 3; ++j) pw.write_fr(sc.rounds[i][j]);
+    }
+    pw.write_fr(sc.final_claim);
+
+    if (!out_view.is_public_sentinel()) {
+        const UnitResolvedViewOpening res_o = unit_resolve_view_opening(
+            out_view, backend.meta(out_view.tensor_id), M, N, u_c, u_r, backend.batch_size());
+        const UnitIpaProof open_o =
+            backend.prove_ipa_registered("had.open.out", out_view, res_o.p_col, res_o.p_row);
+        if (fr_add(fr_mul(res_o.scale, open_o.claim), res_o.addend) != init_claim) {
+            throw UnitProofError("ERR_SUMCHECK_TERMINAL",
+                                 "REC_HADAMARD open_out != init_claim");
+        }
+        append_ipa_bytes(pw, open_o);
+    }
+    if (!left_view.is_public_sentinel()) {
+        const UnitResolvedViewOpening res_l = unit_resolve_view_opening(
+            left_view, backend.meta(left_view.tensor_id), M, N, v_c, v_r, backend.batch_size());
+        const UnitIpaProof open_l =
+            backend.prove_ipa_registered("had.open.left", left_view, res_l.p_col, res_l.p_row);
+        append_ipa_bytes(pw, open_l);
+    }
+    if (!right_view.is_public_sentinel()) {
+        const UnitResolvedViewOpening res_r = unit_resolve_view_opening(
+            right_view, backend.meta(right_view.tensor_id), M, N, v_c, v_r, backend.batch_size());
+        const UnitIpaProof open_r =
+            backend.prove_ipa_registered("had.open.right", right_view, res_r.p_col, res_r.p_row);
+        append_ipa_bytes(pw, open_r);
+    }
+    emit_framed_record(kRecHadamard, seq_idx, pw.buf, record_stream);
+}
+
+void unit_prove_mask_zero_record_gpu(UnitProverBackend& backend,
+                                     std::uint32_t seq_idx,
+                                     std::uint32_t M,
+                                     std::uint32_t N,
+                                     const UnitTensorView& target_view,
+                                     std::vector<std::uint8_t>& record_stream) {
+    const std::uint32_t Mp = (M == 1U) ? 1U : unit_next_pow2_u32(M);
+    const std::uint32_t Np = std::max<std::uint32_t>(2U, unit_next_pow2_u32(N));
+    const std::uint32_t d_c = unit_log2_pow2(Np);
+    const std::uint32_t d_r = unit_log2_pow2(Mp);
+    const std::uint32_t d = d_c + d_r;
+    absorb_rec_hdr(backend, kRecMaskZero, seq_idx);
+
+    const auto vt48 = target_view.encode48();
+    UnitByteWriter mw;
+    mw.write_u32(M);
+    mw.write_u32(N);
+    mw.write_bytes(vt48.data(), vt48.size());
+    backend.absorb("mz.meta", mw.buf.data(), mw.buf.size());
+
+    const std::vector<UnitFr> u = backend.challenge("mz.u", d);
+    const std::vector<UnitFr> u_c(u.begin(), u.begin() + static_cast<std::ptrdiff_t>(d_c));
+    const std::vector<UnitFr> u_r(u.begin() + static_cast<std::ptrdiff_t>(d_c), u.end());
+
+    auto T_mat = materialize_view_2d_gpu(backend, target_view, M, N);
+    FrTensor mask_mat(Mp * Np);
+    rp_materialize_mask_indicator_kernel<<<rp_grid(static_cast<std::uint64_t>(Mp) * Np), 256>>>(
+        mask_mat.gpu_data, M, N, Mp, Np);
+    check_rp_cuda(cudaGetLastError(), "mz mask launch");
+    check_rp_cuda(cudaDeviceSynchronize(), "mz mask sync");
+
+    const FrTensor eq_u = build_eq_vec_gpu(u);
+    const UnitFr init_claim = dot_product_gpu(T_mat->gpu_data, eq_u.gpu_data, T_mat->size);
+    backend.absorb_fr("mz.init-claim", init_claim);
+
+    const HadamardSumcheckOut sc =
+        run_hadamard_sumcheck_gpu(backend, "mz.", *T_mat, mask_mat, u, init_claim);
+
+    const std::vector<UnitFr> v_c(sc.v.begin(), sc.v.begin() + static_cast<std::ptrdiff_t>(d_c));
+    const std::vector<UnitFr> v_r(sc.v.begin() + static_cast<std::ptrdiff_t>(d_c), sc.v.end());
+
+    const UnitTensorMeta& tm = backend.meta(target_view.tensor_id);
+    const UnitResolvedViewOpening res_out =
+        unit_resolve_view_opening(target_view, tm, M, N, u_c, u_r, backend.batch_size());
+    const UnitResolvedViewOpening res_in =
+        unit_resolve_view_opening(target_view, tm, M, N, v_c, v_r, backend.batch_size());
+
+    const UnitIpaProof open_out =
+        backend.prove_ipa_registered("mz.open.out", target_view, res_out.p_col, res_out.p_row);
+    if (fr_add(fr_mul(res_out.scale, open_out.claim), res_out.addend) != init_claim) {
+        throw UnitProofError("ERR_SUMCHECK_TERMINAL", "REC_MASK_ZERO open_out != init_claim");
+    }
+    const UnitIpaProof open_in =
+        backend.prove_ipa_registered("mz.open.in", target_view, res_in.p_col, res_in.p_row);
+
+    UnitByteWriter pw;
+    pw.write_u32(M);
+    pw.write_u32(N);
+    target_view.serialize(pw);
+    for (std::uint32_t i = 0; i < d; ++i) {
+        for (int j = 0; j < 3; ++j) pw.write_fr(sc.rounds[i][j]);
+    }
+    pw.write_fr(sc.final_claim);
+    append_ipa_bytes(pw, open_out);
+    append_ipa_bytes(pw, open_in);
+    emit_framed_record(kRecMaskZero, seq_idx, pw.buf, record_stream);
+}
+
+void unit_prove_matmul_record_gpu(UnitProverBackend& backend,
+                                  std::uint32_t seq_idx,
+                                  std::uint32_t m,
+                                  std::uint32_t k,
+                                  std::uint32_t n,
+                                  const UnitTensorView& a_view,
+                                  const UnitTensorView& b_view,
+                                  const UnitTensorView& c_view,
+                                  std::vector<std::uint8_t>& record_stream) {
+    if (m == 0U || k == 0U || n == 0U || a_view.is_public_sentinel() ||
+        (n == 1U && m < 2U)) {
+        throw UnitProofError("ERR_VIEW_MISMATCH", "invalid REC_MATMUL dims or operand a");
+    }
+    const std::uint32_t mp = (m == 1U) ? 1U : unit_next_pow2_u32(m);
+    const std::uint32_t kp = std::max<std::uint32_t>(2U, unit_next_pow2_u32(k));
+    const std::uint32_t np = (n == 1U) ? 1U : std::max<std::uint32_t>(2U, unit_next_pow2_u32(n));
+    const std::uint32_t d_m = unit_log2_pow2(mp);
+    const std::uint32_t d_k = unit_log2_pow2(kp);
+    const std::uint32_t d_n = (n == 1U) ? 0U : unit_log2_pow2(np);
+    absorb_rec_hdr(backend, kRecMatmul, seq_idx);
+
+    const auto va48 = a_view.encode48();
+    const auto vb48 = b_view.encode48();
+    const auto vc48 = c_view.encode48();
+    UnitByteWriter mw;
+    mw.write_u32(m);
+    mw.write_u32(k);
+    mw.write_u32(n);
+    mw.write_bytes(va48.data(), va48.size());
+    mw.write_bytes(vb48.data(), vb48.size());
+    mw.write_bytes(vc48.data(), vc48.size());
+    backend.absorb("mm.meta", mw.buf.data(), mw.buf.size());
+
+    const std::vector<UnitFr> u_batch = backend.challenge("mm.ubatch", d_m);
+    const std::vector<UnitFr> u_out =
+        (d_n > 0U) ? backend.challenge("mm.uout", d_n) : std::vector<UnitFr>{};
+
+    // Fold A (mp x kp) along u_batch -> fa (kp).
+    auto A_mat = materialize_view_2d_gpu(backend, a_view, m, k);
+    FrTensor fa(kp);
+    const FrTensor eq_batch = build_eq_vec_gpu(u_batch);
+    fold_rows_by_eq_kernel<<<rp_grid(kp), 256>>>(
+        A_mat->gpu_data, eq_batch.gpu_data, fa.gpu_data, mp, kp);
+    check_rp_cuda(cudaGetLastError(), "mm fold A launch");
+    check_rp_cuda(cudaDeviceSynchronize(), "mm fold A sync");
+    A_mat.reset();
+
+    // Fold B (kp x np) along u_out -> fb (kp).
+    FrTensor fb(kp);
+    if (n == 1U) {
+        if (b_view.is_public_sentinel()) {
+            auto B_mat = materialize_view_2d_gpu(backend, b_view, k, 1U);
+            check_rp_cuda(cudaMemcpy(fb.gpu_data, B_mat->gpu_data, sizeof(Fr_t) * kp,
+                                     cudaMemcpyDeviceToDevice),
+                          "mm copy B_pub n==1");
+        } else {
+            auto B_mat = materialize_view_2d_gpu(backend, b_view, 1U, k);
+            check_rp_cuda(cudaMemcpy(fb.gpu_data, B_mat->gpu_data, sizeof(Fr_t) * kp,
+                                     cudaMemcpyDeviceToDevice),
+                          "mm copy B_vec n==1");
+        }
+    } else {
+        auto B_mat = materialize_view_2d_gpu(backend, b_view, k, n);
+        const FrTensor eq_out = build_eq_vec_gpu(u_out);
+        fold_cols_by_eq_kernel<<<rp_grid(kp), 256>>>(
+            B_mat->gpu_data, eq_out.gpu_data, fb.gpu_data, kp, np);
+        check_rp_cuda(cudaGetLastError(), "mm fold B launch");
+        check_rp_cuda(cudaDeviceSynchronize(), "mm fold B sync");
+    }
+
+    const UnitFr init_claim = dot_product_gpu(fa.gpu_data, fb.gpu_data, kp);
+    backend.absorb_fr("mm.init-claim", init_claim);
+
+    // Quadratic inner-product sumcheck over d_k rounds (MSB-first).
+    FrTensor fa1(std::max<uint>(1U, kp >> 1));
+    FrTensor fb1(std::max<uint>(1U, kp >> 1));
+    Fr_t* A_cur = fa.gpu_data;
+    Fr_t* B_cur = fb.gpu_data;
+    Fr_t* A_nxt = fa1.gpu_data;
+    Fr_t* B_nxt = fb1.gpu_data;
+
+    FrTensor partials(kMaxRedBlocks * 3U);
+    std::vector<Fr_t> h_part(kMaxRedBlocks * 3U);
+
+    std::vector<std::array<UnitFr, 3>> rounds(d_k);
+    std::vector<UnitFr> u_k(d_k);
+    UnitFr cur = init_claim;
+    uint cur_sz = kp;
+    for (uint i = 0; i < d_k; ++i) {
+        const uint H = cur_sz >> 1;
+        const uint idx = d_k - 1U - i;
+        const uint blocks = std::min<uint>(kMaxRedBlocks, rp_grid(H, kRedBlock));
+        matmul_round_reduce_kernel<<<blocks, kRedBlock>>>(A_cur, B_cur, H, partials.gpu_data);
+        check_rp_cuda(cudaGetLastError(), "mm reduce launch");
+        check_rp_cuda(cudaDeviceSynchronize(), "mm reduce sync");
+        check_rp_cuda(cudaMemcpy(h_part.data(), partials.gpu_data,
+                                 sizeof(Fr_t) * blocks * 3U, cudaMemcpyDeviceToHost),
+                      "mm reduce copy");
+        UnitFr c0 = fr_zero(), c1 = fr_zero(), c2 = fr_zero();
+        for (uint b = 0; b < blocks; ++b) {
+            c0 = fr_add(c0, fr_to_unit_fr(h_part[3U * b + 0U]));
+            c1 = fr_add(c1, fr_to_unit_fr(h_part[3U * b + 1U]));
+            c2 = fr_add(c2, fr_to_unit_fr(h_part[3U * b + 2U]));
+        }
+        rounds[i] = {c0, c1, c2};
+        const UnitFr p0 = c0;
+        const UnitFr p1 = fr_add(fr_add(c0, c1), c2);
+        if (cur != fr_add(p0, p1)) {
+            throw UnitProofError("ERR_SUMCHECK_ROUND",
+                                 "REC_MATMUL prover self-check failed at round " +
+                                     std::to_string(i));
+        }
+
+        const std::vector<UnitFr> rv = {c0, c1, c2};
+        backend.absorb_fr_vec("mm.round." + std::to_string(i), rv);
+        const UnitFr ch = backend.challenge_one("mm.uk." + std::to_string(i));
+        u_k[idx] = ch;
+        cur = fr_add(c0, fr_mul(ch, fr_add(c1, fr_mul(ch, c2))));
+
+        fold_pair_kernel<<<rp_grid(H), 256>>>(A_cur, B_cur, A_nxt, B_nxt,
+                                              unit_fr_to_fr(ch), H);
+        check_rp_cuda(cudaGetLastError(), "mm fold launch");
+        check_rp_cuda(cudaDeviceSynchronize(), "mm fold sync");
+        std::swap(A_cur, A_nxt);
+        std::swap(B_cur, B_nxt);
+        cur_sz = H;
+    }
+
+    const UnitFr final_claim = cur;
+    backend.absorb_fr("mm.final-claim", final_claim);
+
+    UnitByteWriter pw;
+    pw.write_u32(m);
+    pw.write_u32(k);
+    pw.write_u32(n);
+    a_view.serialize(pw);
+    b_view.serialize(pw);
+    c_view.serialize(pw);
+    for (uint i = 0; i < d_k; ++i) {
+        for (int j = 0; j < 3; ++j) pw.write_fr(rounds[i][j]);
+    }
+    pw.write_fr(final_claim);
+
+    const std::vector<UnitFr> empty_u;
+    if (!c_view.is_public_sentinel()) {
+        const std::uint32_t c_r = (n == 1U) ? 1U : m;
+        const std::uint32_t c_c = (n == 1U) ? m : n;
+        const auto& c_uc = (n == 1U) ? u_batch : u_out;
+        const auto& c_ur = (n == 1U) ? empty_u : u_batch;
+        const UnitResolvedViewOpening res_c = unit_resolve_view_opening(
+            c_view, backend.meta(c_view.tensor_id), c_r, c_c, c_uc, c_ur, backend.batch_size());
+        const UnitIpaProof open_c =
+            backend.prove_ipa_registered("mm.open.c", c_view, res_c.p_col, res_c.p_row);
+        if (fr_add(fr_mul(res_c.scale, open_c.claim), res_c.addend) != init_claim) {
+            throw UnitProofError("ERR_SUMCHECK_TERMINAL", "REC_MATMUL open_c != init_claim");
+        }
+        append_ipa_bytes(pw, open_c);
+    }
+
+    const UnitResolvedViewOpening res_a = unit_resolve_view_opening(
+        a_view, backend.meta(a_view.tensor_id), m, k, u_k, u_batch, backend.batch_size());
+    const UnitIpaProof open_a =
+        backend.prove_ipa_registered("mm.open.a", a_view, res_a.p_col, res_a.p_row);
+    append_ipa_bytes(pw, open_a);
+
+    if (!b_view.is_public_sentinel()) {
+        const UnitResolvedViewOpening res_b =
+            (n == 1U)
+                ? unit_resolve_view_opening(b_view, backend.meta(b_view.tensor_id),
+                                            1U, k, u_k, empty_u, backend.batch_size())
+                : unit_resolve_view_opening(b_view, backend.meta(b_view.tensor_id),
+                                            k, n, u_out, u_k, backend.batch_size());
+        const UnitIpaProof open_b =
+            backend.prove_ipa_registered("mm.open.b", b_view, res_b.p_col, res_b.p_row);
+        append_ipa_bytes(pw, open_b);
+    }
+    emit_framed_record(kRecMatmul, seq_idx, pw.buf, record_stream);
+}
+
+void unit_prove_lookup_range_record_gpu(UnitProverBackend& backend,
+                                        std::uint32_t seq_idx,
+                                        std::uint32_t query_D,
+                                        std::uint32_t table_N,
+                                        std::int32_t table_low,
+                                        const UnitTensorView& query_view,
+                                        const UnitTensorView& mult_view,
+                                        std::vector<std::uint8_t>& record_stream) {
+    absorb_rec_hdr(backend, kRecLookupRange, seq_idx);
+    UnitByteWriter pw;
+    prove_lookup_range_body_gpu(backend, "", query_D, table_N, table_low,
+                                query_view, mult_view, pw);
+    emit_framed_record(kRecLookupRange, seq_idx, pw.buf, record_stream);
+}
+
+void unit_prove_lookup_mapping_record_gpu(UnitProverBackend& backend,
+                                          std::uint32_t seq_idx,
+                                          std::uint32_t query_D,
+                                          std::uint32_t table_N,
+                                          std::uint16_t table_id,
+                                          const UnitTensorView& query_in_view,
+                                          const UnitTensorView& query_out_view,
+                                          const UnitTensorView& mult_view,
+                                          std::vector<std::uint8_t>& record_stream) {
+    const UnitPublicTables& tables = UnitPublicTables::get();
+    const std::int32_t table_low = tables.table_low(table_id);
+    const std::uint32_t K = unit_log2_pow2(query_D);
+    const std::uint32_t inv_c = std::min<std::uint32_t>(query_D, kUnitMaxPhysCols);
+    const std::uint32_t inv_r = query_D / inv_c;
+    const std::uint32_t d_inv_c = unit_log2_pow2(inv_c);
+    absorb_rec_hdr(backend, kRecLookupMapping, seq_idx);
+
+    const auto vin48 = query_in_view.encode48();
+    const auto vout48 = query_out_view.encode48();
+    const auto vm48 = mult_view.encode48();
+    UnitByteWriter mw;
+    mw.write_u32(query_D);
+    mw.write_u32(table_N);
+    mw.write_u16(table_id);
+    mw.write_bytes(vin48.data(), vin48.size());
+    mw.write_bytes(vout48.data(), vout48.size());
+    mw.write_bytes(vm48.data(), vm48.size());
+    backend.absorb("lum.meta", mw.buf.data(), mw.buf.size());
+
+    const UnitFr r_c = backend.challenge_one("lum.rc");
+    const UnitFr beta = backend.challenge_one("lum.beta");
+
+    const FrTensor& dev_M =
+        (table_id == kTableExp)
+            ? backend.ctx().pub_exp_vals
+            : ((table_id == kTableSilu) ? backend.ctx().pub_silu_vals
+                                        : backend.ctx().pub_silu_grad_vals);
+
+    FrTensor T_com(table_N);
+    rp_combine_mapping_table_kernel<<<rp_grid(table_N), 256>>>(
+        T_com.gpu_data, table_low, dev_M.gpu_data, unit_fr_to_fr(r_c), table_N);
+    check_rp_cuda(cudaGetLastError(), "lum combine T launch");
+    check_rp_cuda(cudaDeviceSynchronize(), "lum combine T sync");
+
+    auto q_in_flat = materialize_flat_lookup_query_gpu(backend, query_in_view, query_D);
+    auto q_out_flat = materialize_flat_lookup_query_gpu(backend, query_out_view, query_D);
+    FrTensor S_com(query_D);
+    rp_combine_linear_kernel<<<rp_grid(query_D), 256>>>(
+        S_com.gpu_data, q_in_flat->gpu_data, q_out_flat->gpu_data,
+        unit_fr_to_fr(r_c), query_D);
+    check_rp_cuda(cudaGetLastError(), "lum combine S launch");
+    check_rp_cuda(cudaDeviceSynchronize(), "lum combine S sync");
+    q_in_flat.reset();
+    q_out_flat.reset();
+
+    auto B_vec = compute_inv_plus_beta_gpu(T_com, beta, "REC_LOOKUP_MAPPING T_com");
+    auto A_vec = compute_inv_plus_beta_gpu(S_com, beta, "REC_LOOKUP_MAPPING S_com");
+
+    const std::vector<UnitG1Affine> inv_rows =
+        unit_commit_rows_gpu(backend.ctx().G_col, *A_vec, inv_r, inv_c);
+    for (std::uint32_t r = 0; r < inv_r; ++r) {
+        backend.absorb_g1_aff96("lum.inv." + std::to_string(r), inv_rows[r]);
+    }
+
+    const UnitFr alpha = backend.challenge_one("lum.alpha");
+    const std::vector<UnitFr> u = backend.challenge("lum.u", K);
+
+    const FrTensor& m_vec = backend.witness(mult_view.tensor_id);
+    const LookupSumcheckOut sc = run_lookup_sumcheck_gpu(
+        backend, "lum.", *A_vec, S_com, *B_vec, T_com, m_vec, alpha, beta, u);
+
+    UnitByteWriter pw;
+    pw.write_u32(query_D);
+    pw.write_u32(table_N);
+    pw.write_u16(table_id);
+    pw.write_u16(0U);
+    query_in_view.serialize(pw);
+    query_out_view.serialize(pw);
+    mult_view.serialize(pw);
+    for (std::uint32_t r = 0; r < inv_r; ++r) pw.write_g1(inv_rows[r]);
+    for (std::uint32_t i = 0; i < K; ++i) {
+        for (int j = 0; j < 4; ++j) pw.write_fr(sc.rounds[i][j]);
+    }
+    pw.write_fr(sc.final_claim);
+    for (int k = 0; k < 5; ++k) pw.write_fr(sc.terminal[k]);
+
+    const UnitResolvedViewOpening res_in = unit_resolve_flat_view_opening(
+        query_in_view, backend.meta(query_in_view.tensor_id), sc.v_full, backend.batch_size());
+    const UnitResolvedViewOpening res_out = unit_resolve_flat_view_opening(
+        query_out_view, backend.meta(query_out_view.tensor_id), sc.v_full, backend.batch_size());
+    const std::vector<UnitFr> p_inv_col(
+        sc.v_full.begin(), sc.v_full.begin() + static_cast<std::ptrdiff_t>(d_inv_c));
+    const std::vector<UnitFr> p_inv_row(
+        sc.v_full.begin() + static_cast<std::ptrdiff_t>(d_inv_c), sc.v_full.end());
+    const UnitResolvedViewOpening res_m = unit_resolve_flat_view_opening(
+        mult_view, backend.meta(mult_view.tensor_id), sc.v2, backend.batch_size());
+
+    const UnitIpaProof open_in =
+        backend.prove_ipa_registered("lum.open.in", query_in_view, res_in.p_col, res_in.p_row);
+    const UnitIpaProof open_out =
+        backend.prove_ipa_registered("lum.open.out", query_out_view, res_out.p_col, res_out.p_row);
+    static const char kInlineTag[] = "inline.inv";
+    const UnitIpaProof open_inv = backend.prove_ipa_inline(
+        "lum.open.inv", reinterpret_cast<const std::uint8_t*>(kInlineTag),
+        sizeof(kInlineTag) - 1U, *A_vec, inv_r, inv_c, p_inv_col, p_inv_row);
+    const UnitIpaProof open_m =
+        backend.prove_ipa_registered("lum.open.m", mult_view, res_m.p_col, res_m.p_row);
+
+    append_ipa_bytes(pw, open_in);
+    append_ipa_bytes(pw, open_out);
+    append_ipa_bytes(pw, open_inv);
+    append_ipa_bytes(pw, open_m);
+    emit_framed_record(kRecLookupMapping, seq_idx, pw.buf, record_stream);
+}
+
+void unit_prove_rescale_record_gpu(UnitProverBackend& backend,
+                                   std::uint32_t seq_idx,
+                                   std::uint32_t M,
+                                   std::uint32_t N,
+                                   std::uint32_t scale_s,
+                                   std::uint16_t quotient_limbs,
+                                   const UnitTensorView& input_view,
+                                   const UnitTensorView& quotient_view,
+                                   const UnitTensorView& remainder_view,
+                                   const UnitTensorView& q_limbs_view,
+                                   const UnitTensorView& rem_query_view,
+                                   std::uint32_t rem_query_D,
+                                   std::uint32_t rem_mult_tid,
+                                   const UnitTensorView& ql_query_view,
+                                   std::uint32_t ql_query_D,
+                                   std::uint32_t ql_mult_tid,
+                                   std::vector<std::uint8_t>& record_stream) {
+    if (M == 0U || N == 0U || quotient_limbs != 4U ||
+        scale_s < 2U || scale_s > kUnitS1FixedPointQ || !unit_is_pow2(scale_s)) {
+        throw UnitProofError("ERR_VIEW_MISMATCH", "invalid REC_RESCALE parameters");
+    }
+    const std::uint32_t Mp = (M == 1U) ? 1U : unit_next_pow2_u32(M);
+    absorb_rec_hdr(backend, kRecRescale, seq_idx);
+
+    const auto vin48 = input_view.encode48();
+    const auto vq48 = quotient_view.encode48();
+    const auto vrem48 = remainder_view.encode48();
+    const auto vql48 = q_limbs_view.encode48();
+    UnitByteWriter mw;
+    mw.write_u32(M);
+    mw.write_u32(N);
+    mw.write_u32(scale_s);
+    mw.write_u16(quotient_limbs);
+    mw.write_bytes(vin48.data(), vin48.size());
+    mw.write_bytes(vq48.data(), vq48.size());
+    mw.write_bytes(vrem48.data(), vrem48.size());
+    mw.write_bytes(vql48.data(), vql48.size());
+    backend.absorb("rs.meta", mw.buf.data(), mw.buf.size());
+
+    UnitByteWriter pw;
+    pw.write_u32(M);
+    pw.write_u32(N);
+    pw.write_u32(scale_s);
+    pw.write_u16(quotient_limbs);
+    pw.write_u16(0U);
+    input_view.serialize(pw);
+    quotient_view.serialize(pw);
+    remainder_view.serialize(pw);
+    q_limbs_view.serialize(pw);
+
+    // Sub-body 1: rs.eq.
+    const std::vector<UnitAffineTermSpec> eq_terms = {
+        {fr_one(), input_view},
+        {fr_neg(fr_from_u64(scale_s)), quotient_view},
+        {fr_neg(fr_one()), remainder_view},
+    };
+    prove_affine_body_gpu(backend, "rs.eq.", M, N, fr_zero(), eq_terms, pw);
+
+    // Sub-body 2: rs.rem.
+    const std::int32_t rem_low = -static_cast<std::int32_t>(scale_s >> 1);
+    prove_lookup_range_body_gpu(backend, "rs.rem.", rem_query_D, scale_s, rem_low,
+                                rem_query_view, view_direct(rem_mult_tid), pw);
+
+    // Sub-body 3: rs.qrec.
+    std::vector<UnitAffineTermSpec> qrec_terms;
+    qrec_terms.reserve(1U + quotient_limbs);
+    qrec_terms.push_back({fr_one(), quotient_view});
+    const UnitFr base16 = fr_from_u64(65536ULL);
+    UnitFr pow_val = fr_one();
+    for (std::uint16_t l = 0; l < quotient_limbs; ++l) {
+        qrec_terms.push_back({fr_neg(pow_val), view_row_select(q_limbs_view.tensor_id, l, Mp)});
+        pow_val = fr_mul(pow_val, base16);
+    }
+    prove_affine_body_gpu(backend, "rs.qrec.", M, N, fr_from_u64(1ULL << 63), qrec_terms, pw);
+
+    // Sub-body 4: rs.qlimb.
+    prove_lookup_range_body_gpu(backend, "rs.qlimb.", ql_query_D, 65536U, 0,
+                                ql_query_view, view_direct(ql_mult_tid), pw);
+
+    emit_framed_record(kRecRescale, seq_idx, pw.buf, record_stream);
+}
+
+// ---- Full Single-Layer Prover Relation Sink ----
+
+void UnitProverRelationSink::on_relation(UnitTensorRegistry& reg,
+                                         const UnitScheduledRecord& srec,
+                                         std::vector<std::uint8_t>& record_stream) {
+    UnitRegistryProverAdapter adapter(reg);
+    switch (srec.record_type) {
+        case kRecMaskZero:
+            unit_prove_mask_zero_record_gpu(
+                adapter, srec.seq_idx, srec.rows, srec.cols, srec.had_out, record_stream);
+            break;
+        case kRecAffineEqual:
+            unit_prove_affine_equal_record_gpu(
+                adapter, srec.seq_idx, srec.rows, srec.cols,
+                srec.const_term, srec.affine_terms, record_stream);
+            break;
+        case kRecRopePairPerm:
+            unit_prove_rope_pair_perm_record_gpu(
+                adapter, srec.seq_idx, srec.num_tokens_heads, srec.half_hd,
+                srec.perm_in, srec.perm_paired, record_stream);
+            break;
+        case kRecHadamard:
+            unit_prove_hadamard_record_gpu(
+                adapter, srec.seq_idx, srec.rows, srec.cols,
+                srec.had_out, srec.had_left, srec.had_right, record_stream);
+            break;
+        case kRecMatmul:
+            unit_prove_matmul_record_gpu(
+                adapter, srec.seq_idx, srec.mm_m, srec.mm_k, srec.mm_n,
+                srec.mm_a, srec.mm_b, srec.mm_c, record_stream);
+            break;
+        case kRecLookupRange:
+            unit_prove_lookup_range_record_gpu(
+                adapter, srec.seq_idx, srec.lu_query_D, srec.lu_table_N,
+                srec.lu_table_low, srec.lu_query_in, srec.lu_mult, record_stream);
+            break;
+        case kRecLookupMapping:
+            unit_prove_lookup_mapping_record_gpu(
+                adapter, srec.seq_idx, srec.lu_query_D, srec.lu_table_N,
+                srec.lu_table_id, srec.lu_query_in, srec.lu_query_out,
+                srec.lu_mult, record_stream);
+            break;
+        case kRecRescale:
+            unit_prove_rescale_record_gpu(
+                adapter, srec.seq_idx, srec.rows, srec.cols,
+                srec.rs_scale_s, srec.rs_quotient_limbs,
+                srec.rs_input, srec.rs_quotient, srec.rs_remainder, srec.rs_q_limbs,
+                srec.rs_rem_query_view, srec.rs_rem_query_D, srec.rs_rem_mult_tid,
+                srec.rs_ql_query_view, srec.rs_ql_query_D, srec.rs_ql_mult_tid,
+                record_stream);
+            break;
+        default:
+            throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                                 "unsupported record_type in UnitProverRelationSink");
+    }
+    ++proved_relations;
+}
+
+}  // namespace verilora_gpu

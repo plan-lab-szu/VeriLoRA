@@ -1,0 +1,244 @@
+#ifndef VERILORA_UNIT_RELATION_PROVER_CUH
+#define VERILORA_UNIT_RELATION_PROVER_CUH
+
+#include "fr-tensor.cuh"
+#include "unit-format.hpp"
+#include "unit-ipa.hpp"
+#include "unit-layer-driver.cuh"
+#include "unit-prover-registry.cuh"
+#include "unit-schedule.hpp"
+#include "unit-transcript.hpp"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace verilora_gpu {
+
+// Minimal prover backend interface satisfied by both `UnitTensorRegistry`
+// (for full S1 proofs via append-only session transcript) and standalone
+// test fixtures (for Record-Level KAT A/B and per-record unit/tamper tests).
+class UnitProverBackend {
+   public:
+    virtual ~UnitProverBackend() = default;
+    virtual const UnitProverContext& ctx() const = 0;
+    virtual std::uint32_t batch_size() const = 0;
+    virtual const verilora_unit::UnitTensorMeta& meta(std::uint32_t tid) const = 0;
+    virtual const FrTensor& witness(std::uint32_t tid) const = 0;
+    virtual void absorb(const std::string& tag,
+                        const std::uint8_t* data,
+                        std::size_t len) = 0;
+    virtual void absorb_fr(const std::string& tag,
+                           const verilora_unit::UnitFr& value) = 0;
+    virtual void absorb_fr_vec(const std::string& tag,
+                               const std::vector<verilora_unit::UnitFr>& values) = 0;
+    virtual void absorb_g1_aff96(const std::string& tag,
+                                 const verilora_unit::UnitG1Affine& pt) = 0;
+    virtual std::vector<verilora_unit::UnitFr> challenge(const std::string& tag,
+                                                         std::size_t count) = 0;
+    virtual verilora_unit::UnitFr challenge_one(const std::string& tag) = 0;
+    virtual verilora_unit::UnitIpaProof prove_ipa_registered(
+        const std::string& prefix,
+        const verilora_unit::UnitTensorView& view,
+        const std::vector<verilora_unit::UnitFr>& p_col,
+        const std::vector<verilora_unit::UnitFr>& p_row) = 0;
+    virtual verilora_unit::UnitIpaProof prove_ipa_inline(
+        const std::string& prefix,
+        const std::uint8_t* target_bytes,
+        std::size_t target_len,
+        const FrTensor& phys_tensor,
+        uint phys_rows,
+        uint phys_cols,
+        const std::vector<verilora_unit::UnitFr>& p_col,
+        const std::vector<verilora_unit::UnitFr>& p_row) = 0;
+};
+
+// Standalone fixture backend (for KAT A/B and T1.4a per-record unit tests).
+class UnitStandaloneProverBackend : public UnitProverBackend {
+   public:
+    UnitStandaloneProverBackend(
+        const UnitProverContext& ctx,
+        std::uint32_t batch_size,
+        const std::array<std::uint8_t, 32>& statement_sha256);
+
+    // Register a pre-committed tensor directly (e.g., statement boundary) without
+    // emitting a REC_COMMIT_TENSOR frame. Returns the TensorDecl with G1 commitments.
+    verilora_unit::UnitTensorDecl register_initial_phys(
+        const verilora_unit::UnitTensorMeta& meta,
+        std::unique_ptr<FrTensor> phys_tensor);
+
+    // Commit and emit a REC_COMMIT_TENSOR (0x01) frame into `record_stream`.
+    verilora_unit::UnitTensorDecl emit_commit_tensor(
+        std::uint32_t seq_idx,
+        const verilora_unit::UnitTensorMeta& meta,
+        std::unique_ptr<FrTensor> phys_tensor,
+        std::vector<std::uint8_t>& record_stream);
+
+    const verilora_unit::UnitTranscript& transcript() const noexcept { return fs_; }
+
+    // Absorb ("summary.record_count", u32_le(record_count)) for standalone streams.
+    void absorb_summary_record_count(std::uint32_t record_count);
+
+    const UnitProverContext& ctx() const override { return ctx_; }
+    std::uint32_t batch_size() const override { return batch_size_; }
+    const verilora_unit::UnitTensorMeta& meta(std::uint32_t tid) const override;
+    const FrTensor& witness(std::uint32_t tid) const override;
+    void absorb(const std::string& tag,
+                const std::uint8_t* data,
+                std::size_t len) override;
+    void absorb_fr(const std::string& tag,
+                   const verilora_unit::UnitFr& value) override;
+    void absorb_fr_vec(const std::string& tag,
+                       const std::vector<verilora_unit::UnitFr>& values) override;
+    void absorb_g1_aff96(const std::string& tag,
+                         const verilora_unit::UnitG1Affine& pt) override;
+    std::vector<verilora_unit::UnitFr> challenge(const std::string& tag,
+                                                 std::size_t count) override;
+    verilora_unit::UnitFr challenge_one(const std::string& tag) override;
+    verilora_unit::UnitIpaProof prove_ipa_registered(
+        const std::string& prefix,
+        const verilora_unit::UnitTensorView& view,
+        const std::vector<verilora_unit::UnitFr>& p_col,
+        const std::vector<verilora_unit::UnitFr>& p_row) override;
+    verilora_unit::UnitIpaProof prove_ipa_inline(
+        const std::string& prefix,
+        const std::uint8_t* target_bytes,
+        std::size_t target_len,
+        const FrTensor& phys_tensor,
+        uint phys_rows,
+        uint phys_cols,
+        const std::vector<verilora_unit::UnitFr>& p_col,
+        const std::vector<verilora_unit::UnitFr>& p_row) override;
+
+   private:
+    struct Slot {
+        verilora_unit::UnitTensorDecl decl{};
+        std::unique_ptr<FrTensor> witness;
+        bool present = false;
+    };
+    const UnitProverContext& ctx_;
+    std::uint32_t batch_size_ = 1;
+    verilora_unit::UnitTranscript fs_;
+    std::vector<Slot> slots_;
+};
+
+// Emit typed VLUNIT v1.0 RecordFrames (0x02..0x0A, 0x0C) on GPU, matching
+// docs/UNIT_PROOF_FORMAT.md Sections 6.3 and 7.3 byte-for-byte.
+void unit_prove_opening_record_gpu(
+    UnitProverBackend& backend,
+    std::uint32_t seq_idx,
+    const verilora_unit::UnitTensorView& view,
+    std::vector<std::uint8_t>& record_stream);
+
+void unit_prove_affine_equal_record_gpu(
+    UnitProverBackend& backend,
+    std::uint32_t seq_idx,
+    std::uint32_t logical_rows,
+    std::uint32_t logical_cols,
+    const verilora_unit::UnitFr& const_term,
+    const std::vector<verilora_unit::UnitAffineTermSpec>& terms,
+    std::vector<std::uint8_t>& record_stream);
+
+void unit_prove_transpose_record_gpu(
+    UnitProverBackend& backend,
+    std::uint32_t seq_idx,
+    std::uint32_t rows,
+    std::uint32_t cols,
+    const verilora_unit::UnitTensorView& a_view,
+    const verilora_unit::UnitTensorView& b_view,
+    std::vector<std::uint8_t>& record_stream);
+
+void unit_prove_rope_pair_perm_record_gpu(
+    UnitProverBackend& backend,
+    std::uint32_t seq_idx,
+    std::uint32_t num_tokens_heads,
+    std::uint32_t half_hd,
+    const verilora_unit::UnitTensorView& in_view,
+    const verilora_unit::UnitTensorView& paired_view,
+    std::vector<std::uint8_t>& record_stream);
+
+void unit_prove_hadamard_record_gpu(
+    UnitProverBackend& backend,
+    std::uint32_t seq_idx,
+    std::uint32_t logical_rows,
+    std::uint32_t logical_cols,
+    const verilora_unit::UnitTensorView& out_view,
+    const verilora_unit::UnitTensorView& left_view,
+    const verilora_unit::UnitTensorView& right_view,
+    std::vector<std::uint8_t>& record_stream);
+
+void unit_prove_mask_zero_record_gpu(
+    UnitProverBackend& backend,
+    std::uint32_t seq_idx,
+    std::uint32_t logical_rows,
+    std::uint32_t logical_cols,
+    const verilora_unit::UnitTensorView& target_view,
+    std::vector<std::uint8_t>& record_stream);
+
+void unit_prove_matmul_record_gpu(
+    UnitProverBackend& backend,
+    std::uint32_t seq_idx,
+    std::uint32_t m,
+    std::uint32_t k,
+    std::uint32_t n,
+    const verilora_unit::UnitTensorView& a_view,
+    const verilora_unit::UnitTensorView& b_view,
+    const verilora_unit::UnitTensorView& c_view,
+    std::vector<std::uint8_t>& record_stream);
+
+void unit_prove_lookup_range_record_gpu(
+    UnitProverBackend& backend,
+    std::uint32_t seq_idx,
+    std::uint32_t query_D,
+    std::uint32_t table_N,
+    std::int32_t table_low,
+    const verilora_unit::UnitTensorView& query_view,
+    const verilora_unit::UnitTensorView& mult_view,
+    std::vector<std::uint8_t>& record_stream);
+
+void unit_prove_lookup_mapping_record_gpu(
+    UnitProverBackend& backend,
+    std::uint32_t seq_idx,
+    std::uint32_t query_D,
+    std::uint32_t table_N,
+    std::uint16_t table_id,
+    const verilora_unit::UnitTensorView& query_in_view,
+    const verilora_unit::UnitTensorView& query_out_view,
+    const verilora_unit::UnitTensorView& mult_view,
+    std::vector<std::uint8_t>& record_stream);
+
+void unit_prove_rescale_record_gpu(
+    UnitProverBackend& backend,
+    std::uint32_t seq_idx,
+    std::uint32_t logical_rows,
+    std::uint32_t logical_cols,
+    std::uint32_t scale_s,
+    std::uint16_t quotient_limbs,
+    const verilora_unit::UnitTensorView& input_view,
+    const verilora_unit::UnitTensorView& quotient_view,
+    const verilora_unit::UnitTensorView& remainder_view,
+    const verilora_unit::UnitTensorView& q_limbs_view,
+    const verilora_unit::UnitTensorView& rem_query_view,
+    std::uint32_t rem_query_D,
+    std::uint32_t rem_mult_tid,
+    const verilora_unit::UnitTensorView& ql_query_view,
+    std::uint32_t ql_query_D,
+    std::uint32_t ql_mult_tid,
+    std::vector<std::uint8_t>& record_stream);
+
+// Full single-layer UnitRelationSink implementation (T1.4a / T1.4b) that emits
+// exact frozen VLUNIT v1.0 relation proofs directly from `UnitTensorRegistry`'s
+// append-only session transcript into `record_stream`.
+class UnitProverRelationSink : public UnitRelationSink {
+   public:
+    std::uint32_t proved_relations = 0;
+    void on_relation(UnitTensorRegistry& reg,
+                     const verilora_unit::UnitScheduledRecord& srec,
+                     std::vector<std::uint8_t>& record_stream) override;
+};
+
+}  // namespace verilora_gpu
+
+#endif

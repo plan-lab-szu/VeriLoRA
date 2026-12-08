@@ -1,6 +1,11 @@
 #include "unit-ipa.hpp"
+#include "sha256.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <exception>
+#include <system_error>
+#include <thread>
 
 namespace verilora_unit {
 namespace {
@@ -33,6 +38,106 @@ void validate_ipa_bit_dims(std::size_t col_bits, std::size_t row_bits) {
         col_bits + row_bits > kUnitMaxTotalBits) {
         throw UnitProofError("ERR_BOUNDS", "IPA dimension exceeds VLUNIT v1.0 bounds");
     }
+}
+
+struct IpaReplayResult {
+    UnitFr w{};
+    std::vector<UnitFr> xs;
+    std::vector<UnitFr> xinvs;
+};
+
+IpaReplayResult validate_and_replay_ipa(UnitTranscript& fs,
+                                        const std::string& prefix,
+                                        const std::uint8_t* target_bytes,
+                                        std::size_t target_len,
+                                        const std::vector<UnitG1Affine>& C_rows,
+                                        const std::vector<UnitFr>& p_col,
+                                        const std::vector<UnitFr>& p_row,
+                                        const UnitIpaProof& proof,
+                                        bool check_row_points) {
+    const std::size_t d = p_col.size();
+    validate_ipa_bit_dims(d, p_row.size());
+    const std::size_t R = static_cast<std::size_t>(1) << p_row.size();
+    if (C_rows.size() != R || proof.L.size() != d || proof.R.size() != d) {
+        throw UnitProofError("ERR_RECORD_FRAMING", "IPA proof or commitment shape mismatch");
+    }
+    if (!fr_is_canonical(proof.claim) || !fr_is_canonical(proof.a_final)) {
+        throw UnitProofError("ERR_NONCANONICAL_FR", "non-canonical IPA scalar");
+    }
+    for (const UnitFr& c : p_col) {
+        if (!fr_is_canonical(c)) {
+            throw UnitProofError("ERR_NONCANONICAL_FR", "non-canonical p_col coordinate");
+        }
+    }
+    for (const UnitFr& c : p_row) {
+        if (!fr_is_canonical(c)) {
+            throw UnitProofError("ERR_NONCANONICAL_FR", "non-canonical p_row coordinate");
+        }
+    }
+    if (check_row_points) {
+        for (const UnitG1Affine& row_c : C_rows) g1_validate_or_throw(row_c);
+    }
+    for (std::size_t k = 0; k < d; ++k) {
+        g1_validate_or_throw(proof.L[k]);
+        g1_validate_or_throw(proof.R[k]);
+    }
+
+    fs.absorb(prefix + ".target", target_bytes, target_len);
+    fs.absorb_fr_vec(prefix + ".u_col", p_col);
+    fs.absorb_fr_vec(prefix + ".u_row", p_row);
+    fs.absorb_fr(prefix + ".claim", proof.claim);
+    const UnitFr w = fs.challenge_one(prefix + ".ipa.w");
+    if (fr_is_zero(w)) {
+        throw UnitProofError("ERR_DEGENERATE_CHALLENGE", "IPA challenge w is zero");
+    }
+
+    IpaReplayResult out{};
+    out.w = w;
+    out.xs.resize(d);
+    out.xinvs.resize(d);
+    for (std::size_t k = 0; k < d; ++k) {
+        fs.absorb_g1_pair_aff96(prefix + ".ipa.LR." + std::to_string(k),
+                                proof.L[k], proof.R[k]);
+        out.xs[k] = fs.challenge_one(prefix + ".ipa.x." + std::to_string(k));
+        if (fr_is_zero(out.xs[k])) {
+            throw UnitProofError("ERR_DEGENERATE_CHALLENGE",
+                                 "IPA challenge x[" + std::to_string(k) + "] is zero");
+        }
+        out.xinvs[k] = fr_inv(out.xs[k]);
+    }
+    fs.absorb_fr(prefix + ".ipa.a", proof.a_final);
+    return out;
+}
+
+UnitFr compute_ipa_b_final(const std::vector<UnitFr>& p_col,
+                           const std::vector<UnitFr>& xs,
+                           const std::vector<UnitFr>& xinvs) {
+    const std::size_t d = p_col.size();
+    const UnitFr one = fr_one();
+    UnitFr b_final = one;
+    for (std::size_t k = 0; k < d; ++k) {
+        const UnitFr u_bit = p_col[d - 1 - k];
+        const UnitFr term = fr_add(
+            fr_mul(xinvs[k], fr_sub(one, u_bit)),
+            fr_mul(xs[k], u_bit));
+        b_final = fr_mul(b_final, term);
+    }
+    return b_final;
+}
+
+std::vector<UnitFr> compute_ipa_s_weights(const std::vector<UnitFr>& xs,
+                                          const std::vector<UnitFr>& xinvs) {
+    const std::size_t d = xs.size();
+    std::vector<UnitFr> s_weights(1, fr_one());
+    for (std::size_t k = 0; k < d; ++k) {
+        std::vector<UnitFr> next(s_weights.size() * 2);
+        for (std::size_t i = 0; i < s_weights.size(); ++i) {
+            next[2 * i] = fr_mul(s_weights[i], xinvs[k]);
+            next[2 * i + 1] = fr_mul(s_weights[i], xs[k]);
+        }
+        s_weights.swap(next);
+    }
+    return s_weights;
 }
 
 }  // namespace
@@ -307,79 +412,18 @@ void unit_ipa_verify(UnitTranscript& fs,
     validate_ipa_bit_dims(d, p_row.size());
     const std::size_t W = static_cast<std::size_t>(1) << d;
     const std::size_t R = static_cast<std::size_t>(1) << p_row.size();
-    if (C_rows.size() != R || G_col.size() < W ||
-        proof.L.size() != d || proof.R.size() != d) {
-        throw UnitProofError("ERR_RECORD_FRAMING", "IPA proof or commitment shape mismatch");
-    }
-
-    // Validate all field scalars and group points at the verifier boundary.
-    if (!fr_is_canonical(proof.claim) || !fr_is_canonical(proof.a_final)) {
-        throw UnitProofError("ERR_NONCANONICAL_FR", "non-canonical IPA scalar");
-    }
-    for (const UnitFr& c : p_col) {
-        if (!fr_is_canonical(c)) {
-            throw UnitProofError("ERR_NONCANONICAL_FR", "non-canonical p_col coordinate");
-        }
-    }
-    for (const UnitFr& c : p_row) {
-        if (!fr_is_canonical(c)) {
-            throw UnitProofError("ERR_NONCANONICAL_FR", "non-canonical p_row coordinate");
-        }
+    if (G_col.size() < W) {
+        throw UnitProofError("ERR_RECORD_FRAMING", "IPA generator vector too short");
     }
     g1_validate_or_throw(U_ipa);
     if (U_ipa.infinity) {
         throw UnitProofError("ERR_POINT_NOT_IN_SUBGROUP", "U_ipa cannot be infinity");
     }
-    for (const UnitG1Affine& row_c : C_rows) g1_validate_or_throw(row_c);
-    for (std::size_t k = 0; k < d; ++k) {
-        g1_validate_or_throw(proof.L[k]);
-        g1_validate_or_throw(proof.R[k]);
-    }
 
-    // Transcript replay per VLUNIT v1.0 Section 7.3.
-    fs.absorb(prefix + ".target", target_bytes, target_len);
-    fs.absorb_fr_vec(prefix + ".u_col", p_col);
-    fs.absorb_fr_vec(prefix + ".u_row", p_row);
-    fs.absorb_fr(prefix + ".claim", proof.claim);
-    const UnitFr w = fs.challenge_one(prefix + ".ipa.w");
-    if (fr_is_zero(w)) {
-        throw UnitProofError("ERR_DEGENERATE_CHALLENGE", "IPA challenge w is zero");
-    }
-
-    std::vector<UnitFr> xs(d), xinvs(d);
-    for (std::size_t k = 0; k < d; ++k) {
-        fs.absorb_g1_pair_aff96(prefix + ".ipa.LR." + std::to_string(k),
-                                proof.L[k], proof.R[k]);
-        xs[k] = fs.challenge_one(prefix + ".ipa.x." + std::to_string(k));
-        if (fr_is_zero(xs[k])) {
-            throw UnitProofError("ERR_DEGENERATE_CHALLENGE",
-                                 "IPA challenge x[" + std::to_string(k) + "] is zero");
-        }
-        xinvs[k] = fr_inv(xs[k]);
-    }
-    fs.absorb_fr(prefix + ".ipa.a", proof.a_final);
-
-    // Compute b_final in O(d) field operations (Section 6.2 Step 5).
-    const UnitFr one = fr_one();
-    UnitFr b_final = one;
-    for (std::size_t k = 0; k < d; ++k) {
-        const UnitFr u_bit = p_col[d - 1 - k];
-        const UnitFr term = fr_add(
-            fr_mul(xinvs[k], fr_sub(one, u_bit)),
-            fr_mul(xs[k], u_bit));
-        b_final = fr_mul(b_final, term);
-    }
-
-    // Compute generator folding weights s[0..W-1] in O(W) field operations (MSB-first).
-    std::vector<UnitFr> s_weights(1, one);
-    for (std::size_t k = 0; k < d; ++k) {
-        std::vector<UnitFr> next(s_weights.size() * 2);
-        for (std::size_t i = 0; i < s_weights.size(); ++i) {
-            next[2 * i] = fr_mul(s_weights[i], xinvs[k]);
-            next[2 * i + 1] = fr_mul(s_weights[i], xs[k]);
-        }
-        s_weights.swap(next);
-    }
+    const IpaReplayResult replay = validate_and_replay_ipa(
+        fs, prefix, target_bytes, target_len, C_rows, p_col, p_row, proof, true);
+    const UnitFr b_final = compute_ipa_b_final(p_col, replay.xs, replay.xinvs);
+    const std::vector<UnitFr> s_weights = compute_ipa_s_weights(replay.xs, replay.xinvs);
 
     // Single combined MSM check:
     // sum(eq(p_row, i) * C_rows[i]) + sum(x_k^2 * L_k + x_k^{-2} * R_k)
@@ -389,6 +433,7 @@ void unit_ipa_verify(UnitTranscript& fs,
     msm_pts.reserve(R + 2 * d + W + 1);
     msm_scalars.reserve(R + 2 * d + W + 1);
 
+    const UnitFr one = fr_one();
     if (R == 1) {
         msm_pts.push_back(C_rows[0]);
         msm_scalars.push_back(one);
@@ -401,16 +446,17 @@ void unit_ipa_verify(UnitTranscript& fs,
     }
     for (std::size_t k = 0; k < d; ++k) {
         msm_pts.push_back(proof.L[k]);
-        msm_scalars.push_back(fr_sqr(xs[k]));
+        msm_scalars.push_back(fr_sqr(replay.xs[k]));
         msm_pts.push_back(proof.R[k]);
-        msm_scalars.push_back(fr_sqr(xinvs[k]));
+        msm_scalars.push_back(fr_sqr(replay.xinvs[k]));
     }
     const UnitFr neg_a = fr_neg(proof.a_final);
     for (std::size_t j = 0; j < W; ++j) {
         msm_pts.push_back(G_col[j]);
         msm_scalars.push_back(fr_mul(neg_a, s_weights[j]));
     }
-    const UnitFr u_coeff = fr_mul(w, fr_sub(proof.claim, fr_mul(proof.a_final, b_final)));
+    const UnitFr u_coeff =
+        fr_mul(replay.w, fr_sub(proof.claim, fr_mul(proof.a_final, b_final)));
     msm_pts.push_back(U_ipa);
     msm_scalars.push_back(u_coeff);
 
@@ -438,6 +484,271 @@ void unit_ipa_verify_suite(std::uint16_t generator_suite_id,
         derive_safe_generator(generator_suite_id, "hyrax-ipa-u", 0);
     unit_ipa_verify(fs, prefix, target_bytes, target_len,
                     C_rows, p_col, p_row, proof, G_col, U_ipa);
+}
+
+void UnitIpaBatchVerifier::enqueue(UnitTranscript& fs,
+                                   const std::string& prefix,
+                                   const std::uint8_t* target_bytes,
+                                   std::size_t target_len,
+                                   bool is_inline,
+                                   std::uint32_t commit_id,
+                                   const std::vector<UnitG1Affine>& C_rows,
+                                   const std::vector<UnitFr>& p_col,
+                                   const std::vector<UnitFr>& p_row,
+                                   const UnitIpaProof& proof) {
+    // Points in C_rows were already validated upon statement/commit/inline deserialization,
+    // while proof.L/R, scalars, and transcript replay are validated eagerly right here.
+    IpaReplayResult replay = validate_and_replay_ipa(
+        fs, prefix, target_bytes, target_len, C_rows, p_col, p_row, proof, false);
+    UnitDeferredIpaCheck item{};
+    item.is_inline = is_inline;
+    item.commit_id = commit_id;
+    item.p_col = p_col;
+    item.p_row = p_row;
+    item.w = replay.w;
+    item.xs = std::move(replay.xs);
+    item.xinvs = std::move(replay.xinvs);
+    item.claim = proof.claim;
+    item.a_final = proof.a_final;
+    item.L = proof.L;
+    item.R = proof.R;
+    checks_.push_back(std::move(item));
+}
+
+void UnitIpaBatchVerifier::verify_all(
+    const std::array<std::uint8_t, 32>& statement_sha256,
+    const std::array<std::uint8_t, 32>& proof_sha256,
+    const std::array<std::uint8_t, 32>& final_transcript_digest,
+    const std::vector<std::vector<UnitG1Affine>>& registered_rows,
+    const std::vector<std::vector<UnitG1Affine>>& inline_rows,
+    const std::vector<UnitG1Affine>& G_col,
+    const UnitG1Affine& U_ipa,
+    bool trust_prevalidated_commits) const {
+    if (checks_.empty()) return;
+    g1_validate_or_throw(U_ipa);
+    if (U_ipa.infinity) {
+        throw UnitProofError("ERR_POINT_NOT_IN_SUBGROUP", "U_ipa cannot be infinity");
+    }
+
+    // Derive post-proof batching seed bound to the entire fixed statement, proof,
+    // and final Fiat-Shamir transcript digest.
+    static const char kDomain[] = "VeriLoRA-UnitVerify-BatchIPA-v1|";
+    std::vector<std::uint8_t> seed_in;
+    seed_in.reserve((sizeof(kDomain) - 1U) + 96U);
+    seed_in.insert(seed_in.end(), kDomain, kDomain + (sizeof(kDomain) - 1U));
+    seed_in.insert(seed_in.end(), statement_sha256.begin(), statement_sha256.end());
+    seed_in.insert(seed_in.end(), proof_sha256.begin(), proof_sha256.end());
+    seed_in.insert(seed_in.end(), final_transcript_digest.begin(),
+                   final_transcript_digest.end());
+    const std::array<std::uint8_t, 32> batch_seed = verilora_sha256::hash(
+        std::string(reinterpret_cast<const char*>(seed_in.data()), seed_in.size()));
+
+    std::size_t max_W = 0;
+    std::size_t total_lr_pts = 0;
+    for (const UnitDeferredIpaCheck& chk : checks_) {
+        const std::size_t d = chk.p_col.size();
+        const std::size_t W = static_cast<std::size_t>(1) << d;
+        if (W > max_W) max_W = W;
+        total_lr_pts += 2U * d;
+        const auto& rows_table = chk.is_inline ? inline_rows : registered_rows;
+        if (chk.commit_id >= rows_table.size()) {
+            throw UnitProofError("ERR_BOUNDS", "batched IPA commit_id out of range");
+        }
+        const auto& rows_vec = rows_table[chk.commit_id];
+        const std::size_t R = static_cast<std::size_t>(1) << chk.p_row.size();
+        if (rows_vec.size() != R) {
+            throw UnitProofError("ERR_RECORD_FRAMING",
+                                 "batched IPA row commitment count mismatch");
+        }
+    }
+    if (G_col.size() < max_W) {
+        throw UnitProofError("ERR_BOUNDS", "batched IPA G_col vector too short");
+    }
+
+    // Derive independent 255-bit randomizing scalar rho[t] for each opening t.
+    const std::size_t M = checks_.size();
+    std::vector<UnitFr> rhos(M);
+    for (std::size_t t = 0; t < M; ++t) {
+        std::uint8_t msg[37];
+        std::memcpy(msg, batch_seed.data(), 32);
+        const std::uint32_t t32 = static_cast<std::uint32_t>(t);
+        msg[32] = static_cast<std::uint8_t>(t32 & 0xFFU);
+        msg[33] = static_cast<std::uint8_t>((t32 >> 8) & 0xFFU);
+        msg[34] = static_cast<std::uint8_t>((t32 >> 16) & 0xFFU);
+        msg[35] = static_cast<std::uint8_t>((t32 >> 24) & 0xFFU);
+        msg[36] = 0x00U;
+        const auto h0 = verilora_sha256::hash(
+            std::string(reinterpret_cast<const char*>(msg), sizeof(msg)));
+        msg[36] = 0x01U;
+        const auto h1 = verilora_sha256::hash(
+            std::string(reinterpret_cast<const char*>(msg), sizeof(msg)));
+        std::uint8_t wide[64];
+        std::memcpy(wide, h0.data(), 32);
+        std::memcpy(wide + 32, h1.data(), 32);
+        rhos[t] = fr_from_wide_be64(wide);
+        if (fr_is_zero(rhos[t])) {
+            throw UnitProofError("ERR_DEGENERATE_CHALLENGE",
+                                 "batched IPA randomizer rho is zero");
+        }
+    }
+
+    // Accumulate G_col coefficients and U_ipa coefficient across threads (pure Fr ops).
+    const unsigned hw = std::thread::hardware_concurrency();
+    const std::size_t max_threads = hw == 0 ? 1 : std::min<std::size_t>(hw, 16);
+    const std::size_t threads =
+        (M < 32) ? 1 : std::max<std::size_t>(1, std::min(max_threads, M / 16));
+
+    std::vector<std::vector<UnitFr>> g_acc_tl(threads, std::vector<UnitFr>(max_W, fr_zero()));
+    std::vector<UnitFr> u_acc_tl(threads, fr_zero());
+    std::vector<std::exception_ptr> errors(threads);
+    {
+        struct BatchPool {
+            std::vector<std::thread> ths;
+            ~BatchPool() noexcept {
+                for (std::thread& th : ths) {
+                    if (th.joinable()) th.join();
+                }
+            }
+        } pool;
+        pool.ths.reserve(threads);
+        for (std::size_t th = 0; th < threads; ++th) {
+            const std::size_t begin = (M * th) / threads;
+            const std::size_t end = (M * (th + 1)) / threads;
+            auto task = [&, th, begin, end]() {
+                try {
+                    std::vector<UnitFr>& g_loc = g_acc_tl[th];
+                    UnitFr u_loc = fr_zero();
+                    for (std::size_t t = begin; t < end; ++t) {
+                        const UnitDeferredIpaCheck& chk = checks_[t];
+                        const UnitFr rho = rhos[t];
+                        const UnitFr b_final =
+                            compute_ipa_b_final(chk.p_col, chk.xs, chk.xinvs);
+                        const UnitFr u_term = fr_mul(
+                            rho,
+                            fr_mul(chk.w, fr_sub(chk.claim, fr_mul(chk.a_final, b_final))));
+                        u_loc = fr_add(u_loc, u_term);
+
+                        const UnitFr neg_rho_a = fr_neg(fr_mul(rho, chk.a_final));
+                        const std::vector<UnitFr> s_w =
+                            compute_ipa_s_weights(chk.xs, chk.xinvs);
+                        for (std::size_t j = 0; j < s_w.size(); ++j) {
+                            g_loc[j] = fr_add(g_loc[j], fr_mul(neg_rho_a, s_w[j]));
+                        }
+                    }
+                    u_acc_tl[th] = u_loc;
+                } catch (...) {
+                    errors[th] = std::current_exception();
+                }
+            };
+            if (threads == 1) {
+                task();
+            } else {
+                try {
+                    pool.ths.emplace_back(task);
+                } catch (const std::system_error&) {
+                    task();
+                }
+            }
+        }
+    }
+    for (std::exception_ptr& err : errors) {
+        if (err) std::rethrow_exception(err);
+    }
+
+    std::vector<UnitFr> g_acc(max_W, fr_zero());
+    UnitFr u_acc = fr_zero();
+    for (std::size_t th = 0; th < threads; ++th) {
+        u_acc = fr_add(u_acc, u_acc_tl[th]);
+        for (std::size_t j = 0; j < max_W; ++j) {
+            g_acc[j] = fr_add(g_acc[j], g_acc_tl[th][j]);
+        }
+    }
+
+    // Accumulate row commitment scalars per (registered tid, row) and (inline id, row)
+    // so repeated openings of the same tensor share ONE point entry in the final MSM.
+    std::vector<std::vector<UnitFr>> reg_row_acc(registered_rows.size());
+    std::vector<std::vector<UnitFr>> inl_row_acc(inline_rows.size());
+    for (std::size_t t = 0; t < M; ++t) {
+        const UnitDeferredIpaCheck& chk = checks_[t];
+        const UnitFr rho = rhos[t];
+        std::vector<UnitFr>& dst = chk.is_inline
+                                       ? inl_row_acc[chk.commit_id]
+                                       : reg_row_acc[chk.commit_id];
+        const std::size_t R = static_cast<std::size_t>(1) << chk.p_row.size();
+        if (dst.empty()) dst.assign(R, fr_zero());
+        if (R == 1) {
+            dst[0] = fr_add(dst[0], rho);
+        } else {
+            const std::vector<UnitFr> w_row = unit_mle_weights(chk.p_row);
+            for (std::size_t r = 0; r < R; ++r) {
+                dst[r] = fr_add(dst[r], fr_mul(rho, w_row[r]));
+            }
+        }
+    }
+
+    // Assemble one combined multi-scalar multiplication over all non-zero terms.
+    std::vector<UnitG1Affine> msm_pts;
+    std::vector<UnitFr> msm_scalars;
+    msm_pts.reserve(max_W + 1U + total_lr_pts);
+    msm_scalars.reserve(max_W + 1U + total_lr_pts);
+
+    for (std::size_t j = 0; j < max_W; ++j) {
+        if (!fr_is_zero(g_acc[j]) && !G_col[j].infinity) {
+            msm_pts.push_back(G_col[j]);
+            msm_scalars.push_back(g_acc[j]);
+        }
+    }
+    if (!fr_is_zero(u_acc)) {
+        msm_pts.push_back(U_ipa);
+        msm_scalars.push_back(u_acc);
+    }
+    for (std::size_t tid = 0; tid < reg_row_acc.size(); ++tid) {
+        const auto& acc = reg_row_acc[tid];
+        if (acc.empty()) continue;
+        const auto& pts = registered_rows[tid];
+        for (std::size_t r = 0; r < acc.size(); ++r) {
+            if (!trust_prevalidated_commits) g1_validate_or_throw(pts[r]);
+            if (!fr_is_zero(acc[r]) && !pts[r].infinity) {
+                msm_pts.push_back(pts[r]);
+                msm_scalars.push_back(acc[r]);
+            }
+        }
+    }
+    for (std::size_t id = 0; id < inl_row_acc.size(); ++id) {
+        const auto& acc = inl_row_acc[id];
+        if (acc.empty()) continue;
+        const auto& pts = inline_rows[id];
+        for (std::size_t r = 0; r < acc.size(); ++r) {
+            if (!trust_prevalidated_commits) g1_validate_or_throw(pts[r]);
+            if (!fr_is_zero(acc[r]) && !pts[r].infinity) {
+                msm_pts.push_back(pts[r]);
+                msm_scalars.push_back(acc[r]);
+            }
+        }
+    }
+    for (std::size_t t = 0; t < M; ++t) {
+        const UnitDeferredIpaCheck& chk = checks_[t];
+        const UnitFr rho = rhos[t];
+        const std::size_t d = chk.L.size();
+        for (std::size_t k = 0; k < d; ++k) {
+            const UnitFr cL = fr_mul(rho, fr_sqr(chk.xs[k]));
+            const UnitFr cR = fr_mul(rho, fr_sqr(chk.xinvs[k]));
+            if (!fr_is_zero(cL) && !chk.L[k].infinity) {
+                msm_pts.push_back(chk.L[k]);
+                msm_scalars.push_back(cL);
+            }
+            if (!fr_is_zero(cR) && !chk.R[k].infinity) {
+                msm_pts.push_back(chk.R[k]);
+                msm_scalars.push_back(cR);
+            }
+        }
+    }
+
+    const UnitG1Affine residual = g1_msm(msm_pts, msm_scalars);
+    if (!residual.infinity) {
+        throw UnitProofError("ERR_OPENING_REJECTED",
+                             "Batched Bulletproofs/Hyrax IPA group verification failed");
+    }
 }
 
 }  // namespace verilora_unit

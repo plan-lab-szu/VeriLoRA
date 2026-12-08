@@ -4,6 +4,7 @@
 #include "unit-bls12-381.hpp"
 #include "unit-transcript.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -107,6 +108,67 @@ void unit_ipa_verify_suite(std::uint16_t generator_suite_id,
                            const std::vector<UnitFr>& p_col,
                            const std::vector<UnitFr>& p_row,
                            const UnitIpaProof& proof);
+
+// Post-proof randomized batched IPA verifier (pure CPU, zero GPU kernels).
+// Every opening's scalars, curve points, and §7.3 transcript absorptions &
+// non-zero challenge checks are validated EAGERLY on enqueue(); the final G1
+// MSM equations across all queued openings are then verified as one random
+// linear combination whose 255-bit weights are derived from SHA-256 over the
+// fixed (statement_sha256 || proof_sha256 || final_transcript_digest).
+struct UnitDeferredIpaCheck {
+    bool is_inline = false;
+    std::uint32_t commit_id = 0;  // tensor_id if !is_inline; inline_idx if is_inline
+    std::vector<UnitFr> p_col;
+    std::vector<UnitFr> p_row;
+    UnitFr w{};
+    std::vector<UnitFr> xs;
+    std::vector<UnitFr> xinvs;
+    UnitFr claim{};
+    UnitFr a_final{};
+    std::vector<UnitG1Affine> L;
+    std::vector<UnitG1Affine> R;
+};
+
+class UnitIpaBatchVerifier {
+   public:
+    // Validate all points/scalars, replay the exact §7.3 transcript steps, and
+    // queue this opening for batched final MSM verification.
+    void enqueue(UnitTranscript& fs,
+                 const std::string& prefix,
+                 const std::uint8_t* target_bytes,
+                 std::size_t target_len,
+                 bool is_inline,
+                 std::uint32_t commit_id,
+                 const std::vector<UnitG1Affine>& C_rows,
+                 const std::vector<UnitFr>& p_col,
+                 const std::vector<UnitFr>& p_row,
+                 const UnitIpaProof& proof);
+
+    std::size_t size() const noexcept { return checks_.size(); }
+    void clear() noexcept { checks_.clear(); }
+
+    // Verify all queued IPA equations via one post-proof randomized combined MSM.
+    // `registered_rows[tid]` holds row commitments for tensor `tid`;
+    // `inline_rows[idx]` holds inline lookup inverse row commitments.
+    // Caller MUST pass verifier-derived suite-1 `G_col` and `U_ipa`.
+    // When `trust_prevalidated_commits` is false (default), every referenced
+    // commitment point in `registered_rows`/`inline_rows` is validated via
+    // `g1_validate_or_throw` before entering the MSM; callers that already
+    // deserialized all rows through `UnitTensorDecl::deserialize` /
+    // `UnitByteReader::read_g1_batch` may pass `true` to skip redundant checks.
+    void verify_all(
+        const std::array<std::uint8_t, 32>& statement_sha256,
+        const std::array<std::uint8_t, 32>& proof_sha256,
+        const std::array<std::uint8_t, 32>& final_transcript_digest,
+        const std::vector<std::vector<UnitG1Affine>>& registered_rows,
+        const std::vector<std::vector<UnitG1Affine>>& inline_rows,
+        const std::vector<UnitG1Affine>& G_col,
+        const UnitG1Affine& U_ipa,
+        bool trust_prevalidated_commits = false) const;
+
+   private:
+    std::vector<UnitDeferredIpaCheck> checks_;
+};
 
 }  // namespace verilora_unit
 
