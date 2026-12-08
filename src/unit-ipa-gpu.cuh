@@ -14,6 +14,8 @@ namespace verilora_gpu {
 
 // Commit `rows x cols` tensor on GPU using `G_col[0..cols-1]` and return
 // validated canonical affine row commitments for VLUNIT v1.0 wire serialization.
+// Precondition: `G_col[0..cols-1]` MUST lie in the prime-order BLS12-381 G1
+// subgroup ([r]P == O), e.g., as produced by `derive_safe_generators_gpu(1, ...)`.
 std::vector<verilora_unit::UnitG1Affine> unit_commit_rows_gpu(
     const G1TensorJacobian& G_col,
     const FrTensor& tensor,

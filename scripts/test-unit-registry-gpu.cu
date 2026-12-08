@@ -1,6 +1,7 @@
 #include "safe-generators.cuh"
 #include "unit-format.hpp"
 #include "unit-ipa-gpu.cuh"
+#include "unit-layer-driver.cuh"
 #include "unit-prover-registry.cuh"
 #include "unit-schedule.hpp"
 
@@ -48,46 +49,32 @@ FrTensor make_deterministic_tensor(uint count, int seed_offset) {
     return FrTensor(count, vals.data());
 }
 
-struct RegistryRunResult {
-    std::vector<std::uint8_t> statement_bytes;
-    std::array<std::uint8_t, 32> statement_sha256{};
-    std::vector<std::uint8_t> record_stream;
-    std::string transcript_digest;
-    double commit_seconds = 0.0;
-};
-
-RegistryRunResult run_boundary_and_intermediate_commit(
-    const UnitProverContext& ctx,
-    const std::vector<UnitG1Affine>& G_col_cpu) {
-    const auto t0 = std::chrono::steady_clock::now();
+// Verify low-level UnitTensorRegistry invariants, IPA opening parity across all
+// layout types, Premise P1 zero-padding rejection, schedule-slot enforcement,
+// and tamper rejection.
+void test_registry_unit_invariants(const UnitProverContext& ctx,
+                                   const std::vector<UnitG1Affine>& G_col_cpu) {
     const UnitSchedule sched = build_s1_schedule(1U, 0U);
     UnitTensorRegistry reg(ctx, 1U, 0U);
 
-    // Register all 17 S1 boundary tensors with realistic non-trivial values,
-    // exercising Premise P1 zero-padding on W_UP (4096x11008->4096x16384),
-    // W_GATE (4096x11008->4096x16384), W_DOWN (11008x4096->16384x4096),
-    // and LAYOUT_FLAT_FOLDED on LORA_A/B/dA/dB (1x32768).
     for (std::uint32_t tid = 0; tid < kUnitS1BoundaryCount; ++tid) {
         const UnitTensorMeta& m = sched.tensors[tid];
-        const uint logical_elems = m.logical_rows * m.logical_cols;
-        FrTensor logical = make_deterministic_tensor(logical_elems, static_cast<int>(tid + 1));
+        FrTensor logical = make_deterministic_tensor(
+            m.logical_rows * m.logical_cols, static_cast<int>(tid + 1));
         reg.register_boundary_logical(tid, logical);
     }
 
-    // Hard-fail test: uncommitted tensor must reject with ERR_UNKNOWN_TENSOR_ID.
     require_reject_code([&]() { (void)reg.require_committed(17U); },
                         "ERR_UNKNOWN_TENSOR_ID", "uncommitted tid=17");
     require_reject_code([&]() { reg.require_view_committed(view_direct(999U)); },
                         "ERR_UNKNOWN_TENSOR_ID", "uncommitted view tid=999");
 
-    // Finalize VLUSTM\x01\x00 statement & seed UnitTranscript.
     UnitTranscript fs_p;
     std::array<std::uint8_t, 32> stmt_hash{};
     const std::array<std::uint8_t, 32> zero_digest{};
     const std::vector<std::uint8_t> stmt_bytes = reg.finalize_statement(
-        kUnitScopeFlagSynthWeights, zero_digest, "t13-synth-test", fs_p, stmt_hash);
+        kUnitScopeFlagSynthWeights, zero_digest, "t13-unit-invariants", fs_p, stmt_hash);
 
-    // Pure-CPU statement validation & independent transcript seed.
     const UnitStatement decoded_stmt =
         UnitStatement::deserialize(stmt_bytes.data(), stmt_bytes.size());
     require_true(unit_sha256_bytes(stmt_bytes.data(), stmt_bytes.size()) == stmt_hash,
@@ -95,11 +82,9 @@ RegistryRunResult run_boundary_and_intermediate_commit(
     UnitTranscript fs_v;
     fs_v.absorb("statement.sha256", stmt_hash.data(), stmt_hash.size());
 
-    // Commit first 3 scheduled intermediate tensors (squares, sums, den) via REC_COMMIT_TENSOR.
     std::vector<std::uint8_t> record_stream;
     for (std::uint32_t seq = 0; seq < 3U; ++seq) {
         const UnitScheduledRecord& srec = sched.records[seq];
-        require_true(srec.record_type == kRecCommitTensor, "first 3 records are commits");
         const UnitTensorMeta& m = srec.commit_meta;
         std::unique_ptr<FrTensor> phys(
             new FrTensor(make_deterministic_tensor(m.phys_rows * m.phys_cols,
@@ -109,33 +94,38 @@ RegistryRunResult run_boundary_and_intermediate_commit(
         require_true(got_tid == m.tensor_id, "committed intermediate tid match");
     }
 
-    // Verify out-of-order intermediate tid is rejected.
+    // Wrong seq_idx / wrong metadata / premature relation slot must all hard-fail!
     require_reject_code(
         [&]() {
-            UnitTensorMeta wrong = sched.records[4].commit_meta;  // skips tid=20!
-            std::unique_ptr<FrTensor> dummy(
-                new FrTensor(wrong.phys_rows * wrong.phys_cols));
+            UnitTensorMeta wrong = sched.records[4].commit_meta;
+            std::unique_ptr<FrTensor> dummy(new FrTensor(wrong.phys_rows * wrong.phys_cols));
             (void)reg.commit_intermediate_phys(3U, wrong, std::move(dummy), fs_p, record_stream);
         },
-        "ERR_UNEXPECTED_RECORD", "out-of-order intermediate tid");
+        "ERR_UNEXPECTED_RECORD", "mismatched metadata at seq=3");
+    require_reject_code(
+        [&]() {
+            (void)reg.consume_scheduled_relation(3U, kRecHadamard, {view_direct(17U)});
+        },
+        "ERR_UNEXPECTED_RECORD", "relation at commit slot seq=3");
+    require_reject_code(
+        [&]() {
+            UnitTensorMeta m = sched.records[3].commit_meta;
+            std::unique_ptr<FrTensor> dummy(new FrTensor(m.phys_rows * m.phys_cols));
+            (void)reg.commit_intermediate_phys(99U, m, std::move(dummy), fs_p, record_stream);
+        },
+        "ERR_UNEXPECTED_RECORD", "out-of-sequence seq_idx=99");
 
-    const double commit_s =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-
-    // Pure-CPU replay of the 3 emitted REC_COMMIT_TENSOR frames & transcript sync check.
+    // Pure-CPU replay of the 3 frames + spot IPA openings across all layouts.
     UnitByteReader rr(record_stream.data(), record_stream.size());
     std::vector<UnitTensorDecl> cpu_registry = decoded_stmt.boundaries;
     for (std::uint32_t seq = 0; seq < 3U; ++seq) {
         const UnitRecordFrameHeader hdr = UnitRecordFrameHeader::deserialize(rr);
-        require_true(hdr.record_type == kRecCommitTensor && hdr.seq_idx == seq,
-                     "frame header match");
+        require_true(hdr.record_type == kRecCommitTensor && hdr.seq_idx == seq, "frame hdr");
         std::vector<std::uint8_t> payload(hdr.payload_len);
         rr.read_bytes(payload.data(), payload.size());
         UnitByteReader pr(payload.data(), payload.size());
         UnitTensorDecl decl = UnitTensorDecl::deserialize(pr, 0U);
         pr.expect_eof();
-        require_true(decl.meta == sched.records[seq].commit_meta,
-                     "decoded intermediate meta matches schedule");
 
         UnitByteWriter rh;
         rh.write_u16(hdr.record_type);
@@ -159,18 +149,10 @@ RegistryRunResult run_boundary_and_intermediate_commit(
         cpu_registry.push_back(std::move(decl));
     }
     rr.expect_eof();
-    require_true(fs_p.state() == fs_v.state(), "prover/verifier transcript sync after commits");
+    require_true(fs_p.state() == fs_v.state(), "transcript sync after 3 commits");
 
-    // Cross-verify Bulletproofs/Hyrax IPA openings on pure CPU for boundary & intermediate
-    // tensors across all layout types (2D padded non-pow2, flat-folded 1x32768, 2D pow2, 1D).
     const std::uint32_t spot_tids[] = {
-        kTidWUp,          // 4096 x 11008 -> phys 4096 x 16384 (2D padded)
-        kTidWDown,        // 11008 x 4096 -> phys 16384 x 4096 (2D padded)
-        kTidLoraA,        // 8 x 4096 -> phys 1 x 32768 (flat-folded)
-        kTidLayerInputX,  // 64 x 4096 (2D pow2)
-        17U,              // intermediate squares (64 x 4096)
-        18U,              // intermediate sums (1 x 64)
-    };
+        kTidWUp, kTidWDown, kTidLoraA, kTidLayerInputX, 17U, 18U};
     for (std::uint32_t tid : spot_tids) {
         const UnitTensorDecl& decl = cpu_registry[tid];
         const UnitTensorView v = view_direct(tid);
@@ -200,7 +182,6 @@ RegistryRunResult run_boundary_and_intermediate_commit(
         unit_ipa_verify(fs_v, tag, v48.data(), v48.size(), decl.row_commitments,
                         res.p_col, res.p_row, proof, G_col_cpu, ctx.U_ipa);
 
-        // Tamper test: flipping 1 LSB in claim must fail CPU verification.
         UnitIpaProof bad_proof = proof;
         bad_proof.claim = fr_add(bad_proof.claim, fr_one());
         require_reject_code(
@@ -212,9 +193,8 @@ RegistryRunResult run_boundary_and_intermediate_commit(
             },
             "ERR_OPENING_REJECTED", "tampered spot claim tid=" + std::to_string(tid));
     }
-    require_true(fs_p.state() == fs_v.state(), "final prover/verifier transcript sync");
 
-    // Verify Premise P1 negative test: non-zero padding in W_UP must reject!
+    // Premise P1 negative test: non-zero padding in W_UP must reject.
     {
         UnitTensorRegistry bad_reg(ctx, 1U, 0U);
         const UnitTensorMeta& wup_meta = sched.tensors[kTidWUp];
@@ -223,7 +203,6 @@ RegistryRunResult run_boundary_and_intermediate_commit(
         cudaMemset(bad_wup->gpu_data, 0,
                    static_cast<std::size_t>(bad_wup->size) * sizeof(Fr_t));
         const Fr_t one_fr = {1, 0, 0, 0, 0, 0, 0, 0};
-        // Write non-zero entry into padding column 11008 of row 0!
         cudaMemcpy(bad_wup->gpu_data + 11008U, &one_fr, sizeof(Fr_t),
                    cudaMemcpyHostToDevice);
         require_reject_code(
@@ -231,7 +210,7 @@ RegistryRunResult run_boundary_and_intermediate_commit(
             "ERR_STATEMENT_SCHEMA", "Premise P1 non-zero padding in W_UP");
     }
 
-    // Verify finalize_statement rejects missing boundary commitments!
+    // Missing boundary finalize_statement must reject.
     {
         UnitTensorRegistry partial_reg(ctx, 1U, 0U);
         UnitTranscript tmp_fs;
@@ -244,41 +223,68 @@ RegistryRunResult run_boundary_and_intermediate_commit(
             "ERR_UNKNOWN_TENSOR_ID", "finalize_statement with missing boundaries");
     }
 
-    // Verify witness release keeps commitment registered while freeing GPU RAM.
+    // Release witness keeps commitment registered.
     reg.release_witness(kTidWUp);
-    require_true(reg.require_committed(kTidWUp).registered,
-                 "W_UP commitment remains registered after witness release");
+    require_true(reg.require_committed(kTidWUp).registered, "commitment stays registered");
     require_reject_code([&]() { (void)reg.require_witness(kTidWUp); },
-                        "ERR_BOUNDS", "released witness access rejected");
+                        "ERR_BOUNDS", "released witness rejected");
 
-    // Verify tampered REC_COMMIT_TENSOR frame byte is rejected on pure CPU.
-    {
-        std::vector<std::uint8_t> bad_stream = record_stream;
-        bad_stream[bad_stream.size() - 5] ^= 1U;
-        UnitByteReader br(bad_stream.data(), bad_stream.size());
-        bool rejected = false;
-        try {
-            for (std::uint32_t seq = 0; seq < 3U; ++seq) {
-                const UnitRecordFrameHeader hdr = UnitRecordFrameHeader::deserialize(br);
-                std::vector<std::uint8_t> payload(hdr.payload_len);
-                br.read_bytes(payload.data(), payload.size());
-                UnitByteReader pr(payload.data(), payload.size());
-                (void)UnitTensorDecl::deserialize(pr, 0U);
-                pr.expect_eof();
-            }
-        } catch (const UnitProofError&) {
-            rejected = true;
+    std::cout << "GPU_REGISTRY_INVARIANTS_ACCEPT\n";
+}
+
+// Pure-CPU verification of ALL 2,946 REC_COMMIT_TENSOR frames emitted by a full
+// single-layer run against the frozen S1 schedule and transcript digest!
+void verify_commit_stream_cpu(const UnitLayerRunResult& res, std::uint32_t B) {
+    const UnitSchedule sched = build_s1_schedule(B, 0U);
+    const UnitStatement stmt =
+        UnitStatement::deserialize(res.statement_bytes.data(), res.statement_bytes.size());
+    const auto sha = unit_sha256_bytes(res.statement_bytes.data(), res.statement_bytes.size());
+    require_true(sha == res.statement_sha256, "full layer statement sha256");
+
+    UnitTranscript fs_v;
+    fs_v.absorb("statement.sha256", sha.data(), sha.size());
+
+    UnitByteReader rr(res.record_stream.data(), res.record_stream.size());
+    std::uint32_t decoded_commits = 0;
+    for (const UnitScheduledRecord& srec : sched.records) {
+        if (srec.record_type != kRecCommitTensor) continue;
+        const UnitRecordFrameHeader hdr = UnitRecordFrameHeader::deserialize(rr);
+        require_true(hdr.record_type == kRecCommitTensor && hdr.seq_idx == srec.seq_idx,
+                     "full layer commit frame header match");
+        std::vector<std::uint8_t> payload(hdr.payload_len);
+        rr.read_bytes(payload.data(), payload.size());
+        UnitByteReader pr(payload.data(), payload.size());
+        UnitTensorDecl decl = UnitTensorDecl::deserialize(pr, 0U);
+        pr.expect_eof();
+        require_true(decl.meta == srec.commit_meta, "full layer commit meta match");
+
+        UnitByteWriter rh;
+        rh.write_u16(hdr.record_type);
+        rh.write_u32(hdr.seq_idx);
+        fs_v.absorb("rec.hdr", rh.buf.data(), rh.buf.size());
+
+        UnitByteWriter mw;
+        mw.write_u32(decl.meta.tensor_id);
+        mw.write_u16(decl.meta.role_id);
+        mw.write_u16(decl.meta.layer_idx);
+        mw.write_u8(decl.meta.layout_kind);
+        mw.write_u32(decl.meta.logical_rows);
+        mw.write_u32(decl.meta.logical_cols);
+        mw.write_u32(decl.meta.phys_rows);
+        mw.write_u32(decl.meta.phys_cols);
+        fs_v.absorb("commit.meta", mw.buf.data(), mw.buf.size());
+        for (std::size_t r = 0; r < decl.row_commitments.size(); ++r) {
+            fs_v.absorb_g1_aff96("commit.row." + std::to_string(r),
+                                 decl.row_commitments[r]);
         }
-        require_true(rejected, "tampered REC_COMMIT_TENSOR frame rejected on CPU");
+        ++decoded_commits;
     }
-
-    RegistryRunResult out;
-    out.statement_bytes = stmt_bytes;
-    out.statement_sha256 = stmt_hash;
-    out.record_stream = record_stream;
-    out.transcript_digest = fs_v.digest_hex();
-    out.commit_seconds = commit_s;
-    return out;
+    rr.expect_eof();
+    require_true(decoded_commits == sched.tensors.size() - kUnitS1BoundaryCount,
+                 "decoded all intermediate commits");
+    require_true(fs_v.digest_hex() == res.transcript_digest,
+                 "pure-CPU commit-stream transcript digest matches GPU prover");
+    (void)stmt;
 }
 
 }  // namespace
@@ -290,31 +296,69 @@ int main() {
         const double gen_gpu_s =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t_gen0).count();
 
-        const auto t_cpu0 = std::chrono::steady_clock::now();
         const std::vector<UnitG1Affine> G_col_cpu = derive_safe_generators(
             kGeneratorSuiteSha256TaiCofactorV1, "hyrax-col", kUnitMaxPhysCols);
-        const double gen_cpu_s =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - t_cpu0).count();
 
-        const RegistryRunResult r1 = run_boundary_and_intermediate_commit(ctx, G_col_cpu);
-        const RegistryRunResult r2 = run_boundary_and_intermediate_commit(ctx, G_col_cpu);
+        // 1. Low-level registry invariants + spot IPA openings + tamper tests.
+        test_registry_unit_invariants(ctx, G_col_cpu);
 
-        require_true(r1.statement_bytes == r2.statement_bytes,
-                     "VLUSTM statement bytes deterministic");
-        require_true(r1.statement_sha256 == r2.statement_sha256,
-                     "statement_sha256 deterministic");
-        require_true(r1.record_stream == r2.record_stream,
-                     "REC_COMMIT_TENSOR frame bytes deterministic");
-        require_true(r1.transcript_digest == r2.transcript_digest,
-                     "transcript_digest deterministic");
+        // 2. Full single-layer forward + backward pass (B=1, S=64):
+        //    commits ALL 2,963 tensors (17 boundary + 2,946 intermediate) on BLS12-381 G1,
+        //    enforces commitment-before-challenge & verifies all 1,645 relation records
+        //    (4,591 total scheduled records) with zero SHA-256 tensor digests!
+        UnitLayerRunConfig cfg{};
+        cfg.batch_size = 1U;
+        cfg.layer_start = 0U;
+        cfg.model_revision = "t13-full-layer-synth";
+
+        UnitWitnessVerifySink sink1;
+        const UnitLayerRunResult r1 = unit_run_single_layer_schedule(ctx, cfg, sink1);
+        require_true(r1.committed_tensors == 2963U, "full layer committed 2963 tensors");
+        require_true(r1.processed_records == 4591U, "full layer processed 4591 records");
+        require_true(sink1.verified_relations == 1645U, "verified all 1645 relations");
+        verify_commit_stream_cpu(r1, 1U);
+
+        // 3. Determinism: second full single-layer run must be 100% byte-identical.
+        UnitWitnessVerifySink sink2;
+        const UnitLayerRunResult r2 = unit_run_single_layer_schedule(ctx, cfg, sink2);
+        require_true(r1.statement_bytes == r2.statement_bytes, "full layer VLUSTM byte-identical");
+        require_true(r1.statement_sha256 == r2.statement_sha256, "full layer stmt hash identical");
+        require_true(r1.record_stream == r2.record_stream, "full layer 2946 commits byte-identical");
+        require_true(r1.transcript_digest == r2.transcript_digest, "full layer digest identical");
+
+        // 4. Hard-fail negative tests: deliberately omit an intermediate commitment
+        //    and assert immediate rejection (ERR_UNKNOWN_TENSOR_ID).
+        {
+            UnitLayerRunConfig bad_cfg = cfg;
+            bad_cfg.fault_omit_commit_tid = 32;  // RMSNorm1 output n1 right before relation
+            UnitWitnessVerifySink bad_sink;
+            require_reject_code(
+                [&]() { (void)unit_run_single_layer_schedule(ctx, bad_cfg, bad_sink); },
+                "ERR_UNKNOWN_TENSOR_ID", "full layer omitted commitment tid=32 (n1)");
+        }
+        {
+            // Tamper 1 bit in the full-layer commitment stream and verify CPU rejection.
+            UnitLayerRunResult bad_res = r1;
+            bad_res.record_stream[bad_res.record_stream.size() - 17U] ^= 1U;
+            bool rejected = false;
+            try {
+                verify_commit_stream_cpu(bad_res, 1U);
+            } catch (const UnitProofError&) {
+                rejected = true;
+            }
+            require_true(rejected, "tampered full-layer commit stream rejected on CPU");
+        }
 
         std::cout << "UNIT_REGISTRY_GPU_ACCEPT"
-                  << " boundaries=17 intermediates=3"
+                  << " tensors=" << r1.committed_tensors
+                  << " records=" << r1.processed_records
+                  << " relations=" << sink1.verified_relations
                   << " stmt_bytes=" << r1.statement_bytes.size()
-                  << " stream_bytes=" << r1.record_stream.size()
+                  << " commit_stream_bytes=" << r1.record_stream.size()
                   << " gen_gpu_s=" << gen_gpu_s
-                  << " gen_cpu_s=" << gen_cpu_s
-                  << " commit_s=" << r1.commit_seconds
+                  << " witness_s=" << r1.witness_s
+                  << " boundary_commit_s=" << r1.boundary_commit_s
+                  << " replay_s=" << r1.replay_s
                   << " statement_sha256=0x"
                   << unit_bytes_to_hex(r1.statement_sha256.data(), r1.statement_sha256.size())
                   << " transcript_digest=0x" << r1.transcript_digest << '\n';

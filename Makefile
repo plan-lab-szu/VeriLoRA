@@ -51,7 +51,7 @@ UNIT_CPU_OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(UNIT_CPU_NAMES)))
 COMMON_NAMES := bls12-381 ioutils commitment fr-tensor g1-tensor proof \
                 polynomial zkfc tlookup rescaling zk-relations verify-timing \
                 proof-transcript multilinear-opening safe-generators unit-ipa-gpu \
-                unit-prover-registry
+                unit-prover-registry unit-layer-driver
 COMMON_OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(COMMON_NAMES))) $(LEGACY_CPU_OBJ) $(UNIT_CPU_OBJS)
 TRAIN_OBJ := $(BUILD_DIR)/verilora-zk-training.o
 
@@ -66,7 +66,8 @@ $(BUILD_DIR)/unit-schedule.o: src/unit-schedule.hpp src/unit-format.hpp src/unit
 $(LEGACY_CPU_OBJ): src/legacy-opening-cpu.hpp src/unit-bls12-381.hpp src/unit-ipa.hpp src/sha256.hpp
 $(BUILD_DIR)/safe-generators.o: src/safe-generators.cuh src/unit-bls12-381.hpp
 $(BUILD_DIR)/unit-ipa-gpu.o: src/unit-ipa-gpu.cuh src/safe-generators.cuh src/unit-ipa.hpp
-$(BUILD_DIR)/unit-prover-registry.o: src/unit-prover-registry.cuh src/unit-format.hpp src/unit-transcript.hpp src/unit-ipa-gpu.cuh src/safe-generators.cuh
+$(BUILD_DIR)/unit-prover-registry.o: src/unit-prover-registry.cuh src/unit-format.hpp src/unit-schedule.hpp src/unit-transcript.hpp src/unit-ipa-gpu.cuh src/safe-generators.cuh
+$(BUILD_DIR)/unit-layer-driver.o: src/unit-layer-driver.cuh src/unit-prover-registry.cuh src/unit-format.hpp src/unit-schedule.hpp src/unit-transcript.hpp src/safe-generators.cuh
 $(BUILD_DIR)/commitment.o: src/commitment.cuh src/safe-generators.cuh
 $(BUILD_DIR)/g1-tensor.o: src/g1-tensor.cuh src/proof-file-validation.cuh src/unit-bls12-381.hpp
 $(BUILD_DIR)/multilinear-opening.o: src/multilinear-opening.cuh src/legacy-opening-cpu.hpp src/proof-file-validation.cuh src/unit-bls12-381.hpp
@@ -164,7 +165,7 @@ $(UNIT_IPA_GPU_OBJ): scripts/test-unit-ipa-gpu.cu src/safe-generators.cuh src/un
 $(UNIT_IPA_GPU_TARGET): $(UNIT_IPA_GPU_OBJ) $(COMMON_OBJS)
 	$(NVCC) $(NVCC_FLAGS) $^ -o $@
 
-$(UNIT_REGISTRY_GPU_OBJ): scripts/test-unit-registry-gpu.cu src/unit-prover-registry.cuh src/unit-schedule.hpp src/unit-format.hpp src/unit-ipa-gpu.cuh src/safe-generators.cuh
+$(UNIT_REGISTRY_GPU_OBJ): scripts/test-unit-registry-gpu.cu src/unit-layer-driver.cuh src/unit-prover-registry.cuh src/unit-schedule.hpp src/unit-format.hpp src/unit-ipa-gpu.cuh src/safe-generators.cuh
 	@mkdir -p $(BUILD_DIR)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) -dc $< -o $@
 

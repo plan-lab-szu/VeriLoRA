@@ -662,9 +662,9 @@ void UnitTensorView::validate_syntax() const {
         throw UnitProofError("ERR_VIEW_MISMATCH",
                              "VIEW_DIRECT requires param0 == 0 && param1 == 0");
     }
-    if (view_mode == kViewConstPad && (param1 != 0U || is_transposed())) {
+    if (view_mode == kViewConstPad && param1 != 0U) {
         throw UnitProofError("ERR_VIEW_MISMATCH",
-                             "VIEW_CONST_PAD requires param1 == 0 and no transpose");
+                             "VIEW_CONST_PAD requires param1 == 0");
     }
 }
 
@@ -1375,9 +1375,9 @@ UnitResolvedViewOpening unit_resolve_view_opening(
                                      "VIEW_CONST_PAD requires LAYOUT_2D_PADDED source");
             }
             std::vector<UnitFr> p_flat;
-            p_flat.reserve(u_col.size() + u_row.size());
-            p_flat.insert(p_flat.end(), u_col.begin(), u_col.end());
-            p_flat.insert(p_flat.end(), u_row.begin(), u_row.end());
+            p_flat.reserve(q_col.size() + q_row.size());
+            p_flat.insert(p_flat.end(), q_col.begin(), q_col.end());
+            p_flat.insert(p_flat.end(), q_row.begin(), q_row.end());
             const std::uint32_t K = view.param0;
             if (K > kUnitMaxTotalBits || p_flat.size() != K ||
                 K < d_c_phys + d_r_phys) {

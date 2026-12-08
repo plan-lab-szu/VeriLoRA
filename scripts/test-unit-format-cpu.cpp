@@ -223,6 +223,22 @@ void test_views_and_lookup_tables() {
             fr_mul(res.scale, unit_eval_mle_table(src_data, src_pt)), res.addend);
         require_true(got == unit_eval_mle_table(padded, p),
                      "VIEW_CONST_PAD differential");
+
+        // Transposed VIEW_CONST_PAD (frozen Section 5.1 swaps (u_col, u_row) before base map).
+        UnitTensorView cp_tr = view_const_pad(17, 4, fr_from_u64(7));
+        cp_tr.view_flags = kViewFlagTranspose;
+        const auto uc2 = fs.challenge("cp.tr.uc", 2);
+        const auto ur2 = fs.challenge("cp.tr.ur", 2);
+        const auto res_tr = unit_resolve_view_opening(cp_tr, src, 4, 4, uc2, ur2);
+        std::vector<UnitFr> src_pt_tr = res_tr.p_col;
+        src_pt_tr.insert(src_pt_tr.end(), res_tr.p_row.begin(), res_tr.p_row.end());
+        const UnitFr got_tr = fr_add(
+            fr_mul(res_tr.scale, unit_eval_mle_table(src_data, src_pt_tr)),
+            res_tr.addend);
+        std::vector<UnitFr> swapped_p = ur2;
+        swapped_p.insert(swapped_p.end(), uc2.begin(), uc2.end());
+        require_true(got_tr == unit_eval_mle_table(padded, swapped_p),
+                     "transposed VIEW_CONST_PAD differential");
     }
 
     // 3. VIEW_ROW_SELECT on (16, 4) selecting block 2 of height 4
@@ -391,6 +407,101 @@ void test_statement_codec_and_tamper() {
             "ERR_POINT_NOT_ON_CURVE", "statement commitment bit flip");
     }
 
+    // Proof header, record frame header, and footer codecs + negative tests.
+    {
+        UnitProofHeader hdr{};
+        hdr.flags = 0U;
+        hdr.statement_sha256 = unit_sha256_bytes(bytes.data(), bytes.size());
+        hdr.record_count = 4591U;
+        hdr.body_byte_length = 123456ULL;
+        UnitByteWriter hw;
+        hdr.serialize(hw);
+        UnitByteReader hr(hw.buf.data(), hw.buf.size());
+        const UnitProofHeader dec_h = UnitProofHeader::deserialize(hr);
+        hr.expect_eof();
+        require_true(dec_h.record_count == 4591U &&
+                         dec_h.body_byte_length == 123456ULL &&
+                         dec_h.statement_sha256 == hdr.statement_sha256,
+                     "proof header round-trip");
+
+        auto bad_magic = hw.buf;
+        bad_magic[0] ^= 1U;
+        require_reject_code(
+            [&]() {
+                UnitByteReader r(bad_magic.data(), bad_magic.size());
+                (void)UnitProofHeader::deserialize(r);
+            },
+            "ERR_MAGIC_OR_VERSION", "proof header bad magic");
+
+        auto bad_flags = hw.buf;
+        bad_flags[8] = 1U;
+        require_reject_code(
+            [&]() {
+                UnitByteReader r(bad_flags.data(), bad_flags.size());
+                (void)UnitProofHeader::deserialize(r);
+            },
+            "ERR_UNSUPPORTED_FLAGS", "proof header non-zero flags");
+
+        auto bad_rc = hw.buf;
+        const std::uint32_t over = kUnitMaxRecordCount + 1U;
+        bad_rc[44] = static_cast<std::uint8_t>(over & 0xFFU);
+        bad_rc[45] = static_cast<std::uint8_t>((over >> 8) & 0xFFU);
+        bad_rc[46] = static_cast<std::uint8_t>((over >> 16) & 0xFFU);
+        bad_rc[47] = static_cast<std::uint8_t>((over >> 24) & 0xFFU);
+        require_reject_code(
+            [&]() {
+                UnitByteReader r(bad_rc.data(), bad_rc.size());
+                (void)UnitProofHeader::deserialize(r);
+            },
+            "ERR_BOUNDS", "proof header record_count overflow");
+
+        UnitRecordFrameHeader fh{};
+        fh.record_type = kRecCommitTensor;
+        fh.record_flags = 0U;
+        fh.seq_idx = 7U;
+        fh.payload_len = 99U;
+        UnitByteWriter fw;
+        fh.serialize(fw);
+        UnitByteReader fr(fw.buf.data(), fw.buf.size());
+        const UnitRecordFrameHeader dec_f = UnitRecordFrameHeader::deserialize(fr);
+        fr.expect_eof();
+        require_true(dec_f.record_type == kRecCommitTensor && dec_f.seq_idx == 7U &&
+                         dec_f.payload_len == 99U,
+                     "frame header round-trip");
+        auto bad_ff = fw.buf;
+        bad_ff[2] = 1U;
+        require_reject_code(
+            [&]() {
+                UnitByteReader r(bad_ff.data(), bad_ff.size());
+                (void)UnitRecordFrameHeader::deserialize(r);
+            },
+            "ERR_UNSUPPORTED_FLAGS", "frame header non-zero flags");
+
+        UnitProofFooter ft{};
+        ft.transcript_digest = hdr.statement_sha256;
+        UnitByteWriter ftw;
+        ft.serialize(ftw);
+        UnitByteReader ftr(ftw.buf.data(), ftw.buf.size());
+        const UnitProofFooter dec_ft = UnitProofFooter::deserialize(ftr);
+        ftr.expect_eof();
+        require_true(dec_ft.transcript_digest == ft.transcript_digest,
+                     "proof footer round-trip");
+        auto bad_ft = ftw.buf;
+        bad_ft[0] ^= 1U;
+        require_reject_code(
+            [&]() {
+                UnitByteReader r(bad_ft.data(), bad_ft.size());
+                (void)UnitProofFooter::deserialize(r);
+            },
+            "ERR_MAGIC_OR_VERSION", "proof footer bad magic");
+        require_reject_code(
+            [&]() {
+                UnitByteReader r(ftw.buf.data(), ftw.buf.size() - 1U);
+                (void)UnitProofFooter::deserialize(r);
+            },
+            "ERR_RECORD_FRAMING", "proof footer truncated");
+    }
+
     std::cout << "CPU_STATEMENT_CODEC_ACCEPT\n";
 }
 
@@ -528,6 +639,46 @@ void test_s1_schedule_both_batches() {
             }
         }
         require_true(active_tids == exp_t, "all tensors committed");
+
+        // Semantic invariant spot checks across frozen S1 schedule parameters.
+        std::size_t attn_scale_affines = 0;
+        std::size_t rms_eps_affines = 0;
+        std::size_t exp_maps = 0;
+        std::size_t silu_maps = 0;
+        std::size_t silu_grad_maps = 0;
+        std::size_t rescale_4096 = 0;
+        std::size_t rescale_65536 = 0;
+        const UnitFr neg_attn = fr_neg(fr_from_u64(kUnitS1AttnScale));
+        const UnitFr neg_eps = fr_neg(fr_from_u64(kUnitS1RmsEpsDenRaw));
+        for (const auto& r : sched.records) {
+            if (r.record_type == kRecAffineEqual) {
+                if (r.affine_terms.size() == 2U && r.affine_terms[0].coeff == fr_one() &&
+                    r.affine_terms[1].coeff == neg_attn && fr_is_zero(r.const_term)) {
+                    ++attn_scale_affines;
+                }
+                if (r.affine_terms.size() == 2U && r.const_term == neg_eps &&
+                    r.affine_terms[0].coeff == fr_one() &&
+                    r.affine_terms[1].coeff == fr_neg(fr_one())) {
+                    ++rms_eps_affines;
+                }
+            } else if (r.record_type == kRecLookupMapping) {
+                if (r.lu_table_id == kTableExp) ++exp_maps;
+                if (r.lu_table_id == kTableSilu) ++silu_maps;
+                if (r.lu_table_id == kTableSiluGrad) ++silu_grad_maps;
+            } else if (r.record_type == kRecRescale) {
+                require_true(r.rs_quotient_limbs == 4U, "rescale L=4");
+                if (r.rs_scale_s == 4096U) ++rescale_4096;
+                if (r.rs_scale_s == 65536U) ++rescale_65536;
+            }
+        }
+        require_true(attn_scale_affines == 2U * B * 32U,
+                     "attention -5793 scale affine count");
+        require_true(rms_eps_affines == 2U, "RMSNorm -RMS_EPS_DEN_RAW affine count");
+        require_true(exp_maps == B * 32U && silu_maps == 1U && silu_grad_maps == 1U,
+                     "LookupMapping table_id counts");
+        require_true(rescale_4096 == 2U && rescale_65536 > 0U,
+                     "Rescale scale_s=4096/65536 counts");
+
         std::cout << "CPU_S1_SCHEDULE_B" << B << "_ACCEPT tensors=" << sched.tensors.size()
                   << " records=" << sched.records.size() << '\n';
     }

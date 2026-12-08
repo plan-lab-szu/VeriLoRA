@@ -4,6 +4,7 @@
 #include "fr-tensor.cuh"
 #include "g1-tensor.cuh"
 #include "unit-format.hpp"
+#include "unit-schedule.hpp"
 #include "unit-transcript.hpp"
 
 #include <array>
@@ -14,13 +15,22 @@
 
 namespace verilora_gpu {
 
-// Resident suite-1 GPU generator context (G_col[0..max_cols-1] + U_ipa).
+// Resident suite-1 GPU generator context (G_col[0..max_cols-1] + U_ipa) and
+// frozen Section 5.2 public lookup/RoPE tables on GPU (deterministic RAII lifetime).
 struct UnitProverContext {
     G1TensorJacobian G_col;
     verilora_unit::UnitG1Affine U_ipa{};
+    FrTensor pub_exp_vals;
+    FrTensor pub_silu_vals;
+    FrTensor pub_silu_grad_vals;
+    FrTensor pub_rope_cos;
+    FrTensor pub_rope_sin;
 
     explicit UnitProverContext(uint max_cols = verilora_unit::kUnitMaxPhysCols);
 };
+
+// Checked GPU copy helper (never discards cudaMalloc/cudaMemcpy errors).
+std::unique_ptr<FrTensor> unit_clone_fr_tensor_checked(const FrTensor& src);
 
 // GPU 2D zero-padding helpers for LAYOUT_2D_PADDED tensors (Premise P1 & COMMIT_ZP).
 FrTensor unit_pad_2d_zero_gpu(const FrTensor& logical,
@@ -44,12 +54,15 @@ struct UnitCommittedTensor {
 };
 
 // Enforces T1.3 commitment discipline for VLUNIT v1.0 unit proofs:
-// - Commits all 17 boundary tensors and every intermediate operand tensor on BLS12-381 G1
-//   using suite-1 safe generators (`sha256-tai-cofactor-v1`).
-// - Emits exact `REC_COMMIT_TENSOR` (0x01) record frames and absorbs commitments into
-//   `UnitTranscript` BEFORE any relation challenge can reference the tensor.
+// - Binds strictly to the frozen deterministic S1 `UnitSchedule` (`build_s1_schedule`).
+// - Commits all 17 boundary tensors and every scheduled intermediate operand tensor
+//   on BLS12-381 G1 using suite-1 safe generators (`sha256-tai-cofactor-v1`).
+// - Emits exact `REC_COMMIT_TENSOR` (0x01) frames and absorbs commitments into
+//   `UnitTranscript` with strong exception-atomicity BEFORE any challenge can
+//   reference the tensor.
 // - Never uses in-process SHA-256 tensor digests as proof input.
-// - Hard-fails (`ERR_UNKNOWN_TENSOR_ID`) if any uncommitted tensor or view is referenced.
+// - Hard-fails (`ERR_UNKNOWN_TENSOR_ID` / `ERR_UNEXPECTED_RECORD`) if any schedule
+//   slot is skipped, mismatched, or references an uncommitted operand.
 class UnitTensorRegistry {
    public:
     UnitTensorRegistry(const UnitProverContext& ctx,
@@ -61,7 +74,9 @@ class UnitTensorRegistry {
     std::uint32_t next_tid() const noexcept {
         return static_cast<std::uint32_t>(entries_.size());
     }
+    std::uint32_t next_seq() const noexcept { return next_seq_; }
     bool statement_finalized() const noexcept { return statement_finalized_; }
+    const verilora_unit::UnitSchedule& schedule() const noexcept { return schedule_; }
 
     // Register one of the 17 S1 boundary tensors (tid 0..16) from a physical-layout
     // GPU tensor. For padded 2D tensors (W_UP/W_GATE/W_DOWN), strictly enforces
@@ -73,8 +88,8 @@ class UnitTensorRegistry {
     void register_boundary_logical(std::uint32_t tid, const FrTensor& logical_tensor);
 
     // Finalize VLUSTM\x01\x00 once all 17 boundaries are registered, returning the
-    // serialized statement bytes and setting `statement_sha256_out`, and absorbing
-    // ("statement.sha256", statement_sha256) into `fs`.
+    // serialized statement bytes, setting `statement_sha256_out`, and absorbing
+    // ("statement.sha256", statement_sha256) into `fs` atomically.
     std::vector<std::uint8_t> finalize_statement(
         std::uint32_t scope_flags,
         const std::array<std::uint8_t, 32>& model_digest,
@@ -82,9 +97,11 @@ class UnitTensorRegistry {
         verilora_unit::UnitTranscript& fs,
         std::array<std::uint8_t, 32>& statement_sha256_out);
 
-    // Commit and register an intermediate tensor via REC_COMMIT_TENSOR (0x01):
-    // computes GPU G1 row commitments, absorbs rec.hdr + commit.meta + commit.row.*,
-    // appends the exact framed record to `record_stream_out`, and returns `tid`.
+    // Commit and register the next scheduled intermediate tensor via REC_COMMIT_TENSOR:
+    // enforces `seq_idx == next_seq_`, verifies `schedule_.records[seq_idx]` is a
+    // `REC_COMMIT_TENSOR` whose metadata equals `expected_meta`, computes GPU G1 row
+    // commitments, atomically appends the frame + absorbs into `fs` + registers `tid`
+    // + advances `next_seq_`.
     std::uint32_t commit_intermediate_phys(
         std::uint32_t seq_idx,
         const verilora_unit::UnitTensorMeta& expected_meta,
@@ -92,6 +109,16 @@ class UnitTensorRegistry {
         verilora_unit::UnitTranscript& fs,
         std::vector<std::uint8_t>& record_stream_out,
         bool verify_zero_padding = false);
+
+    // Advance the schedule cursor for a non-commit relation record after verifying:
+    // (1) `seq_idx == next_seq_` and `schedule_.records[seq_idx].record_type == record_type`;
+    // (2) EVERY operand view in `operand_views` is either a valid public sentinel or
+    //     already registered & committed in this registry (otherwise throws
+    //     `ERR_UNKNOWN_TENSOR_ID`!).
+    const verilora_unit::UnitScheduledRecord& consume_scheduled_relation(
+        std::uint32_t seq_idx,
+        std::uint16_t record_type,
+        const std::vector<verilora_unit::UnitTensorView>& operand_views);
 
     // Hard-fail checks for T1.3 commitment enforcement.
     const UnitCommittedTensor& require_committed(std::uint32_t tid) const;
@@ -108,8 +135,9 @@ class UnitTensorRegistry {
     const UnitProverContext& ctx_;
     std::uint32_t batch_size_ = 1;
     std::uint32_t layer_start_ = 0;
-    std::vector<verilora_unit::UnitTensorMeta> boundary_expected_;
+    verilora_unit::UnitSchedule schedule_;
     std::vector<UnitCommittedTensor> entries_;
+    std::uint32_t next_seq_ = 0;
     bool statement_finalized_ = false;
 };
 

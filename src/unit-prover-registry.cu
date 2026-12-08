@@ -10,10 +10,10 @@ namespace verilora_gpu {
 namespace {
 
 using verilora_unit::UnitByteWriter;
-using verilora_unit::UnitG1Affine;
 using verilora_unit::UnitLayoutKind;
 using verilora_unit::UnitProofError;
 using verilora_unit::UnitRecordFrameHeader;
+using verilora_unit::UnitScheduledRecord;
 using verilora_unit::UnitStatement;
 using verilora_unit::UnitTensorDecl;
 using verilora_unit::UnitTensorMeta;
@@ -30,6 +30,13 @@ void check_reg_cuda(cudaError_t status, const char* context) {
 uint reg_grid(std::uint64_t n) {
     return static_cast<uint>((n + 255ULL) / 256ULL);
 }
+
+struct CudaDevPtrGuard {
+    void* ptr = nullptr;
+    ~CudaDevPtrGuard() noexcept {
+        if (ptr) cudaFree(ptr);
+    }
+};
 
 __global__ void unit_pad_2d_zero_kernel(const Fr_t* src,
                                         Fr_t* dst,
@@ -77,6 +84,14 @@ __global__ void unit_check_2d_zero_pad_kernel(const Fr_t* phys,
 
 }  // namespace
 
+namespace {
+
+FrTensor upload_i32_public_table(const std::vector<std::int32_t>& host) {
+    return FrTensor(static_cast<uint>(host.size()), host.data());
+}
+
+}  // namespace
+
 UnitProverContext::UnitProverContext(uint max_cols)
     : G_col(derive_safe_generators_gpu(
           verilora_unit::kGeneratorSuiteSha256TaiCofactorV1,
@@ -86,7 +101,32 @@ UnitProverContext::UnitProverContext(uint max_cols)
       U_ipa(verilora_unit::derive_safe_generator(
           verilora_unit::kGeneratorSuiteSha256TaiCofactorV1,
           "hyrax-ipa-u",
-          0ULL)) {}
+          0ULL)),
+      pub_exp_vals(upload_i32_public_table(
+          verilora_unit::UnitPublicTables::get().exp_table)),
+      pub_silu_vals(upload_i32_public_table(
+          verilora_unit::UnitPublicTables::get().silu_table)),
+      pub_silu_grad_vals(upload_i32_public_table(
+          verilora_unit::UnitPublicTables::get().silu_grad_table)),
+      pub_rope_cos(upload_i32_public_table(
+          verilora_unit::UnitPublicTables::get().rope_cos_64x64)),
+      pub_rope_sin(upload_i32_public_table(
+          verilora_unit::UnitPublicTables::get().rope_sin_64x64)) {}
+
+std::unique_ptr<FrTensor> unit_clone_fr_tensor_checked(const FrTensor& src) {
+    std::unique_ptr<FrTensor> copy(new FrTensor(src.size));
+    if (src.size > 0U) {
+        if (!src.gpu_data || !copy->gpu_data) {
+            throw std::runtime_error("unit_clone_fr_tensor_checked: null device pointer");
+        }
+        check_reg_cuda(
+            cudaMemcpy(copy->gpu_data, src.gpu_data,
+                       static_cast<std::size_t>(src.size) * sizeof(Fr_t),
+                       cudaMemcpyDeviceToDevice),
+            "clone_fr_tensor cudaMemcpy");
+    }
+    return copy;
+}
 
 FrTensor unit_pad_2d_zero_gpu(const FrTensor& logical,
                               uint logical_rows,
@@ -105,10 +145,18 @@ FrTensor unit_pad_2d_zero_gpu(const FrTensor& logical,
         logical_total != static_cast<std::uint64_t>(logical.size)) {
         throw UnitProofError("ERR_BOUNDS", "unit_pad_2d_zero_gpu size mismatch");
     }
-    if (logical_rows == phys_rows && logical_cols == phys_cols) {
-        return FrTensor(logical);
-    }
     FrTensor out(static_cast<uint>(phys_total));
+    if (!out.gpu_data || (logical.size > 0U && !logical.gpu_data)) {
+        throw std::runtime_error("unit_pad_2d_zero_gpu: null device pointer");
+    }
+    if (logical_rows == phys_rows && logical_cols == phys_cols) {
+        check_reg_cuda(
+            cudaMemcpy(out.gpu_data, logical.gpu_data,
+                       static_cast<std::size_t>(phys_total) * sizeof(Fr_t),
+                       cudaMemcpyDeviceToDevice),
+            "pad_2d_zero identity copy");
+        return out;
+    }
     unit_pad_2d_zero_kernel<<<reg_grid(phys_total), 256>>>(
         logical.gpu_data, out.gpu_data, logical_rows, logical_cols,
         phys_rows, phys_cols);
@@ -131,20 +179,17 @@ bool unit_check_2d_zero_padded_gpu(const FrTensor& phys,
     if (logical_rows == phys_rows && logical_cols == phys_cols) {
         return true;
     }
-    int* d_bad = nullptr;
-    int bad = 0;
-    check_reg_cuda(cudaMalloc(&d_bad, sizeof(int)), "check_2d_zero malloc");
+    CudaDevPtrGuard guard;
+    check_reg_cuda(cudaMalloc(&guard.ptr, sizeof(int)), "check_2d_zero malloc");
+    int* d_bad = static_cast<int*>(guard.ptr);
     check_reg_cuda(cudaMemset(d_bad, 0, sizeof(int)), "check_2d_zero memset");
     unit_check_2d_zero_pad_kernel<<<reg_grid(phys_total), 256>>>(
         phys.gpu_data, logical_rows, logical_cols, phys_rows, phys_cols, d_bad);
-    cudaError_t launch_err = cudaGetLastError();
-    cudaError_t sync_err = cudaDeviceSynchronize();
-    cudaError_t copy_err =
-        cudaMemcpy(&bad, d_bad, sizeof(int), cudaMemcpyDeviceToHost);
-    cudaFree(d_bad);
-    check_reg_cuda(launch_err, "check_2d_zero launch");
-    check_reg_cuda(sync_err, "check_2d_zero sync");
-    check_reg_cuda(copy_err, "check_2d_zero copy");
+    check_reg_cuda(cudaGetLastError(), "check_2d_zero launch");
+    check_reg_cuda(cudaDeviceSynchronize(), "check_2d_zero sync");
+    int bad = 0;
+    check_reg_cuda(cudaMemcpy(&bad, d_bad, sizeof(int), cudaMemcpyDeviceToHost),
+                   "check_2d_zero copy");
     return bad == 0;
 }
 
@@ -154,8 +199,7 @@ UnitTensorRegistry::UnitTensorRegistry(const UnitProverContext& ctx,
     : ctx_(ctx),
       batch_size_(batch_size),
       layer_start_(layer_start),
-      boundary_expected_(
-          verilora_unit::unit_expected_s1_boundaries(batch_size, layer_start)),
+      schedule_(verilora_unit::build_s1_schedule(batch_size, layer_start)),
       entries_(verilora_unit::kUnitS1BoundaryCount) {}
 
 void UnitTensorRegistry::register_boundary_phys(
@@ -177,7 +221,7 @@ void UnitTensorRegistry::register_boundary_phys(
                              "duplicate boundary registration for tid=" +
                                  std::to_string(tid));
     }
-    const UnitTensorMeta& meta = boundary_expected_[tid];
+    const UnitTensorMeta& meta = schedule_.tensors[tid];
     const std::uint64_t expected_elems =
         static_cast<std::uint64_t>(meta.phys_rows) *
         static_cast<std::uint64_t>(meta.phys_cols);
@@ -215,7 +259,7 @@ void UnitTensorRegistry::register_boundary_logical(
         throw UnitProofError("ERR_STATEMENT_SCHEMA",
                              "boundary tid out of range 0..16");
     }
-    const UnitTensorMeta& meta = boundary_expected_[tid];
+    const UnitTensorMeta& meta = schedule_.tensors[tid];
     const std::uint64_t logical_elems =
         static_cast<std::uint64_t>(meta.logical_rows) *
         static_cast<std::uint64_t>(meta.logical_cols);
@@ -231,7 +275,7 @@ void UnitTensorRegistry::register_boundary_logical(
             logical_tensor, meta.logical_rows, meta.logical_cols,
             meta.phys_rows, meta.phys_cols)));
     } else {
-        phys.reset(new FrTensor(logical_tensor));
+        phys = unit_clone_fr_tensor_checked(logical_tensor);
     }
     register_boundary_phys(tid, std::move(phys));
 }
@@ -261,12 +305,16 @@ std::vector<std::uint8_t> UnitTensorRegistry::finalize_statement(
         st.boundaries.push_back(entries_[tid].decl);
     }
     std::vector<std::uint8_t> bytes = st.serialize();
-    statement_sha256_out =
+    const std::array<std::uint8_t, 32> staged_hash =
         verilora_unit::unit_sha256_bytes(bytes.data(), bytes.size());
 
-    // VLUNIT v1.0 Section 7.3 global initialization.
-    fs.absorb("statement.sha256", statement_sha256_out.data(),
-              statement_sha256_out.size());
+    // Stage transcript absorption on a local copy for strong exception atomicity.
+    UnitTranscript fs_next = fs;
+    fs_next.absorb("statement.sha256", staged_hash.data(), staged_hash.size());
+
+    // Commit phase (noexcept).
+    fs = fs_next;
+    statement_sha256_out = staged_hash;
     statement_finalized_ = true;
     return bytes;
 }
@@ -285,12 +333,23 @@ std::uint32_t UnitTensorRegistry::commit_intermediate_phys(
     if (!phys_tensor) {
         throw UnitProofError("ERR_BOUNDS", "null intermediate witness tensor");
     }
-    const std::uint32_t tid = static_cast<std::uint32_t>(entries_.size());
-    if (expected_meta.tensor_id != tid) {
+    if (seq_idx != next_seq_ || seq_idx >= schedule_.records.size()) {
         throw UnitProofError("ERR_UNEXPECTED_RECORD",
-                             "intermediate tensor_id out of sequence: got " +
-                                 std::to_string(expected_meta.tensor_id) +
-                                 " expected " + std::to_string(tid));
+                             "commit seq_idx out of schedule sequence: got " +
+                                 std::to_string(seq_idx) + " expected " +
+                                 std::to_string(next_seq_));
+    }
+    const UnitScheduledRecord& srec = schedule_.records[seq_idx];
+    if (srec.record_type != verilora_unit::kRecCommitTensor) {
+        throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                             "schedule slot seq=" + std::to_string(seq_idx) +
+                                 " does not expect REC_COMMIT_TENSOR");
+    }
+    const std::uint32_t tid = static_cast<std::uint32_t>(entries_.size());
+    if (expected_meta != srec.commit_meta || expected_meta.tensor_id != tid) {
+        throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                             "intermediate metadata does not match frozen schedule slot seq=" +
+                                 std::to_string(seq_idx));
     }
     const std::uint64_t expected_elems =
         static_cast<std::uint64_t>(expected_meta.phys_rows) *
@@ -321,7 +380,7 @@ std::uint32_t UnitTensorRegistry::commit_intermediate_phys(
         ctx_.G_col, *phys_tensor, expected_meta.phys_rows, expected_meta.phys_cols);
     decl.validate(layer_start_);
 
-    // Serialize REC_COMMIT_TENSOR payload and frame header.
+    // Stage frame bytes and transcript updates completely BEFORE mutating outputs.
     UnitByteWriter payload_w;
     decl.serialize(payload_w);
 
@@ -333,14 +392,12 @@ std::uint32_t UnitTensorRegistry::commit_intermediate_phys(
     hdr.payload_len = static_cast<std::uint32_t>(payload_w.buf.size());
     hdr.serialize(frame_w);
     frame_w.write_bytes(payload_w.buf.data(), payload_w.buf.size());
-    record_stream_out.insert(record_stream_out.end(),
-                             frame_w.buf.begin(), frame_w.buf.end());
 
-    // Exact VLUNIT v1.0 Section 7.3 transcript absorption (no in-process tensor digest).
+    UnitTranscript fs_next = fs;
     UnitByteWriter rec_hdr_w;
     rec_hdr_w.write_u16(verilora_unit::kRecCommitTensor);
     rec_hdr_w.write_u32(seq_idx);
-    fs.absorb("rec.hdr", rec_hdr_w.buf.data(), rec_hdr_w.buf.size());
+    fs_next.absorb("rec.hdr", rec_hdr_w.buf.data(), rec_hdr_w.buf.size());
 
     UnitByteWriter meta_w;
     meta_w.write_u32(decl.meta.tensor_id);
@@ -351,19 +408,61 @@ std::uint32_t UnitTensorRegistry::commit_intermediate_phys(
     meta_w.write_u32(decl.meta.logical_cols);
     meta_w.write_u32(decl.meta.phys_rows);
     meta_w.write_u32(decl.meta.phys_cols);
-    fs.absorb("commit.meta", meta_w.buf.data(), meta_w.buf.size());
+    fs_next.absorb("commit.meta", meta_w.buf.data(), meta_w.buf.size());
 
     for (std::size_t r = 0; r < decl.row_commitments.size(); ++r) {
-        fs.absorb_g1_aff96("commit.row." + std::to_string(r),
-                           decl.row_commitments[r]);
+        fs_next.absorb_g1_aff96("commit.row." + std::to_string(r),
+                                decl.row_commitments[r]);
     }
+
+    // Reserve output capacities BEFORE committing any state change so commit is noexcept.
+    record_stream_out.reserve(record_stream_out.size() + frame_w.buf.size());
+    entries_.reserve(entries_.size() + 1U);
 
     UnitCommittedTensor entry{};
     entry.decl = std::move(decl);
     entry.gpu_witness = std::move(phys_tensor);
     entry.registered = true;
+
+    // Commit phase (noexcept).
+    record_stream_out.insert(record_stream_out.end(),
+                             frame_w.buf.begin(), frame_w.buf.end());
+    fs = fs_next;
     entries_.push_back(std::move(entry));
+    ++next_seq_;
     return tid;
+}
+
+const UnitScheduledRecord& UnitTensorRegistry::consume_scheduled_relation(
+    std::uint32_t seq_idx,
+    std::uint16_t record_type,
+    const std::vector<UnitTensorView>& operand_views) {
+    if (!statement_finalized_) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "statement must be finalized before relation records");
+    }
+    if (record_type == verilora_unit::kRecCommitTensor) {
+        throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                             "use commit_intermediate_phys for REC_COMMIT_TENSOR");
+    }
+    if (seq_idx != next_seq_ || seq_idx >= schedule_.records.size()) {
+        throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                             "relation seq_idx out of schedule sequence: got " +
+                                 std::to_string(seq_idx) + " expected " +
+                                 std::to_string(next_seq_));
+    }
+    const UnitScheduledRecord& srec = schedule_.records[seq_idx];
+    if (srec.record_type != record_type) {
+        throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                             "relation record_type mismatch at seq=" +
+                                 std::to_string(seq_idx));
+    }
+    // Enforce commitment-before-challenge for EVERY operand view!
+    for (const UnitTensorView& v : operand_views) {
+        require_view_committed(v);
+    }
+    ++next_seq_;
+    return srec;
 }
 
 const UnitCommittedTensor& UnitTensorRegistry::require_committed(
