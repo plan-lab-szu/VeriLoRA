@@ -31,6 +31,6 @@ suite-1 (`sha256-tai-cofactor-v1`) safe generators, and enforces BLS12-381
 canonical, canonical-infinity, on-curve, and prime-order subgroup checks on all
 serialized points. However, because it still checks openings with the legacy v1
 folding protocol (which lacks evaluation binding when cross terms are chosen
-after the challenge point is known) and has no zero-knowledge blinding/masking,
-this standalone test does not establish soundness for the full training
-statement.
+after the challenge point `u_in` is known; replaced by Bulletproofs/Hyrax IPA in
+`VLUNIT v1.0`) and has no zero-knowledge blinding/masking, this standalone test
+does not establish soundness for the full training statement.

@@ -38,4 +38,5 @@ suite-1 (`sha256-tai-cofactor-v1`) safe generators and full BLS12-381
 canonical, on-curve, and prime-order subgroup validation. The training trace does
 not yet contain these lookup commitments and openings, and the legacy v1 opening
 folding protocol checked here still lacks evaluation binding against a malicious
-prover (replaced by Bulletproofs/Hyrax IPA in `VLUNIT v1.0`).
+prover because cross terms are supplied after `u_in` is known (replaced by
+Bulletproofs/Hyrax IPA in `VLUNIT v1.0`).

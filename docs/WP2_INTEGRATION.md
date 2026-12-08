@@ -52,8 +52,10 @@ yet satisfy the whole-step verifier acceptance gate.
 
 Suite-1 (`sha256-tai-cofactor-v1`) independent safe generators and full
 BLS12-381 canonical, canonical-infinity, on-curve, and prime-order subgroup
-checks are now enforced across all file readers and pure-CPU standalone
-verifiers (`verilora-verify-opening`, `verilora-verify-linear`,
+checks are now enforced across all G1 file readers, semantic trace verification
+(`verilora-replay-transcript --check-openings/--check-update`; plain trace
+replay hashes opaque event strings without decoding points), and pure-CPU
+standalone verifiers (`verilora-verify-opening`, `verilora-verify-linear`,
 `verilora-verify-hadamard`, `verilora-verify-lookup`, and
 `verilora-replay-transcript`). However, the legacy v1 opening folding protocol
 used by those standalone tools still **lacks evaluation binding** (cross terms

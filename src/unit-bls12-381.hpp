@@ -111,10 +111,17 @@ UnitG1Affine g1_from_bytes_aff96(const std::uint8_t bytes[96]);
 void g1_to_bytes_aff96(const UnitG1Affine& point, std::uint8_t out[96]) noexcept;
 
 // Validate and convert GPU Montgomery Jacobian (X, Y, Z) to canonical affine G1.
-// Rejects non-canonical Fp limbs, off-curve points, and non-subgroup points.
+// Rejects non-canonical Fp limbs, malformed Z=0 infinity tuples, off-curve points,
+// and non-subgroup points.
 UnitG1Affine g1_from_mont_jacobian_checked(const std::uint32_t x[12],
                                             const std::uint32_t y[12],
                                             const std::uint32_t z[12]);
+
+// Parallel thread-safe batch conversion of contiguous 36-u32 (x[12], y[12], z[12])
+// Montgomery Jacobian points to validated canonical affine G1 points.
+std::vector<UnitG1Affine> g1_batch_from_mont_jacobian_checked(
+    const std::uint32_t* xyz_limbs,
+    std::size_t count);
 void g1_to_mont_jacobian(const UnitG1Affine& point,
                          std::uint32_t x[12],
                          std::uint32_t y[12],

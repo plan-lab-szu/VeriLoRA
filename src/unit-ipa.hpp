@@ -76,8 +76,9 @@ UnitIpaProof unit_ipa_prove_cpu(UnitTranscript& fs,
 //
 // TRUST CONTRACT (Generators & Transcript Precondition):
 // 1. The caller MUST supply `fs` in the protocol state AFTER the public statement
-//    (`statement.sha256`) and/or `REC_COMMIT_TENSOR` record has already absorbed
-//    the target commitment rows `C_rows` per VLUNIT v1.0 Section 7.3.
+//    (`statement.sha256`), `REC_COMMIT_TENSOR`, and/or inline lookup inverse
+//    commitments (`lu.inv.*`, `lum.inv.*`) have already absorbed the target
+//    commitment rows `C_rows` per VLUNIT v1.0 Section 7.3.
 // 2. For `unit_ipa_verify`, the caller MUST supply verifier-derived suite-1
 //    generators `G_col[0..2^d-1] = derive_safe_generators(1, "hyrax-col", 2^d)`
 //    and `U_ipa = derive_safe_generator(1, "hyrax-ipa-u", 0)`. Never pass

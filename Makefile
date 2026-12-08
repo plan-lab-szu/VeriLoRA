@@ -48,7 +48,7 @@ UNIT_CPU_OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(UNIT_CPU_NAMES)))
 COMMON_NAMES := bls12-381 ioutils commitment fr-tensor g1-tensor proof \
                 polynomial zkfc tlookup rescaling zk-relations verify-timing \
                 proof-transcript multilinear-opening safe-generators unit-ipa-gpu
-COMMON_OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(COMMON_NAMES))) $(UNIT_CPU_OBJS)
+COMMON_OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(COMMON_NAMES))) $(LEGACY_CPU_OBJ) $(UNIT_CPU_OBJS)
 TRAIN_OBJ := $(BUILD_DIR)/verilora-zk-training.o
 
 $(TRAIN_OBJ): src/tlookup.cuh src/zk-relations.cuh
@@ -62,7 +62,7 @@ $(BUILD_DIR)/safe-generators.o: src/safe-generators.cuh src/unit-bls12-381.hpp
 $(BUILD_DIR)/unit-ipa-gpu.o: src/unit-ipa-gpu.cuh src/safe-generators.cuh src/unit-ipa.hpp
 $(BUILD_DIR)/commitment.o: src/commitment.cuh src/safe-generators.cuh
 $(BUILD_DIR)/g1-tensor.o: src/g1-tensor.cuh src/proof-file-validation.cuh src/unit-bls12-381.hpp
-$(BUILD_DIR)/multilinear-opening.o: src/multilinear-opening.cuh src/proof-file-validation.cuh src/unit-bls12-381.hpp
+$(BUILD_DIR)/multilinear-opening.o: src/multilinear-opening.cuh src/legacy-opening-cpu.hpp src/proof-file-validation.cuh src/unit-bls12-381.hpp
 $(OPENING_TRACE_OBJ): src/opening-trace.cu src/opening-trace.cuh src/legacy-opening-cpu.hpp src/unit-bls12-381.hpp
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CPU_FLAGS) $(INCLUDES) -x c++ -c src/opening-trace.cu -o $@

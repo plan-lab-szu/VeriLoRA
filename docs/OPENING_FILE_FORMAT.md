@@ -19,6 +19,10 @@ malformed `z == 0` infinity encodings, off-curve points, and non-subgroup points
 | Public | `VLOPUB`, version byte `1`, zero byte; `rows`, `cols`; `rows` G1 points |
 | Proof | `VLOPRF`, version byte `1`, zero byte; claimed `Fr`; proof element count; that many G1 points |
 
+Note: the wire magic remains `VLOPUB`/`VLOPRF` version `1`, while generator
+derivation and transcript initialization changed to suite-1
+(`sha256-tai-cofactor-v1`). Any pre-suite-1 fixtures must be regenerated.
+
 Both processes initialize the Fiat-Shamir transcript with the
 `verilora-opening-file-v1` program domain, absorb
 `commitment.generator-suite = sha256-tai-cofactor-v1` and

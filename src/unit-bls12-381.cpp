@@ -826,6 +826,63 @@ UnitG1Affine g1_from_mont_jacobian_checked(const std::uint32_t x[12],
     return affine;
 }
 
+std::vector<UnitG1Affine> g1_batch_from_mont_jacobian_checked(
+    const std::uint32_t* xyz_limbs,
+    std::size_t count) {
+    std::vector<UnitG1Affine> out(count);
+    if (count == 0) return out;
+    if (!xyz_limbs) {
+        throw UnitProofError("ERR_BOUNDS", "null Montgomery Jacobian batch pointer");
+    }
+    const unsigned hw = std::thread::hardware_concurrency();
+    const std::size_t max_threads = hw == 0 ? 1 : std::min<std::size_t>(hw, 16);
+    const std::size_t threads =
+        (count < 128) ? 1 : std::max<std::size_t>(1, std::min(max_threads, count / 64));
+    if (threads <= 1) {
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::uint32_t* p = xyz_limbs + i * 36;
+            out[i] = g1_from_mont_jacobian_checked(p, p + 12, p + 24);
+        }
+        return out;
+    }
+
+    std::vector<std::exception_ptr> errors(threads);
+    {
+        struct BatchJoiner {
+            std::vector<std::thread> ths;
+            ~BatchJoiner() noexcept {
+                for (std::thread& th : ths) {
+                    if (th.joinable()) th.join();
+                }
+            }
+        } pool;
+        pool.ths.reserve(threads);
+        for (std::size_t t = 0; t < threads; ++t) {
+            const std::size_t begin = (count * t) / threads;
+            const std::size_t end = (count * (t + 1)) / threads;
+            auto task = [&, t, begin, end]() {
+                try {
+                    for (std::size_t i = begin; i < end; ++i) {
+                        const std::uint32_t* p = xyz_limbs + i * 36;
+                        out[i] = g1_from_mont_jacobian_checked(p, p + 12, p + 24);
+                    }
+                } catch (...) {
+                    errors[t] = std::current_exception();
+                }
+            };
+            try {
+                pool.ths.emplace_back(task);
+            } catch (const std::system_error&) {
+                task();
+            }
+        }
+    }
+    for (std::exception_ptr& err : errors) {
+        if (err) std::rethrow_exception(err);
+    }
+    return out;
+}
+
 void g1_to_mont_jacobian(const UnitG1Affine& point,
                          std::uint32_t x[12],
                          std::uint32_t y[12],
@@ -1014,6 +1071,10 @@ UnitG1Affine derive_safe_generator(std::uint16_t suite_id,
         throw UnitProofError("ERR_UNSUPPORTED_GENERATOR_SUITE",
                              "unsupported generator_suite_id=" +
                                  std::to_string(suite_id));
+    }
+    if (family_tag.empty() || family_tag.size() > 128) {
+        throw UnitProofError("ERR_BOUNDS",
+                             "safe generator family_tag length out of range");
     }
     std::string prefix = "VeriLoRA-G1-Gen-v1|";
     prefix += family_tag;

@@ -1,121 +1,24 @@
 #include "multilinear-opening.cuh"
+#include "legacy-opening-cpu.hpp"
 #include "proof-file-validation.cuh"
+#include "unit-bls12-381.hpp"
 
-#include <cstdlib>
-#include <iostream>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace {
+
+static_assert(sizeof(G1Jacobian_t) == 36 * sizeof(std::uint32_t),
+              "G1Jacobian_t must be packed as 36 uint32 limbs");
 
 void check_cuda(cudaError_t status, const char* operation) {
     if (status != cudaSuccess)
         throw std::runtime_error(std::string(operation) + ": " +
                                  cudaGetErrorString(status));
-}
-
-DEVICE bool multilinear_fp_equal_dev(const Fp_t& a, const Fp_t& b) {
-    for (uint i = 0; i < 12; ++i)
-        if (a.val[i] != b.val[i]) return false;
-    return true;
-}
-
-KERNEL void multilinear_g1_projective_equal_kernel(G1Jacobian_t a,
-                                               G1Jacobian_t b,
-                                               int* out) {
-    const bool a_zero = multilinear_fp_equal_dev(a.z, blstrs__fp__Fp_ZERO);
-    const bool b_zero = multilinear_fp_equal_dev(b.z, blstrs__fp__Fp_ZERO);
-    if (a_zero || b_zero) {
-        *out = (a_zero && b_zero) ? 1 : 0;
-        return;
-    }
-    const Fp_t a_z2 = blstrs__fp__Fp_mul(a.z, a.z);
-    const Fp_t b_z2 = blstrs__fp__Fp_mul(b.z, b.z);
-    const Fp_t a_z3 = blstrs__fp__Fp_mul(a_z2, a.z);
-    const Fp_t b_z3 = blstrs__fp__Fp_mul(b_z2, b.z);
-    const Fp_t lhs_x = blstrs__fp__Fp_mul(a.x, b_z2);
-    const Fp_t rhs_x = blstrs__fp__Fp_mul(b.x, a_z2);
-    const Fp_t lhs_y = blstrs__fp__Fp_mul(a.y, b_z3);
-    const Fp_t rhs_y = blstrs__fp__Fp_mul(b.y, a_z3);
-    *out = multilinear_fp_equal_dev(lhs_x, rhs_x) &&
-                   multilinear_fp_equal_dev(lhs_y, rhs_y)
-               ? 1
-               : 0;
-}
-
-bool multilinear_g1_equal(const G1Jacobian_t& a, const G1Jacobian_t& b) {
-    int* device_result = nullptr;
-    check_cuda(cudaMalloc(reinterpret_cast<void**>(&device_result),
-                          sizeof(int)),
-               "multilinear opening equality cudaMalloc");
-    multilinear_g1_projective_equal_kernel<<<1, 1>>>(a, b, device_result);
-    check_cuda(cudaGetLastError(), "multilinear opening equality kernel launch");
-    check_cuda(cudaDeviceSynchronize(),
-               "multilinear opening equality kernel synchronize");
-    int result = 0;
-    check_cuda(cudaMemcpy(&result, device_result, sizeof(int),
-                          cudaMemcpyDeviceToHost),
-               "multilinear opening equality cudaMemcpy");
-    check_cuda(cudaFree(device_result), "multilinear opening equality cudaFree");
-    return result == 1;
-}
-
-G1Jacobian_t multilinear_g1_mul(const G1Jacobian_t& point,
-                          const Fr_t& scalar) {
-    G1TensorJacobian point_tensor(1, point);
-    FrTensor scalar_tensor(1, &scalar);
-    return (point_tensor * scalar_tensor)(0);
-}
-
-G1Jacobian_t multilinear_g1_add(const G1Jacobian_t& a,
-                          const G1Jacobian_t& b) {
-    G1TensorJacobian lhs(1, a);
-    G1TensorJacobian rhs(1, b);
-    return (lhs + rhs)(0);
-}
-
-KERNEL void multilinear_fold_public_g1_kernel(
-    GLOBAL const G1Jacobian_t* input,
-    GLOBAL G1Jacobian_t* output,
-    Fr_t u,
-    uint old_size,
-    uint new_size) {
-    const uint gid = GET_GLOBAL_ID();
-    if (gid >= new_size) return;
-    const uint i0 = 2 * gid;
-    const uint i1 = i0 + 1;
-    const G1Jacobian_t zero = blstrs__g1__G1Affine_ZERO;
-    const G1Jacobian_t g0 = i0 < old_size ? input[i0] : zero;
-    const G1Jacobian_t g1 = i1 < old_size ? input[i1] : zero;
-    const Fr_t one = {1, 0, 0, 0, 0, 0, 0, 0};
-    const Fr_t one_minus_u = blstrs__scalar__Scalar_sub(one, u);
-    output[gid] = blstrs__g1__G1Affine_add(
-        G1Jacobian_mul(g0, one_minus_u), G1Jacobian_mul(g1, u));
-}
-
-G1Jacobian_t multilinear_fold_public_g1(const G1TensorJacobian& input,
-                                  const std::vector<Fr_t>& point,
-                                  const char* label) {
-    std::unique_ptr<G1TensorJacobian> current(
-        new G1TensorJacobian(input));
-    for (const Fr_t& challenge : point) {
-        const uint old_size = current->size;
-        const uint new_size = (old_size + 1) / 2;
-        std::unique_ptr<G1TensorJacobian> next(
-            new G1TensorJacobian(new_size));
-        multilinear_fold_public_g1_kernel<<<
-            (new_size + G1NumThread - 1) / G1NumThread, G1NumThread>>>(
-            current->gpu_data, next->gpu_data, challenge, old_size,
-            new_size);
-        check_cuda(cudaGetLastError(), "multilinear public G1 fold kernel launch");
-        check_cuda(cudaDeviceSynchronize(),
-                   "multilinear public G1 fold kernel synchronize");
-        current = std::move(next);
-    }
-    if (current->size != 1)
-        throw std::runtime_error(std::string(label) +
-                                 ": fold did not reduce to one point");
-    return (*current)(0);
 }
 
 DEVICE Fr_t multilinear_fr_normal_mul_dev(Fr_t a, Fr_t b) {
@@ -215,6 +118,9 @@ Fr_t prove_multilinear_opening(
     return (*scalars)(0);
 }
 
+// Legacy in-process opening verifier: copies public commitment and generator
+// buffers to host memory and performs all validation and group folding on pure
+// CPU via verify_legacy_multilinear_opening_cpu() (zero GPU kernel launches).
 bool verify_multilinear_opening(
     const Commitment& generator,
     const G1TensorJacobian& commitment,
@@ -225,18 +131,27 @@ bool verify_multilinear_opening(
     if (point.size() < row_log)
         throw std::runtime_error(
             "verify_multilinear_opening: point too short");
-    const std::vector<Fr_t> u_out(point.end() - row_log, point.end());
-    const std::vector<Fr_t> u_in(point.begin(), point.end() - row_log);
-    const uint rounds = u_in.size();
+    const uint rounds = static_cast<uint>(point.size() - row_log);
     if (proof.size() != 4 * rounds + 1)
         throw std::runtime_error(
             "verify_multilinear_opening: invalid proof length");
 
     try {
+        using namespace verilora_unit;
+
         proof_file_validation::require_canonical(opening);
+        UnitFr opening_cpu{};
+        for (std::size_t i = 0; i < 8; ++i) opening_cpu.limbs[i] = opening.val[i];
+
+        std::vector<UnitFr> point_cpu;
+        point_cpu.reserve(point.size());
         for (const Fr_t& coord : point) {
             proof_file_validation::require_canonical(coord);
+            UnitFr c{};
+            for (std::size_t i = 0; i < 8; ++i) c.limbs[i] = coord.val[i];
+            point_cpu.push_back(c);
         }
+
         std::vector<G1Jacobian_t> host_com(commitment.size);
         if (commitment.size > 0) {
             check_cuda(
@@ -246,45 +161,33 @@ bool verify_multilinear_opening(
                            cudaMemcpyDeviceToHost),
                 "verify_multilinear_opening commitment copy");
         }
-        for (const G1Jacobian_t& row : host_com) {
-            proof_file_validation::require_valid_g1(row);
+        const std::vector<UnitG1Affine> com_cpu =
+            g1_batch_from_mont_jacobian_checked(
+                reinterpret_cast<const std::uint32_t*>(host_com.data()),
+                host_com.size());
+
+        const std::vector<UnitG1Affine> proof_cpu =
+            g1_batch_from_mont_jacobian_checked(
+                reinterpret_cast<const std::uint32_t*>(proof.data()),
+                proof.size());
+
+        std::vector<G1Jacobian_t> host_gen(generator.size);
+        if (generator.size > 0) {
+            check_cuda(
+                cudaMemcpy(host_gen.data(), generator.gpu_data,
+                           static_cast<std::size_t>(generator.size) *
+                               sizeof(G1Jacobian_t),
+                           cudaMemcpyDeviceToHost),
+                "verify_multilinear_opening generator copy");
         }
-        for (const G1Jacobian_t& elem : proof) {
-            proof_file_validation::require_valid_g1(elem);
-        }
+        const std::vector<UnitG1Affine> gen_cpu =
+            g1_batch_from_mont_jacobian_checked(
+                reinterpret_cast<const std::uint32_t*>(host_gen.data()),
+                host_gen.size());
+
+        return verilora_legacy_cpu::verify_legacy_multilinear_opening_cpu(
+            gen_cpu, com_cpu, point_cpu, opening_cpu, proof_cpu);
     } catch (const std::exception&) {
         return false;
     }
-
-    G1Jacobian_t current = commitment.size == 1
-        ? commitment(0)
-        : multilinear_fold_public_g1(commitment, u_out,
-                               "multilinear row commitment");
-    const Fr_t one = {1, 0, 0, 0, 0, 0, 0, 0};
-    for (uint round = 0; round < rounds; ++round) {
-        const G1Jacobian_t& c00 = proof[4 * round];
-        const G1Jacobian_t& c01 = proof[4 * round + 1];
-        const G1Jacobian_t& c10 = proof[4 * round + 2];
-        const G1Jacobian_t& c11 = proof[4 * round + 3];
-        if (!multilinear_g1_equal(current, multilinear_g1_add(c00, c11))) return false;
-        const Fr_t u = u_in[round];
-        const Fr_t one_minus_u = one - u;
-        const Fr_t cross = u * one_minus_u;
-        G1Jacobian_t next = multilinear_g1_mul(c00, one_minus_u * one_minus_u);
-        next = multilinear_g1_add(next, multilinear_g1_mul(c01, cross));
-        next = multilinear_g1_add(next, multilinear_g1_mul(c10, cross));
-        next = multilinear_g1_add(next, multilinear_g1_mul(c11, u * u));
-        current = next;
-    }
-
-    const G1Jacobian_t final_generator = multilinear_fold_public_g1(
-        generator, u_in, "multilinear public generator");
-    try {
-        proof_file_validation::require_valid_g1(final_generator);
-    } catch (const std::exception&) {
-        return false;
-    }
-    if (!multilinear_g1_equal(final_generator, proof.back())) return false;
-    return multilinear_g1_equal(current,
-                          multilinear_g1_mul(final_generator, opening));
 }
