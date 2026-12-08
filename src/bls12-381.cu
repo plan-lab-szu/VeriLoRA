@@ -965,15 +965,18 @@ DEVICE blstrs__fp__Fp blstrs__fp__Fp_mul_default(blstrs__fp__Fp a, blstrs__fp__F
   return result;
 }
 
-#ifdef BLS12_381_CUH_CUDA
-DEVICE blstrs__fp__Fp blstrs__fp__Fp_mul(blstrs__fp__Fp a, blstrs__fp__Fp b) {
-  return blstrs__fp__Fp_mul_nvidia(a, b);
-}
-#else
+// Use portable CIOS Montgomery multiplication (`blstrs__fp__Fp_mul_default`)
+// instead of `blstrs__fp__Fp_mul_nvidia`. On sm_120 / CUDA 13, the NVIDIA
+// inline-PTX path produced deterministic out-of-bounds/misaligned `__local__`
+// reads inside `blstrs__g1__G1Affine_double` under `compute-sanitizer
+// --tool memcheck`. The split inline-PTX carry-chain helpers in
+// `blstrs__fp__Fp_mul_nvidia` / `blstrs__fp__Fp_reduce` are the suspected
+// compiler interaction, though the exact PTXAS lowering fault was not isolated.
+// Both paths compute the same Montgomery product `(a * b * R^{-1}) mod p`
+// without changing any field or curve constants.
 DEVICE blstrs__fp__Fp blstrs__fp__Fp_mul(blstrs__fp__Fp a, blstrs__fp__Fp b) {
   return blstrs__fp__Fp_mul_default(a, b);
 }
-#endif
 
 // Squaring is a special case of multiplication which can be done ~1.5x faster.
 // https://stackoverflow.com/a/16388571/1348497

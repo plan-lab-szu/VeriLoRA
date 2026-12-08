@@ -7,26 +7,45 @@ jobs=${BUILD_JOBS:-2}
 mkdir -p "$result_dir"
 make -C "$repo_dir" -j"$jobs"
 
+if [[ "${SKIP_HONEST_CONTROL:-0}" != "1" ]]; then
+  honest_log="$result_dir/honest-control.log"
+  set +e
+  "$repo_dir/build/verilora-zk-training" 1 64 >"$honest_log" 2>&1
+  honest_rc=$?
+  set -e
+  if [[ $honest_rc -ne 0 ]] || ! grep -Eq '^VERILORA_ZK_TRAINING_ACCEPT ' "$honest_log"; then
+    echo "honest control failed (rc=$honest_rc)" >&2
+    cat "$honest_log" >&2
+    exit 1
+  fi
+  echo "honest-control: accepted ($(grep -Em1 '^VERILORA_ZK_TRAINING_ACCEPT ' "$honest_log" | grep -Eo 'transcript_digest=0x[0-9a-f]{64}'))"
+fi
+
 run_reject() {
   local name=$1
-  shift
+  local expected=$2
+  shift 2
   local log="$result_dir/$name.log"
   set +e
   env "$@" "$repo_dir/build/verilora-zk-training" 1 64 >"$log" 2>&1
   local rc=$?
   set -e
-  if [[ $rc -ne 2 ]] || ! grep -q 'VERILORA_ZK_TRAINING_REJECT' "$log"; then
-    echo "tamper test failed: $name (rc=$rc)" >&2
+  local reject_count
+  reject_count=$(grep -Ec '^VERILORA_ZK_TRAINING_REJECT ' "$log" || true)
+  if [[ $rc -ne 2 ]] || [[ $reject_count -ne 1 ]] || \
+     ! grep -Eq "^VERILORA_ZK_TRAINING_REJECT (${expected})$" "$log"; then
+    echo "tamper test failed: $name (rc=$rc, reject_lines=$reject_count, expected=$expected)" >&2
+    cat "$log" >&2
     exit 1
   fi
-  echo "$name: rejected"
+  echo "$name: rejected ($(grep -Em1 '^VERILORA_ZK_TRAINING_REJECT ' "$log"))"
 }
 
-run_reject full-output VERILORA_FULL_TAMPER=1
-run_reject rms-forward VERILORA_NONLINEAR_TAMPER=rms-forward
-run_reject silu-hadamard VERILORA_NONLINEAR_TAMPER=silu-hadamard
-run_reject update VERILORA_UPDATE_TAMPER=1
-run_reject gradient-a-commitment VERILORA_COMMITMENT_TAMPER=gradient-a
-run_reject weight-a-next-commitment VERILORA_COMMITMENT_TAMPER=weight-a-next
+run_reject full-output 'tampered-output mismatch' VERILORA_FULL_TAMPER=1
+run_reject rms-forward 'rms1/output mismatch' VERILORA_NONLINEAR_TAMPER=rms-forward
+run_reject silu-hadamard 'silu-hadamard: multi_hadamard_sumchecks: claim != p\(0\) \+ p\(1\)|silu-hadamard/terminal mismatch' VERILORA_NONLINEAR_TAMPER=silu-hadamard
+run_reject update 'A-update mismatch' VERILORA_UPDATE_TAMPER=1
+run_reject gradient-a-commitment 'dA-opening: multilinear opening rejected' VERILORA_COMMITMENT_TAMPER=gradient-a
+run_reject weight-a-next-commitment 'A-next-opening: multilinear opening rejected' VERILORA_COMMITMENT_TAMPER=weight-a-next
 
 echo "all tamper cases rejected; logs: $result_dir"

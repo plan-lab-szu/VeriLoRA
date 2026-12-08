@@ -100,8 +100,13 @@ void zkrel_prove_hadamard(const FrTensor& out,
     std::vector<Polynomial> proof;
     const Fr_t output_claim = out_padded(u);
     proof_transcript_absorb_fr("hadamard.output-claim", output_claim);
-    const Fr_t final_claim = multi_hadamard_sumchecks(
-        output_claim, {left_padded, right_padded}, u, v, proof);
+    Fr_t final_claim;
+    try {
+        final_claim = multi_hadamard_sumchecks(
+            output_claim, {left_padded, right_padded}, u, v, proof);
+    } catch (const std::exception& error) {
+        throw std::runtime_error(tag + ": " + error.what());
+    }
     proof_transcript_absorb_fr("hadamard.final-claim", final_claim);
     const Fr_t left_claim = left_padded(v);
     const Fr_t right_claim = right_padded(v);

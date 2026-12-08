@@ -1,11 +1,161 @@
-
-#include <iostream>
+#include <cstdint>
+#include <fstream>
 #include <iomanip>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "fr-tensor.cuh"
 #include "g1-tensor.cuh"
 #include "ioutils.cuh"
 
 using namespace std;
+
+namespace {
+
+void check_g1_cuda(cudaError_t status, const char* context) {
+    if (status != cudaSuccess) {
+        throw std::runtime_error(
+            std::string("G1Tensor: ") + context + ": " +
+            cudaGetErrorString(status));
+    }
+}
+
+size_t checked_byte_size(uint64_t count, size_t elem_size, const char* context) {
+    if (count > std::numeric_limits<size_t>::max() / elem_size) {
+        throw std::runtime_error(
+            std::string("G1Tensor: ") + context + ": allocation size overflow");
+    }
+    return static_cast<size_t>(count) * elem_size;
+}
+
+template <typename T>
+class DeviceBuffer {
+ public:
+    DeviceBuffer() = default;
+
+    DeviceBuffer(uint64_t count, const char* context) {
+        if (count == 0) return;
+        const size_t bytes = checked_byte_size(count, sizeof(T), context);
+        check_g1_cuda(cudaMalloc(reinterpret_cast<void**>(&ptr_), bytes),
+                      context);
+    }
+
+    ~DeviceBuffer() noexcept {
+        if (ptr_) cudaFree(ptr_);
+    }
+
+    DeviceBuffer(const DeviceBuffer&) = delete;
+    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+
+    DeviceBuffer(DeviceBuffer&& other) noexcept : ptr_(other.ptr_) {
+        other.ptr_ = nullptr;
+    }
+
+    DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
+        if (this != &other) {
+            if (ptr_) cudaFree(ptr_);
+            ptr_ = other.ptr_;
+            other.ptr_ = nullptr;
+        }
+        return *this;
+    }
+
+    T* get() const noexcept { return ptr_; }
+
+    T* release() noexcept {
+        T* out = ptr_;
+        ptr_ = nullptr;
+        return out;
+    }
+
+    void swap(DeviceBuffer& other) noexcept {
+        std::swap(ptr_, other.ptr_);
+    }
+
+    void reset(T* ptr = nullptr) noexcept {
+        if (ptr_) cudaFree(ptr_);
+        ptr_ = ptr;
+    }
+
+ private:
+    T* ptr_ = nullptr;
+};
+
+template <typename T>
+uint checked_file_count(const string& filename, const char* context) {
+    std::ifstream input(filename, std::ios::binary | std::ios::ate);
+    if (!input) {
+        throw std::runtime_error(
+            std::string("G1Tensor: ") + context + ": failed to open " + filename);
+    }
+    const std::streamoff byte_size = input.tellg();
+    if (byte_size < 0 || static_cast<uint64_t>(byte_size) % sizeof(T) != 0) {
+        throw std::runtime_error(
+            std::string("G1Tensor: ") + context + ": invalid file size");
+    }
+    const uint64_t count = static_cast<uint64_t>(byte_size) / sizeof(T);
+    if (count > std::numeric_limits<uint>::max()) {
+        throw std::runtime_error(
+            std::string("G1Tensor: ") + context + ": element count overflow");
+    }
+    return static_cast<uint>(count);
+}
+
+template <typename T>
+void load_device_bin(const string& filename, T* dst, uint count, const char* context) {
+    const size_t bytes = checked_byte_size(count, sizeof(T), context);
+    if (bytes == 0) return;
+    std::ifstream input(filename, std::ios::binary);
+    if (!input) {
+        throw std::runtime_error(
+            std::string("G1Tensor: ") + context + ": failed to open " + filename);
+    }
+    std::vector<char> host(bytes);
+    input.read(host.data(), static_cast<std::streamsize>(bytes));
+    if (!input || static_cast<size_t>(input.gcount()) != bytes) {
+        throw std::runtime_error(
+            std::string("G1Tensor: ") + context + ": short read on " + filename);
+    }
+    check_g1_cuda(cudaMemcpy(dst, host.data(), bytes, cudaMemcpyHostToDevice),
+                  context);
+}
+
+template <typename T>
+void save_device_bin(const string& filename, const T* src, uint count, const char* context) {
+    const size_t bytes = checked_byte_size(count, sizeof(T), context);
+    std::vector<char> host(bytes);
+    if (bytes > 0) {
+        check_g1_cuda(cudaMemcpy(host.data(), src, bytes, cudaMemcpyDeviceToHost),
+                      context);
+    }
+    std::ofstream output(filename, std::ios::binary | std::ios::trunc);
+    if (!output) {
+        throw std::runtime_error(
+            std::string("G1Tensor: ") + context + ": failed to open " + filename);
+    }
+    if (bytes > 0) {
+        output.write(host.data(), static_cast<std::streamsize>(bytes));
+    }
+    if (!output.good()) {
+        throw std::runtime_error(
+            std::string("G1Tensor: ") + context + ": write failed on " + filename);
+    }
+}
+
+uint g1_grid_size(uint n) {
+    return (n + G1NumThread - 1) / G1NumThread;
+}
+
+void check_kernel(const char* launch_ctx, const char* sync_ctx) {
+    check_g1_cuda(cudaGetLastError(), launch_ctx);
+    check_g1_cuda(cudaDeviceSynchronize(), sync_ctx);
+}
+
+}  // namespace
 
 
 DEVICE Fp_t Fp_minus(Fp_t a) {
@@ -49,13 +199,20 @@ G1Tensor::G1Tensor(uint size): size(size) {}
 
 G1TensorAffine::G1TensorAffine(const G1TensorAffine& t): G1Tensor(t.size), gpu_data(nullptr)
 {
-    cudaMalloc((void **)&gpu_data, sizeof(G1Affine_t) * size);
-    cudaMemcpy(gpu_data, t.gpu_data, sizeof(G1Affine_t) * size, cudaMemcpyDeviceToDevice);
+    DeviceBuffer<G1Affine_t> buf(size, "affine copy cudaMalloc");
+    if (size > 0) {
+        check_g1_cuda(
+            cudaMemcpy(buf.get(), t.gpu_data, checked_byte_size(size, sizeof(G1Affine_t), "affine copy"),
+                       cudaMemcpyDeviceToDevice),
+            "affine copy cudaMemcpy");
+    }
+    gpu_data = buf.release();
 }
 
 G1TensorAffine::G1TensorAffine(uint size): G1Tensor(size), gpu_data(nullptr)
 {
-    cudaMalloc((void **)&gpu_data, sizeof(G1Affine_t) * size);
+    DeviceBuffer<G1Affine_t> buf(size, "affine alloc cudaMalloc");
+    gpu_data = buf.release();
 }
 
 KERNEL void G1Affine_assign_broadcast(GLOBAL G1Affine_t* arr, GLOBAL G1Affine_t g, uint n)
@@ -67,38 +224,51 @@ KERNEL void G1Affine_assign_broadcast(GLOBAL G1Affine_t* arr, GLOBAL G1Affine_t 
 
 G1TensorAffine::G1TensorAffine(uint size, const G1Affine_t& g): G1Tensor(size), gpu_data(nullptr)
 {
-    cudaMalloc((void **)&gpu_data, sizeof(G1Affine_t) * size);
-    G1Affine_assign_broadcast<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, g, size);
-    cudaDeviceSynchronize();
+    DeviceBuffer<G1Affine_t> buf(size, "affine broadcast cudaMalloc");
+    if (size > 0) {
+        G1Affine_assign_broadcast<<<g1_grid_size(size), G1NumThread>>>(buf.get(), g, size);
+        check_kernel("G1Affine_assign_broadcast launch", "G1Affine_assign_broadcast synchronize");
+    }
+    gpu_data = buf.release();
 }
 
 G1TensorAffine::G1TensorAffine(uint size, const G1Affine_t* cpu_data): G1Tensor(size), gpu_data(nullptr)
 {
-    cudaMalloc((void **)&gpu_data, sizeof(G1Affine_t) * size);
-    cudaMemcpy(gpu_data, cpu_data, sizeof(G1Affine_t) * size, cudaMemcpyHostToDevice);
+    DeviceBuffer<G1Affine_t> buf(size, "affine host-init cudaMalloc");
+    if (size > 0) {
+        check_g1_cuda(
+            cudaMemcpy(buf.get(), cpu_data, checked_byte_size(size, sizeof(G1Affine_t), "affine host-init"),
+                       cudaMemcpyHostToDevice),
+            "affine host-init cudaMemcpy");
+    }
+    gpu_data = buf.release();
 }
 
 G1TensorAffine::~G1TensorAffine()
 {
-    cudaFree(gpu_data);
+    if (gpu_data) cudaFree(gpu_data);
     gpu_data = nullptr;
 }
 
 void G1TensorAffine::save(const string& filename) const
 {
-    savebin(filename, gpu_data, size * sizeof(G1Affine_t));
+    save_device_bin(filename, gpu_data, size, "affine save");
 }
 
-G1TensorAffine::G1TensorAffine(const string& filename): G1Tensor(findsize(filename) / sizeof(G1Affine_t)), gpu_data(nullptr)
+G1TensorAffine::G1TensorAffine(const string& filename)
+    : G1Tensor(checked_file_count<G1Affine_t>(filename, "affine load")), gpu_data(nullptr)
 {
-    cudaMalloc((void **)&gpu_data, size * sizeof(G1Affine_t));
-    loadbin(filename, gpu_data, size * sizeof(G1Affine_t));
+    DeviceBuffer<G1Affine_t> buf(size, "affine load cudaMalloc");
+    load_device_bin(filename, buf.get(), size, "affine load");
+    gpu_data = buf.release();
 }
 
 G1Affine_t G1TensorAffine::operator()(uint idx) const
 {
-    G1Affine_t out;
-    cudaMemcpy(&out, gpu_data + idx, sizeof(G1Affine_t), cudaMemcpyDeviceToHost);
+    if (idx >= size) throw std::out_of_range("G1TensorAffine: index out of range");
+    G1Affine_t out{};
+    check_g1_cuda(cudaMemcpy(&out, gpu_data + idx, sizeof(G1Affine_t), cudaMemcpyDeviceToHost),
+                  "affine operator() cudaMemcpy");
     return out;
 }
 
@@ -112,8 +282,10 @@ KERNEL void G1_affine_elementwise_minus(GLOBAL G1Affine_t* arr_in, GLOBAL G1Affi
 G1TensorAffine G1TensorAffine::operator-() const
 {
     G1TensorAffine out(size);
-    G1_affine_elementwise_minus<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, out.gpu_data, size);
-    cudaDeviceSynchronize();
+    if (size > 0) {
+        G1_affine_elementwise_minus<<<g1_grid_size(size), G1NumThread>>>(gpu_data, out.gpu_data, size);
+        check_kernel("G1_affine_elementwise_minus launch", "G1_affine_elementwise_minus synchronize");
+    }
     return out;
 }
 
@@ -122,19 +294,32 @@ G1TensorAffine G1TensorAffine::operator-() const
 
 G1TensorJacobian::G1TensorJacobian(const G1TensorJacobian& t): G1Tensor(t.size), gpu_data(nullptr)
 {
-    cudaMalloc((void **)&gpu_data, sizeof(G1Jacobian_t) * size);
-    cudaMemcpy(gpu_data, t.gpu_data, sizeof(G1Jacobian_t) * size, cudaMemcpyDeviceToDevice);
+    DeviceBuffer<G1Jacobian_t> buf(size, "copy cudaMalloc");
+    if (size > 0) {
+        check_g1_cuda(
+            cudaMemcpy(buf.get(), t.gpu_data, checked_byte_size(size, sizeof(G1Jacobian_t), "copy"),
+                       cudaMemcpyDeviceToDevice),
+            "copy cudaMemcpy");
+    }
+    gpu_data = buf.release();
 }
 
 G1TensorJacobian::G1TensorJacobian(uint size): G1Tensor(size), gpu_data(nullptr)
 {
-    cudaMalloc((void **)&gpu_data, sizeof(G1Jacobian_t) * size);
+    DeviceBuffer<G1Jacobian_t> buf(size, "alloc cudaMalloc");
+    gpu_data = buf.release();
 }
 
 G1TensorJacobian::G1TensorJacobian(uint size, const G1Jacobian_t* cpu_data): G1Tensor(size), gpu_data(nullptr)
 {
-    cudaMalloc((void **)&gpu_data, sizeof(G1Jacobian_t) * size);
-    cudaMemcpy(gpu_data, cpu_data, sizeof(G1Jacobian_t) * size, cudaMemcpyHostToDevice);
+    DeviceBuffer<G1Jacobian_t> buf(size, "host-init cudaMalloc");
+    if (size > 0) {
+        check_g1_cuda(
+            cudaMemcpy(buf.get(), cpu_data, checked_byte_size(size, sizeof(G1Jacobian_t), "host-init"),
+                       cudaMemcpyHostToDevice),
+            "host-init cudaMemcpy");
+    }
+    gpu_data = buf.release();
 }
 
 KERNEL void G1Jacobian_assign_broadcast(GLOBAL G1Jacobian_t* arr, G1Jacobian_t g, uint n)
@@ -146,9 +331,12 @@ KERNEL void G1Jacobian_assign_broadcast(GLOBAL G1Jacobian_t* arr, G1Jacobian_t g
 
 G1TensorJacobian::G1TensorJacobian(uint size, const G1Jacobian_t& g): G1Tensor(size), gpu_data(nullptr)
 {
-    cudaMalloc((void **)&gpu_data, sizeof(G1Jacobian_t) * size);
-    G1Jacobian_assign_broadcast<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, g, size);
-    cudaDeviceSynchronize();
+    DeviceBuffer<G1Jacobian_t> buf(size, "broadcast cudaMalloc");
+    if (size > 0) {
+        G1Jacobian_assign_broadcast<<<g1_grid_size(size), G1NumThread>>>(buf.get(), g, size);
+        check_kernel("G1Jacobian_assign_broadcast launch", "G1Jacobian_assign_broadcast synchronize");
+    }
+    gpu_data = buf.release();
 }
 
 KERNEL void G1_affine_to_jacobian(GLOBAL G1Affine_t* arr_affine, GLOBAL G1Jacobian_t* arr_jacobian, uint n)
@@ -160,32 +348,38 @@ KERNEL void G1_affine_to_jacobian(GLOBAL G1Affine_t* arr_affine, GLOBAL G1Jacobi
 
 G1TensorJacobian::G1TensorJacobian(const G1TensorAffine& affine_tensor): G1Tensor(affine_tensor.size), gpu_data(nullptr)
 {
-    cudaMalloc((void **)&gpu_data, sizeof(G1Jacobian_t) * size);
-    G1_affine_to_jacobian<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(affine_tensor.gpu_data, gpu_data, size);
-    cudaDeviceSynchronize();
+    DeviceBuffer<G1Jacobian_t> buf(size, "affine-to-jacobian cudaMalloc");
+    if (size > 0) {
+        G1_affine_to_jacobian<<<g1_grid_size(size), G1NumThread>>>(affine_tensor.gpu_data, buf.get(), size);
+        check_kernel("G1_affine_to_jacobian launch", "G1_affine_to_jacobian synchronize");
+    }
+    gpu_data = buf.release();
 }
 
 G1TensorJacobian::~G1TensorJacobian()
 {
-    cudaFree(gpu_data);
+    if (gpu_data) cudaFree(gpu_data);
     gpu_data = nullptr;
 }
 
 void G1TensorJacobian::save(const string& filename) const
 {
-    savebin(filename, gpu_data, size * sizeof(G1Jacobian_t));
+    save_device_bin(filename, gpu_data, size, "jacobian save");
 }
 
-G1TensorJacobian::G1TensorJacobian(const string& filename): G1Tensor(findsize(filename) / sizeof(G1Jacobian_t)), gpu_data(nullptr)
+G1TensorJacobian::G1TensorJacobian(const string& filename)
+    : G1Tensor(checked_file_count<G1Jacobian_t>(filename, "jacobian load")), gpu_data(nullptr)
 {
-    cudaMalloc((void **)&gpu_data, size * sizeof(G1Jacobian_t));
-    loadbin(filename, gpu_data, size * sizeof(G1Jacobian_t));
+    DeviceBuffer<G1Jacobian_t> buf(size, "jacobian load cudaMalloc");
+    load_device_bin(filename, buf.get(), size, "jacobian load");
+    gpu_data = buf.release();
 }
 
 G1Jacobian_t G1TensorJacobian::operator()(uint idx) const
 {
-	G1Jacobian_t out;
-	cudaMemcpy(&out, gpu_data + idx, sizeof(G1Jacobian_t), cudaMemcpyDeviceToHost);
+	if (idx >= size) throw std::out_of_range("G1TensorJacobian: index out of range");
+	G1Jacobian_t out{};
+	check_g1_cuda(cudaMemcpy(&out, gpu_data + idx, sizeof(G1Jacobian_t), cudaMemcpyDeviceToHost), "operator() cudaMemcpy");
 	return out;
 }
 
@@ -199,8 +393,10 @@ KERNEL void G1_jacobian_elementwise_minus(GLOBAL G1Jacobian_t* arr_in, GLOBAL G1
 G1TensorJacobian G1TensorJacobian::operator-() const
 {
     G1TensorJacobian out(size);
-    G1_jacobian_elementwise_minus<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, out.gpu_data, size);
-    cudaDeviceSynchronize();
+    if (size > 0) {
+        G1_jacobian_elementwise_minus<<<g1_grid_size(size), G1NumThread>>>(gpu_data, out.gpu_data, size);
+        check_kernel("G1_jacobian_elementwise_minus launch", "G1_jacobian_elementwise_minus synchronize");
+    }
     return out;
 }
 
@@ -236,63 +432,95 @@ G1TensorJacobian G1TensorJacobian::operator+(const G1TensorJacobian& t) const
 {
 	if (size != t.size) throw std::runtime_error("Incompatible dimensions");
 	G1TensorJacobian out(size);
-	G1_jacobian_elementwise_add<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, t.gpu_data, out.gpu_data, size);
-	cudaDeviceSynchronize();
+	if (size > 0) {
+		G1_jacobian_elementwise_add<<<g1_grid_size(size), G1NumThread>>>(gpu_data, t.gpu_data, out.gpu_data, size);
+		check_kernel("G1_jacobian_elementwise_add launch", "G1_jacobian_elementwise_add synchronize");
+	}
 	return out;
 }
-    
+
 G1TensorJacobian G1TensorJacobian::operator+(const G1TensorAffine& t) const
 {
 	if (size != t.size) throw std::runtime_error("Incompatible dimensions");
 	G1TensorJacobian out(size);
-	G1_jacobian_elementwise_madd<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, t.gpu_data, out.gpu_data, size);
-	cudaDeviceSynchronize();
+	if (size > 0) {
+		G1_jacobian_elementwise_madd<<<g1_grid_size(size), G1NumThread>>>(gpu_data, t.gpu_data, out.gpu_data, size);
+		check_kernel("G1_jacobian_elementwise_madd launch", "G1_jacobian_elementwise_madd synchronize");
+	}
 	return out;
 }
 
 G1TensorJacobian G1TensorJacobian::operator+(const G1Jacobian_t& x) const
 {
 	G1TensorJacobian out(size);
-	G1_jacobian_broadcast_add<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, x, out.gpu_data, size);
-	cudaDeviceSynchronize();
+	if (size > 0) {
+		G1_jacobian_broadcast_add<<<g1_grid_size(size), G1NumThread>>>(gpu_data, x, out.gpu_data, size);
+		check_kernel("G1_jacobian_broadcast_add launch", "G1_jacobian_broadcast_add synchronize");
+	}
 	return out;
 }
 
 G1TensorJacobian G1TensorJacobian::operator+(const G1Affine_t& x) const
 {
 	G1TensorJacobian out(size);
-	G1_jacobian_broadcast_madd<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, x, out.gpu_data, size);
-	cudaDeviceSynchronize();
+	if (size > 0) {
+		G1_jacobian_broadcast_madd<<<g1_grid_size(size), G1NumThread>>>(gpu_data, x, out.gpu_data, size);
+		check_kernel("G1_jacobian_broadcast_madd launch", "G1_jacobian_broadcast_madd synchronize");
+	}
 	return out;
 }
 
 G1TensorJacobian& G1TensorJacobian::operator+=(const G1TensorJacobian& t)
 {
 	if (size != t.size) throw std::runtime_error("Incompatible dimensions");
-	G1_jacobian_elementwise_add<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, t.gpu_data, gpu_data, size);
-	cudaDeviceSynchronize();
+	if (size > 0) {
+		DeviceBuffer<G1Jacobian_t> tmp(size, "operator+= cudaMalloc");
+		G1_jacobian_elementwise_add<<<g1_grid_size(size), G1NumThread>>>(gpu_data, t.gpu_data, tmp.get(), size);
+		check_kernel("G1_jacobian_elementwise_add launch", "G1_jacobian_elementwise_add synchronize");
+		G1Jacobian_t* old_ptr = gpu_data;
+		gpu_data = tmp.release();
+		tmp.reset(old_ptr);
+	}
 	return *this;
 }
-    
+
 G1TensorJacobian& G1TensorJacobian::operator+=(const G1TensorAffine& t)
 {
 	if (size != t.size) throw std::runtime_error("Incompatible dimensions");
-	G1_jacobian_elementwise_madd<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, t.gpu_data, gpu_data, size);
-	cudaDeviceSynchronize();
+	if (size > 0) {
+		DeviceBuffer<G1Jacobian_t> tmp(size, "operator+= affine cudaMalloc");
+		G1_jacobian_elementwise_madd<<<g1_grid_size(size), G1NumThread>>>(gpu_data, t.gpu_data, tmp.get(), size);
+		check_kernel("G1_jacobian_elementwise_madd launch", "G1_jacobian_elementwise_madd synchronize");
+		G1Jacobian_t* old_ptr = gpu_data;
+		gpu_data = tmp.release();
+		tmp.reset(old_ptr);
+	}
 	return *this;
 }
 
 G1TensorJacobian& G1TensorJacobian::operator+=(const G1Jacobian_t& x)
 {
-	G1_jacobian_broadcast_add<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, x, gpu_data, size);
-	cudaDeviceSynchronize();
+	if (size > 0) {
+		DeviceBuffer<G1Jacobian_t> tmp(size, "operator+= broadcast cudaMalloc");
+		G1_jacobian_broadcast_add<<<g1_grid_size(size), G1NumThread>>>(gpu_data, x, tmp.get(), size);
+		check_kernel("G1_jacobian_broadcast_add launch", "G1_jacobian_broadcast_add synchronize");
+		G1Jacobian_t* old_ptr = gpu_data;
+		gpu_data = tmp.release();
+		tmp.reset(old_ptr);
+	}
 	return *this;
 }
 
 G1TensorJacobian& G1TensorJacobian::operator+=(const G1Affine_t& x)
 {
-	G1_jacobian_broadcast_madd<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, x, gpu_data, size);
-	cudaDeviceSynchronize();
+	if (size > 0) {
+		DeviceBuffer<G1Jacobian_t> tmp(size, "operator+= broadcast affine cudaMalloc");
+		G1_jacobian_broadcast_madd<<<g1_grid_size(size), G1NumThread>>>(gpu_data, x, tmp.get(), size);
+		check_kernel("G1_jacobian_broadcast_madd launch", "G1_jacobian_broadcast_madd synchronize");
+		G1Jacobian_t* old_ptr = gpu_data;
+		gpu_data = tmp.release();
+		tmp.reset(old_ptr);
+	}
 	return *this;
 }
 
@@ -328,63 +556,95 @@ G1TensorJacobian G1TensorJacobian::operator-(const G1TensorJacobian& t) const
 {
 	if (size != t.size) throw std::runtime_error("Incompatible dimensions");
 	G1TensorJacobian out(size);
-	G1_jacobian_elementwise_sub<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, t.gpu_data, out.gpu_data, size);
-	cudaDeviceSynchronize();
+	if (size > 0) {
+		G1_jacobian_elementwise_sub<<<g1_grid_size(size), G1NumThread>>>(gpu_data, t.gpu_data, out.gpu_data, size);
+		check_kernel("G1_jacobian_elementwise_sub launch", "G1_jacobian_elementwise_sub synchronize");
+	}
 	return out;
 }
-    
+
 G1TensorJacobian G1TensorJacobian::operator-(const G1TensorAffine& t) const
 {
 	if (size != t.size) throw std::runtime_error("Incompatible dimensions");
 	G1TensorJacobian out(size);
-	G1_jacobian_elementwise_msub<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, t.gpu_data, out.gpu_data, size);
-	cudaDeviceSynchronize();
+	if (size > 0) {
+		G1_jacobian_elementwise_msub<<<g1_grid_size(size), G1NumThread>>>(gpu_data, t.gpu_data, out.gpu_data, size);
+		check_kernel("G1_jacobian_elementwise_msub launch", "G1_jacobian_elementwise_msub synchronize");
+	}
 	return out;
 }
 
 G1TensorJacobian G1TensorJacobian::operator-(const G1Jacobian_t& x) const
 {
 	G1TensorJacobian out(size);
-	G1_jacobian_broadcast_sub<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, x, out.gpu_data, size);
-	cudaDeviceSynchronize();
+	if (size > 0) {
+		G1_jacobian_broadcast_sub<<<g1_grid_size(size), G1NumThread>>>(gpu_data, x, out.gpu_data, size);
+		check_kernel("G1_jacobian_broadcast_sub launch", "G1_jacobian_broadcast_sub synchronize");
+	}
 	return out;
 }
 
 G1TensorJacobian G1TensorJacobian::operator-(const G1Affine_t& x) const
 {
 	G1TensorJacobian out(size);
-	G1_jacobian_broadcast_msub<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, x, out.gpu_data, size);
-	cudaDeviceSynchronize();
+	if (size > 0) {
+		G1_jacobian_broadcast_msub<<<g1_grid_size(size), G1NumThread>>>(gpu_data, x, out.gpu_data, size);
+		check_kernel("G1_jacobian_broadcast_msub launch", "G1_jacobian_broadcast_msub synchronize");
+	}
 	return out;
 }
 
 G1TensorJacobian& G1TensorJacobian::operator-=(const G1TensorJacobian& t)
 {
 	if (size != t.size) throw std::runtime_error("Incompatible dimensions");
-	G1_jacobian_elementwise_sub<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, t.gpu_data, gpu_data, size);
-	cudaDeviceSynchronize();
+	if (size > 0) {
+		DeviceBuffer<G1Jacobian_t> tmp(size, "operator-= cudaMalloc");
+		G1_jacobian_elementwise_sub<<<g1_grid_size(size), G1NumThread>>>(gpu_data, t.gpu_data, tmp.get(), size);
+		check_kernel("G1_jacobian_elementwise_sub launch", "G1_jacobian_elementwise_sub synchronize");
+		G1Jacobian_t* old_ptr = gpu_data;
+		gpu_data = tmp.release();
+		tmp.reset(old_ptr);
+	}
 	return *this;
 }
-    
+
 G1TensorJacobian& G1TensorJacobian::operator-=(const G1TensorAffine& t)
 {
 	if (size != t.size) throw std::runtime_error("Incompatible dimensions");
-	G1_jacobian_elementwise_msub<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, t.gpu_data, gpu_data, size);
-	cudaDeviceSynchronize();
+	if (size > 0) {
+		DeviceBuffer<G1Jacobian_t> tmp(size, "operator-= affine cudaMalloc");
+		G1_jacobian_elementwise_msub<<<g1_grid_size(size), G1NumThread>>>(gpu_data, t.gpu_data, tmp.get(), size);
+		check_kernel("G1_jacobian_elementwise_msub launch", "G1_jacobian_elementwise_msub synchronize");
+		G1Jacobian_t* old_ptr = gpu_data;
+		gpu_data = tmp.release();
+		tmp.reset(old_ptr);
+	}
 	return *this;
 }
 
 G1TensorJacobian& G1TensorJacobian::operator-=(const G1Jacobian_t& x)
 {
-	G1_jacobian_broadcast_sub<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, x, gpu_data, size);
-	cudaDeviceSynchronize();
+	if (size > 0) {
+		DeviceBuffer<G1Jacobian_t> tmp(size, "operator-= broadcast cudaMalloc");
+		G1_jacobian_broadcast_sub<<<g1_grid_size(size), G1NumThread>>>(gpu_data, x, tmp.get(), size);
+		check_kernel("G1_jacobian_broadcast_sub launch", "G1_jacobian_broadcast_sub synchronize");
+		G1Jacobian_t* old_ptr = gpu_data;
+		gpu_data = tmp.release();
+		tmp.reset(old_ptr);
+	}
 	return *this;
 }
 
 G1TensorJacobian& G1TensorJacobian::operator-=(const G1Affine_t& x)
 {
-	G1_jacobian_broadcast_msub<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, x, gpu_data, size);
-	cudaDeviceSynchronize();
+	if (size > 0) {
+		DeviceBuffer<G1Jacobian_t> tmp(size, "operator-= broadcast affine cudaMalloc");
+		G1_jacobian_broadcast_msub<<<g1_grid_size(size), G1NumThread>>>(gpu_data, x, tmp.get(), size);
+		check_kernel("G1_jacobian_broadcast_msub launch", "G1_jacobian_broadcast_msub synchronize");
+		G1Jacobian_t* old_ptr = gpu_data;
+		gpu_data = tmp.release();
+		tmp.reset(old_ptr);
+	}
 	return *this;
 }
 
@@ -414,39 +674,28 @@ KERNEL void G1Jacobian_sum_reduction(GLOBAL G1Jacobian_t *arr, GLOBAL G1Jacobian
 
 G1Jacobian_t G1TensorJacobian::sum() const
 {
-    G1Jacobian_t *ptr_input, *ptr_output;
+    if (size == 0) throw std::runtime_error("G1TensorJacobian::sum: empty tensor");
     uint curSize = size;
-    auto check_cuda = [](cudaError_t status, const char* operation) {
-        if (status != cudaSuccess) {
-            throw std::runtime_error(
-                std::string("G1TensorJacobian::sum: ") + operation +
-                ": " + cudaGetErrorString(status));
-        }
-    };
-    check_cuda(cudaMalloc((void**)&ptr_input, size * sizeof(G1Jacobian_t)), "cudaMalloc input");
-    check_cuda(cudaMalloc((void**)&ptr_output, ((size + 1) / 2) * sizeof(G1Jacobian_t)), "cudaMalloc output");
-    check_cuda(cudaMemcpy(ptr_input, gpu_data, size * sizeof(G1Jacobian_t), cudaMemcpyDeviceToDevice), "cudaMemcpy input");
+    const uint64_t outCount = (static_cast<uint64_t>(size) + 1) / 2;
+    DeviceBuffer<G1Jacobian_t> buf_input(size, "sum cudaMalloc input");
+    DeviceBuffer<G1Jacobian_t> buf_output(outCount, "sum cudaMalloc output");
+    check_g1_cuda(
+        cudaMemcpy(buf_input.get(), gpu_data, checked_byte_size(size, sizeof(G1Jacobian_t), "sum"),
+                   cudaMemcpyDeviceToDevice),
+        "sum cudaMemcpy input");
 
-    while(curSize > 1) {
-        uint gridSize = (curSize + 2 * G1NumThread - 1) / (2 * G1NumThread);
-        G1Jacobian_sum_reduction<<<gridSize, G1NumThread, G1JacobianSharedMemorySize>>>(ptr_input, ptr_output, curSize);
-        check_cuda(cudaGetLastError(), "G1Jacobian_sum_reduction launch");
-        check_cuda(cudaDeviceSynchronize(), "G1Jacobian_sum_reduction synchronize");
-        
-        // Swap pointers. Use the output from this step as the input for the next step.
-        G1Jacobian_t *temp = ptr_input;
-        ptr_input = ptr_output;
-        ptr_output = temp;
-        
-        curSize = gridSize;  // The output size is equivalent to the grid size used in the kernel launch
+    while (curSize > 1) {
+        const uint gridSize = (curSize + 2 * G1NumThread - 1) / (2 * G1NumThread);
+        G1Jacobian_sum_reduction<<<gridSize, G1NumThread, G1JacobianSharedMemorySize>>>(
+            buf_input.get(), buf_output.get(), curSize);
+        check_kernel("G1Jacobian_sum_reduction launch", "G1Jacobian_sum_reduction synchronize");
+        buf_input.swap(buf_output);
+        curSize = gridSize;
     }
 
-    G1Jacobian_t finalSum;
-    check_cuda(cudaMemcpy(&finalSum, ptr_input, sizeof(G1Jacobian_t), cudaMemcpyDeviceToHost), "cudaMemcpy result");
-
-    cudaFree(ptr_input);
-    cudaFree(ptr_output);
-
+    G1Jacobian_t finalSum{};
+    check_g1_cuda(cudaMemcpy(&finalSum, buf_input.get(), sizeof(G1Jacobian_t), cudaMemcpyDeviceToHost),
+                  "sum cudaMemcpy result");
     return finalSum;
 }
 
@@ -476,18 +725,30 @@ KERNEL void G1_jacobian_elementwise_mul_broadcast(GLOBAL G1Jacobian_t* arr_g1, G
 }
 
 G1TensorJacobian G1TensorJacobian::operator*(const FrTensor& scalar_tensor) const {
-    if (scalar_tensor.size % size != 0) throw std::runtime_error("Incompatible dimensions");
+    if (size == 0 || scalar_tensor.size % size != 0) throw std::runtime_error("Incompatible dimensions");
     uint m = scalar_tensor.size / size;
     G1TensorJacobian out(scalar_tensor.size);  // output size will be same as scalar_tensor
-    G1_jacobian_elementwise_mul_broadcast<<<(scalar_tensor.size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, scalar_tensor.gpu_data, out.gpu_data, size, m);
-    cudaDeviceSynchronize();
+    if (scalar_tensor.size > 0) {
+        G1_jacobian_elementwise_mul_broadcast<<<g1_grid_size(scalar_tensor.size), G1NumThread>>>(
+            gpu_data, scalar_tensor.gpu_data, out.gpu_data, size, m);
+        check_kernel("G1_jacobian_elementwise_mul_broadcast launch",
+                     "G1_jacobian_elementwise_mul_broadcast synchronize");
+    }
     return out;
 }
 
 G1TensorJacobian& G1TensorJacobian::operator*=(const FrTensor& scalar_tensor) {
     if (size != scalar_tensor.size) throw std::runtime_error("Incompatible dimensions 01");
-    G1_jacobian_elementwise_mul<<<(size+G1NumThread-1)/G1NumThread,G1NumThread>>>(gpu_data, scalar_tensor.gpu_data, gpu_data, size);
-    cudaDeviceSynchronize();
+    if (size > 0) {
+        DeviceBuffer<G1Jacobian_t> tmp(size, "operator*= cudaMalloc");
+        G1_jacobian_elementwise_mul<<<g1_grid_size(size), G1NumThread>>>(
+            gpu_data, scalar_tensor.gpu_data, tmp.get(), size);
+        check_kernel("G1_jacobian_elementwise_mul launch",
+                     "G1_jacobian_elementwise_mul synchronize");
+        G1Jacobian_t* old_ptr = gpu_data;
+        gpu_data = tmp.release();
+        tmp.reset(old_ptr);
+    }
     return *this;
 }
 
@@ -496,47 +757,50 @@ KERNEL void G1_me_step(GLOBAL G1Jacobian_t *arr_in, GLOBAL G1Jacobian_t *arr_out
     const uint gid = GET_GLOBAL_ID();
     if (gid >= out_size) return;
 
-    Fr_t x_unmont = blstrs__scalar__Scalar_unmont(x);
-    
+    // Standard-Fr folding convention (matching multilinear-opening.cu):
+    // arr_out[gid] = (1 - x) * arr_in[2*gid] + x * arr_in[2*gid + 1].
     uint gid0 = 2 * gid;
     uint gid1 = 2 * gid + 1;
-    if (gid1 < in_size) arr_out[gid] = blstrs__g1__G1Affine_add(arr_in[gid0], G1Jacobian_mul(blstrs__g1__G1Affine_add(arr_in[gid1], G1Jacobian_minus(arr_in[gid0])), x_unmont));
-    else if (gid0 < in_size) arr_out[gid] = blstrs__g1__G1Affine_add(arr_in[gid0], G1Jacobian_minus(G1Jacobian_mul(arr_in[gid0], x_unmont)));
-    else arr_out[gid] = blstrs__g1__G1Affine_ZERO;
+    if (gid1 < in_size) {
+        arr_out[gid] = blstrs__g1__G1Affine_add(
+            arr_in[gid0],
+            G1Jacobian_mul(
+                blstrs__g1__G1Affine_add(arr_in[gid1], G1Jacobian_minus(arr_in[gid0])),
+                x));
+    } else if (gid0 < in_size) {
+        arr_out[gid] = blstrs__g1__G1Affine_add(
+            arr_in[gid0],
+            G1Jacobian_minus(G1Jacobian_mul(arr_in[gid0], x)));
+    } else {
+        arr_out[gid] = blstrs__g1__G1Affine_ZERO;
+    }
 }
 
 G1Jacobian_t G1_me(const G1TensorJacobian& t, vector<Fr_t>::const_iterator begin, vector<Fr_t>::const_iterator end)
 {
-    G1TensorJacobian t_new((t.size + 1) / 2);
     if (begin >= end) return t(0);
-    G1_me_step<<<(t_new.size+G1NumThread-1)/G1NumThread,G1NumThread>>>(t.gpu_data, t_new.gpu_data, *begin, t.size, t_new.size);
-    cudaDeviceSynchronize();
+    G1TensorJacobian t_new((t.size + 1) / 2);
+    G1_me_step<<<g1_grid_size(t_new.size), G1NumThread>>>(t.gpu_data, t_new.gpu_data, *begin, t.size, t_new.size);
+    check_kernel("G1_me_step launch", "G1_me_step synchronize");
     return G1_me(t_new, begin + 1, end);
 }
 
 G1Jacobian_t G1TensorJacobian::operator()(const vector<Fr_t>& u) const
 {
-    uint log_dim = u.size();
-    if (size <= (1 << (log_dim - 1)) || size > (1 << log_dim)) throw std::runtime_error("Incompatible dimensions");
+    const size_t log_dim = u.size();
+    if (size == 0) throw std::runtime_error("Incompatible dimensions");
+    if (log_dim == 0) {
+        if (size != 1) throw std::runtime_error("Incompatible dimensions");
+        return (*this)(0);
+    }
+    if (log_dim >= 32) throw std::runtime_error("Incompatible dimensions");
+    const uint64_t lower = uint64_t(1) << (log_dim - 1);
+    const uint64_t upper = uint64_t(1) << log_dim;
+    if (static_cast<uint64_t>(size) <= lower || static_cast<uint64_t>(size) > upper) {
+        throw std::runtime_error("Incompatible dimensions");
+    }
     return G1_me(*this, u.begin(), u.end());
 }
-
-// OLD VERSION
-// KERNEL void G1Jacobian_rowwise_sum_step(const G1Jacobian_t* arr_in, G1Jacobian_t* arr_out, uint nrow, uint ncol_in, uint ncol_out)
-// {
-//     auto gid = GET_GLOBAL_ID();
-//     auto row_id = gid / ncol_out;
-//     auto col_id = gid % ncol_out;
-
-//     if (row_id < nrow && col_id < ncol_out) {
-//         // need to consider the case when ncol_in is odd
-//         if (2 * col_id + 1 == ncol_in) {
-//             arr_out[row_id * ncol_out + col_id] = arr_in[row_id * ncol_in + 2 * col_id];
-//         } else {
-//             arr_out[row_id * ncol_out + col_id] = blstrs__g1__G1Affine_add(arr_in[row_id * ncol_in + 2 * col_id], arr_in[row_id * ncol_in + 2 * col_id + 1]);
-//         }
-//     }
-// }
 
 // blockdim.x == blockdim.y == TILE_WIDTH
 // ncol_out == (ncol + blockdim.x - 1) / blockdim.x
@@ -560,74 +824,48 @@ KERNEL void G1Jacobian_rowwise_sum_reduction(const G1Jacobian_t* arr_in, G1Jacob
         }
         __syncthreads();
     }
-    
+
     // Write the result for this block to output
     if (col_tid == 0 && row_id < nrow){
         arr_out[row_id * ncol_out + blockIdx.x] = rwsum_data[row_tid][0];
     }
 }
 
-// OLD VERSION
-// G1TensorJacobian G1TensorJacobian::rowwise_sum(uint nrow, uint ncol) const
-// {
-//     if (size != nrow * ncol) throw std::runtime_error("Incompatible dimensions");
-
-//     G1TensorJacobian out(nrow);
-
-//     G1TensorJacobian temp0 (*this);
-//     G1TensorJacobian temp1 (nrow * ((ncol + 1) / 2));
-    
-//     auto ptr0 = temp0.gpu_data;
-//     auto ptr1 = temp1.gpu_data;
-
-//     while (ncol > 1) {
-//         auto ncol_out = (ncol + 1) >> 1;
-//         G1Jacobian_rowwise_sum_step<<<(nrow * ncol_out + G1NumThread - 1) / G1NumThread, G1NumThread>>>(ptr0, ptr1, nrow, ncol, ncol_out);
-//         cudaDeviceSynchronize();
-//         // swap ptr0, ptr1
-//         auto temp_ptr = ptr0;
-//         ptr0 = ptr1;
-//         ptr1 = temp_ptr;
-//         ncol = ncol_out;
-//     }
-
-//     cudaMemcpy(out.gpu_data, ptr0, nrow * sizeof(G1Jacobian_t), cudaMemcpyDeviceToDevice);
-//     return out;
-// }
-
-
-
 G1TensorJacobian G1TensorJacobian::rowwise_sum(uint nrow, uint ncol) const
 {
-    if (size != nrow * ncol) throw std::runtime_error("Incompatible dimensions");
-    G1Jacobian_t *ptr_input, *ptr_output;
+    const uint64_t total = static_cast<uint64_t>(nrow) * static_cast<uint64_t>(ncol);
+    if (nrow == 0 || ncol == 0 || total != static_cast<uint64_t>(size)) {
+        throw std::runtime_error("Incompatible dimensions");
+    }
     uint curNumCol = ncol;
     uint nextNumCol = (curNumCol + G1RowwiseSumTileWidth - 1) / G1RowwiseSumTileWidth;
-    cudaMalloc((void**)&ptr_input, nrow * curNumCol * sizeof(G1Jacobian_t));
-    cudaMalloc((void**)&ptr_output, nrow * nextNumCol * sizeof(G1Jacobian_t));
-    cudaMemcpy(ptr_input, gpu_data, nrow * ncol * sizeof(G1Jacobian_t), cudaMemcpyDeviceToDevice);
-    uint gridDimY = (nrow + G1RowwiseSumTileWidth - 1) / G1RowwiseSumTileWidth;
+    const uint64_t nextTotal = static_cast<uint64_t>(nrow) * static_cast<uint64_t>(nextNumCol);
 
-    while (curNumCol > 1)
-    {
-        // cout << "Current size = " << nrow << " x " << curNumCol << endl;
-        uint gridDimX = (curNumCol + G1RowwiseSumTileWidth - 1) / G1RowwiseSumTileWidth;
-        G1Jacobian_rowwise_sum_reduction<<<dim3(gridDimX, gridDimY), dim3(G1RowwiseSumTileWidth, G1RowwiseSumTileWidth)>>>(ptr_input, ptr_output, nrow, curNumCol, nextNumCol);
-        cudaDeviceSynchronize();
-        // Swap pointers. Use the output from this step as the input for the next step.
-        G1Jacobian_t *temp = ptr_input;
-        ptr_input = ptr_output;
-        ptr_output = temp;
+    DeviceBuffer<G1Jacobian_t> buf_input(total, "rowwise_sum cudaMalloc input");
+    DeviceBuffer<G1Jacobian_t> buf_output(nextTotal, "rowwise_sum cudaMalloc output");
+    check_g1_cuda(
+        cudaMemcpy(buf_input.get(), gpu_data, checked_byte_size(total, sizeof(G1Jacobian_t), "rowwise_sum"),
+                   cudaMemcpyDeviceToDevice),
+        "rowwise_sum cudaMemcpy input");
 
+    const uint gridDimY = (nrow + G1RowwiseSumTileWidth - 1) / G1RowwiseSumTileWidth;
+    while (curNumCol > 1) {
+        const uint gridDimX = (curNumCol + G1RowwiseSumTileWidth - 1) / G1RowwiseSumTileWidth;
+        G1Jacobian_rowwise_sum_reduction<<<dim3(gridDimX, gridDimY),
+                                           dim3(G1RowwiseSumTileWidth, G1RowwiseSumTileWidth)>>>(
+            buf_input.get(), buf_output.get(), nrow, curNumCol, nextNumCol);
+        check_kernel("G1Jacobian_rowwise_sum_reduction launch",
+                     "G1Jacobian_rowwise_sum_reduction synchronize");
+        buf_input.swap(buf_output);
         curNumCol = nextNumCol;
         nextNumCol = (curNumCol + G1RowwiseSumTileWidth - 1) / G1RowwiseSumTileWidth;
     }
 
     G1TensorJacobian out(nrow);
-    cudaMemcpy(out.gpu_data, ptr_input, nrow * sizeof(G1Jacobian_t), cudaMemcpyDeviceToDevice);
-
-    cudaFree(ptr_input);
-    cudaFree(ptr_output);
-
+    check_g1_cuda(
+        cudaMemcpy(out.gpu_data, buf_input.get(),
+                   checked_byte_size(nrow, sizeof(G1Jacobian_t), "rowwise_sum output"),
+                   cudaMemcpyDeviceToDevice),
+        "rowwise_sum cudaMemcpy output");
     return out;
 }
