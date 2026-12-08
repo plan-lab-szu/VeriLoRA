@@ -194,6 +194,24 @@ void test_canonical_and_curve_subgroup() {
     require_true(g1_from_mont_jacobian_checked(jx, jy, jz) == gen,
                  "Jacobian G round-trip");
 
+    // 5b. Canonical Montgomery-Jacobian infinity encoding (0, Fp_ONE_mont, 0) only;
+    //     reject malformed (X, Y, 0) tuples such as (7, 9, 0) and (0, 0, 0).
+    g1_to_mont_jacobian(g1_infinity(), jx, jy, jz);
+    require_true(g1_from_mont_jacobian_checked(jx, jy, jz).infinity,
+                 "Jacobian canonical infinity round-trip");
+    std::uint32_t zero_limbs[12] = {};
+    require_reject_code(
+        [&]() { (void)g1_from_mont_jacobian_checked(zero_limbs, zero_limbs, zero_limbs); },
+        "ERR_POINT_NOT_ON_CURVE", "Jacobian (0, 0, 0) non-canonical infinity");
+    std::uint32_t bad_x[12] = {7U};
+    std::uint32_t bad_y[12] = {9U};
+    require_reject_code(
+        [&]() { (void)g1_from_mont_jacobian_checked(bad_x, bad_y, zero_limbs); },
+        "ERR_POINT_NOT_ON_CURVE", "Jacobian (7, 9, 0) malformed infinity");
+    require_reject_code(
+        [&]() { (void)g1_from_mont_jacobian_checked(bad_x, jy, zero_limbs); },
+        "ERR_POINT_NOT_ON_CURVE", "Jacobian (7, Fp_ONE_mont, 0) malformed infinity");
+
     // 6. Cofactor point (G + (0, 2)): has order 3r, on curve, NOT in subgroup.
     const UnitG1Affine cofactor_pt = g1_add(gen, order3);
     require_true(g1_is_on_curve(cofactor_pt), "G+(0,2) on curve");
@@ -545,6 +563,13 @@ void test_msm_differential() {
     const std::vector<UnitG1Affine> G = derive_safe_generators(
         kGeneratorSuiteSha256TaiCofactorV1, "hyrax-col", 96);
     UnitTranscript fs;
+
+    // Empty input must yield infinity, and mismatched lengths must reject.
+    require_true(g1_msm({}, {}).infinity, "empty MSM == infinity");
+    require_reject_code(
+        [&]() { (void)g1_msm({G[0]}, {}); },
+        "ERR_BOUNDS", "MSM length mismatch");
+
     for (std::size_t n : {1UL, 2UL, 17UL, 64UL, 96UL}) {
         std::vector<UnitG1Affine> pts(G.begin(), G.begin() + static_cast<std::ptrdiff_t>(n));
         std::vector<UnitFr> scalars = fs.challenge("msm.test", n);
@@ -559,6 +584,49 @@ void test_msm_differential() {
         }
         require_true(fast == naive, "Pippenger MSM == naive at n=" + std::to_string(n));
     }
+
+    // Duplicate points (small & bucketed Pippenger paths, including doubling & cancellation).
+    for (std::size_t n : {8UL, 64UL}) {
+        std::vector<UnitG1Affine> dup_pts(n);
+        std::vector<UnitFr> dup_scalars = fs.challenge("msm.dup." + std::to_string(n), n);
+        for (std::size_t i = 0; i < n; ++i) {
+            dup_pts[i] = G[i % 3];
+        }
+        // Force identical scalars on identical points (bucket doubling) and exact negation.
+        dup_pts[0] = G[0];
+        dup_pts[1] = G[0];
+        dup_scalars[1] = dup_scalars[0];
+        dup_pts[2] = G[1];
+        dup_pts[3] = G[1];
+        dup_scalars[3] = fr_neg(dup_scalars[2]);
+
+        const UnitG1Affine fast = g1_msm(dup_pts, dup_scalars);
+        UnitG1Affine naive = g1_infinity();
+        for (std::size_t i = 0; i < n; ++i) {
+            naive = g1_add(naive, g1_mul(dup_pts[i], dup_scalars[i]));
+        }
+        require_true(fast == naive, "Pippenger MSM duplicate points at n=" + std::to_string(n));
+    }
+
+    // Parallel MSM chunk path (n = 5000 >= 4096) with duplicates and cancellations.
+    {
+        const std::size_t n = 5000;
+        std::vector<UnitG1Affine> pts(n);
+        std::vector<UnitFr> scalars = fs.challenge("msm.par", n);
+        std::vector<UnitFr> agg(8, fr_zero());
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::size_t g_idx = i % 8;
+            pts[i] = G[g_idx];
+            agg[g_idx] = fr_add(agg[g_idx], scalars[i]);
+        }
+        const UnitG1Affine fast = g1_msm(pts, scalars);
+        UnitG1Affine expected = g1_infinity();
+        for (std::size_t j = 0; j < 8; ++j) {
+            expected = g1_add(expected, g1_mul(G[j], agg[j]));
+        }
+        require_true(fast == expected, "parallel chunked MSM matches aggregated reference");
+    }
+
     std::cout << "CPU_MSM_DIFF_ACCEPT\n";
 }
 
@@ -578,11 +646,13 @@ void test_ipa_layouts_and_exhaustive_tamper() {
     UnitTranscript base_fs;
     const std::vector<UnitFr> u_col = base_fs.challenge("ipa.ucol", 4);
     const std::vector<UnitFr> u_row = base_fs.challenge("ipa.urow", 2);
+    // Freeze dedicated snapshot for the 4x16 padded proof BEFORE advancing base_fs.
+    const UnitTranscript padded_base_fs = base_fs;
     std::vector<UnitFr> p_col, p_row;
     unit_split_layout_point(UnitLayoutKind::Padded2D, 4, 16, u_col, u_row, p_col, p_row);
     const std::string tag = "test.4x16";
 
-    UnitTranscript fs_p = base_fs, fs_p2 = base_fs, fs_v = base_fs;
+    UnitTranscript fs_p = padded_base_fs, fs_p2 = padded_base_fs, fs_v = padded_base_fs;
     const UnitIpaProof proof = unit_ipa_prove_cpu(
         fs_p, "ipa", reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size(),
         mat, 4, 16, p_col, p_row, G, U);
@@ -599,15 +669,35 @@ void test_ipa_layouts_and_exhaustive_tamper() {
                     unit_ipa_deserialize(wire1.data(), wire1.size(), 4), G, U);
     require_true(fs_p.state() == fs_v.state(), "CPU IPA 4x16 digest sync");
 
-    // Test LAYOUT_FLAT_FOLDED: logical (8, 4) -> phys (1, 32).
+    // Also verify the self-deriving suite-1 wrapper matches identically.
+    {
+        UnitTranscript fs_suite = padded_base_fs;
+        unit_ipa_verify_suite(
+            kGeneratorSuiteSha256TaiCofactorV1, fs_suite, "ipa",
+            reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size(),
+            C_4x16, p_col, p_row, proof);
+        require_true(fs_suite.state() == fs_p.state(), "unit_ipa_verify_suite sync");
+        UnitTranscript fs_bad_suite = padded_base_fs;
+        require_reject_code(
+            [&]() {
+                unit_ipa_verify_suite(
+                    2, fs_bad_suite, "ipa",
+                    reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size(),
+                    C_4x16, p_col, p_row, proof);
+            },
+            "ERR_UNSUPPORTED_GENERATOR_SUITE", "unit_ipa_verify_suite invalid suite");
+    }
+
+    // Test LAYOUT_FLAT_FOLDED: logical (8, 4) -> phys (1, 32), plus (2, 32768) split.
     std::vector<UnitFr> mat32(mat.begin(), mat.begin() + 32);
     const std::vector<UnitG1Affine> C_1x32 = unit_commit_rows_cpu(G, mat32, 1, 32);
     const std::vector<UnitFr> u_c2 = base_fs.challenge("ff.uc", 2);
     const std::vector<UnitFr> u_r3 = base_fs.challenge("ff.ur", 3);
+    const UnitTranscript flat_base_fs = base_fs;
     std::vector<UnitFr> fp_col, fp_row;
     unit_split_layout_point(UnitLayoutKind::FlatFolded, 1, 32, u_c2, u_r3, fp_col, fp_row);
     require_true(fp_col.size() == 5 && fp_row.empty(), "FlatFolded split 1x32");
-    UnitTranscript ffp = base_fs, ffv = base_fs;
+    UnitTranscript ffp = flat_base_fs, ffv = flat_base_fs;
     const UnitIpaProof ff_proof = unit_ipa_prove_cpu(
         ffp, "ff", reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size(),
         mat32, 1, 32, fp_col, fp_row, G, U);
@@ -616,16 +706,113 @@ void test_ipa_layouts_and_exhaustive_tamper() {
                     C_1x32, fp_col, fp_row, ff_proof, G, U);
     require_true(ffp.state() == ffv.state(), "FlatFolded IPA accept");
 
-    // Exhaustive tamper rejections on the 4x16 proof.
+    // Multi-row FlatFolded (e.g., 1x65536 -> phys 2x32768) must be accepted.
+    {
+        std::vector<UnitFr> u16(16, fr_one()), u0;
+        std::vector<UnitFr> pc_big, pr_big;
+        unit_split_layout_point(UnitLayoutKind::FlatFolded, 2, 32768,
+                                u16, u0, pc_big, pr_big);
+        require_true(pc_big.size() == 15 && pr_big.size() == 1,
+                     "FlatFolded 2x32768 split");
+    }
+
+    // Strict VLUNIT v1.0 Section 4.2 bounds & FlatFolded shape rejections.
+    {
+        std::vector<UnitFr> tmp_pc, tmp_pr;
+        // FlatFolded logical 2x4 MUST be physical 1x8; physical 2x4 must reject.
+        require_reject_code(
+            [&]() {
+                unit_split_layout_point(UnitLayoutKind::FlatFolded, 2, 4,
+                                        {fr_one(), fr_one()}, {fr_one()},
+                                        tmp_pc, tmp_pr);
+            },
+            "ERR_BOUNDS", "FlatFolded rejects phys 2x4 (must be 1x8)");
+        // FlatFolded 4x16384 (E=65536) must be 2x32768, reject 4x16384.
+        require_reject_code(
+            [&]() {
+                std::vector<UnitFr> u16(16, fr_one()), u0;
+                unit_split_layout_point(UnitLayoutKind::FlatFolded, 4, 16384,
+                                        u16, u0, tmp_pc, tmp_pr);
+            },
+            "ERR_BOUNDS", "FlatFolded rejects phys 4x16384 (must be 2x32768)");
+        // phys_cols > 32768 (65536) rejected.
+        require_reject_code(
+            [&]() {
+                std::vector<UnitFr> u16(16, fr_one()), u0;
+                unit_split_layout_point(UnitLayoutKind::Padded2D, 1, 65536,
+                                        u16, u0, tmp_pc, tmp_pr);
+            },
+            "ERR_BOUNDS", "Padded2D rejects phys_cols=65536");
+        // phys_rows * phys_cols > 2^26 (4096 * 32768 = 2^27) rejected.
+        require_reject_code(
+            [&]() {
+                std::vector<UnitFr> uc15(15, fr_one()), ur12(12, fr_one());
+                unit_split_layout_point(UnitLayoutKind::Padded2D, 4096, 32768,
+                                        uc15, ur12, tmp_pc, tmp_pr);
+            },
+            "ERR_BOUNDS", "Padded2D rejects rows*cols=2^27 > 2^26");
+        // d = 16 > 15 rejected in deserialize, serialize, prove_cpu, and verify.
+        std::vector<std::uint8_t> d16_buf(64 + 192 * 16, 0);
+        require_reject_code(
+            [&]() { (void)unit_ipa_deserialize(d16_buf.data(), d16_buf.size(), 16); },
+            "ERR_BOUNDS", "deserialize rejects d=16 > 15");
+        UnitIpaProof d16_pf{};
+        d16_pf.L.assign(16, G[0]);
+        d16_pf.R.assign(16, G[0]);
+        require_reject_code(
+            [&]() { (void)unit_ipa_serialize(d16_pf); },
+            "ERR_RECORD_FRAMING", "serialize rejects d=16 > 15");
+        require_reject_code(
+            [&]() {
+                UnitTranscript tv = padded_base_fs;
+                std::vector<UnitFr> pc16(16, fr_one()), pr0;
+                unit_ipa_verify(tv, "b", reinterpret_cast<const std::uint8_t*>(tag.data()),
+                                tag.size(), C_1x32, pc16, pr0, d16_pf, G, U);
+            },
+            "ERR_BOUNDS", "verify rejects d=16 > 15");
+        require_reject_code(
+            [&]() {
+                UnitTranscript tv = padded_base_fs;
+                std::vector<UnitFr> pc15(15, fr_one()), pr12(12, fr_one());
+                UnitIpaProof d15_pf{};
+                d15_pf.L.assign(15, G[0]);
+                d15_pf.R.assign(15, G[0]);
+                unit_ipa_verify(tv, "b", reinterpret_cast<const std::uint8_t*>(tag.data()),
+                                tag.size(), C_1x32, pc15, pr12, d15_pf, G, U);
+            },
+            "ERR_BOUNDS", "verify rejects d+r=27 > 26 before shift");
+        require_reject_code(
+            [&]() {
+                UnitTranscript tp = padded_base_fs;
+                std::vector<UnitFr> pc16(16, fr_one()), pr0;
+                (void)unit_ipa_prove_cpu(tp, "b",
+                                         reinterpret_cast<const std::uint8_t*>(tag.data()),
+                                         tag.size(), mat, 1, 65536, pc16, pr0, G, U);
+            },
+            "ERR_BOUNDS", "prove_cpu rejects d=16 > 15");
+        require_reject_code(
+            [&]() { (void)unit_commit_rows_cpu(G, mat, 4096, 32768); },
+            "ERR_BOUNDS", "commit_rows_cpu rejects rows*cols=2^27 > 2^26");
+    }
+
+    // Exhaustive tamper rejections on the 4x16 proof using its dedicated padded_base_fs.
     auto run_verify = [&](const std::vector<UnitG1Affine>& C_in,
                           const std::vector<UnitFr>& pc_in,
                           const std::vector<UnitFr>& pr_in,
-                          const UnitIpaProof& pf_in) {
-        UnitTranscript tv = base_fs;
+                          const UnitIpaProof& pf_in) -> UnitTranscript {
+        UnitTranscript tv = padded_base_fs;
         unit_ipa_verify(tv, "ipa",
                         reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size(),
                         C_in, pc_in, pr_in, pf_in, G, U);
+        return tv;
     };
+
+    // Baseline control: the exact same helper MUST ACCEPT the unmutated honest proof!
+    {
+        const UnitTranscript control_tv = run_verify(C_4x16, p_col, p_row, proof);
+        require_true(control_tv.state() == fs_p.state(),
+                     "padded tamper helper honest baseline control");
+    }
 
     // Tamper claim
     {

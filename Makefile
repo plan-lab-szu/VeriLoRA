@@ -4,8 +4,8 @@ ARCH ?= sm_80
 OPT ?= -O2
 
 CPP_STD := -std=c++14
-CPU_FLAGS := $(CPP_STD) $(OPT) -Wall -Wextra
-NVCC_FLAGS := -arch=$(ARCH) $(CPP_STD) $(OPT) -Xcompiler "-Wno-unused-result"
+CPU_FLAGS := $(CPP_STD) $(OPT) -Wall -Wextra -pthread
+NVCC_FLAGS := -arch=$(ARCH) $(CPP_STD) $(OPT) -Xcompiler "-Wno-unused-result -pthread"
 INCLUDES := -Isrc
 
 BUILD_DIR := build
@@ -15,14 +15,17 @@ BINDING_TARGET := $(BUILD_DIR)/test-transcript-binding
 FORGERY_TARGET := $(BUILD_DIR)/test-sumcheck-forgery
 TENSOR_BINDING_TARGET := $(BUILD_DIR)/test-tensor-binding
 OPENING_VERIFY_TARGET := $(BUILD_DIR)/verilora-verify-opening
+OPENING_VERIFY_OBJ := $(BUILD_DIR)/verilora-verify-opening.o
 OPENING_FIXTURE_TARGET := $(BUILD_DIR)/write-opening-fixture
 OPENING_FILE_OBJ := $(BUILD_DIR)/opening-file.o
+LEGACY_CPU_OBJ := $(BUILD_DIR)/legacy-opening-cpu.o
 LINEAR_VERIFY_TARGET := $(BUILD_DIR)/verilora-verify-linear
 LINEAR_FIXTURE_TARGET := $(BUILD_DIR)/write-linear-fixture
 HADAMARD_VERIFY_TARGET := $(BUILD_DIR)/verilora-verify-hadamard
 HADAMARD_FIXTURE_TARGET := $(BUILD_DIR)/write-hadamard-fixture
 HADAMARD_FILE_OBJ := $(BUILD_DIR)/hadamard-file.o
 TRACE_REPLAY_TARGET := $(BUILD_DIR)/verilora-replay-transcript
+TRACE_REPLAY_OBJ := $(BUILD_DIR)/verilora-replay-transcript.o
 TRACE_FIXTURE_TARGET := $(BUILD_DIR)/write-transcript-trace
 LOOKUP_TERMINAL_TARGET := $(BUILD_DIR)/test-lookup-terminal
 G1_COMMIT_TARGET := $(BUILD_DIR)/test-g1-commit
@@ -51,12 +54,21 @@ $(BUILD_DIR)/proof-transcript.o: src/sha256.hpp
 $(BUILD_DIR)/unit-bls12-381.o: src/unit-bls12-381.hpp src/sha256.hpp
 $(BUILD_DIR)/unit-transcript.o: src/unit-transcript.hpp src/unit-bls12-381.hpp src/sha256.hpp
 $(BUILD_DIR)/unit-ipa.o: src/unit-ipa.hpp src/unit-transcript.hpp src/unit-bls12-381.hpp
+$(LEGACY_CPU_OBJ): src/legacy-opening-cpu.hpp src/unit-bls12-381.hpp src/unit-ipa.hpp src/sha256.hpp
 $(BUILD_DIR)/safe-generators.o: src/safe-generators.cuh src/unit-bls12-381.hpp
 $(BUILD_DIR)/unit-ipa-gpu.o: src/unit-ipa-gpu.cuh src/safe-generators.cuh src/unit-ipa.hpp
 $(BUILD_DIR)/commitment.o: src/commitment.cuh src/safe-generators.cuh
 $(BUILD_DIR)/g1-tensor.o: src/g1-tensor.cuh src/proof-file-validation.cuh src/unit-bls12-381.hpp
 $(BUILD_DIR)/multilinear-opening.o: src/multilinear-opening.cuh src/proof-file-validation.cuh src/unit-bls12-381.hpp
-$(OPENING_TRACE_OBJ): src/opening-trace.cuh src/proof-file-validation.cuh src/unit-bls12-381.hpp
+$(OPENING_TRACE_OBJ): src/opening-trace.cu src/opening-trace.cuh src/legacy-opening-cpu.hpp src/unit-bls12-381.hpp
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CPU_FLAGS) $(INCLUDES) -x c++ -c src/opening-trace.cu -o $@
+$(OPENING_VERIFY_OBJ): src/verilora-verify-opening.cu src/legacy-opening-cpu.hpp src/unit-bls12-381.hpp
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CPU_FLAGS) $(INCLUDES) -x c++ -c src/verilora-verify-opening.cu -o $@
+$(TRACE_REPLAY_OBJ): src/verilora-replay-transcript.cu src/opening-trace.cuh src/legacy-opening-cpu.hpp src/unit-bls12-381.hpp
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CPU_FLAGS) $(INCLUDES) -x c++ -c src/verilora-replay-transcript.cu -o $@
 $(OPENING_FILE_OBJ) $(HADAMARD_FILE_OBJ) $(LOOKUP_FILE_OBJ): src/proof-file-validation.cuh src/unit-bls12-381.hpp
 
 .PHONY: all clean test check
@@ -78,8 +90,8 @@ $(FORGERY_TARGET): scripts/test-sumcheck-forgery.cu $(COMMON_OBJS)
 $(TENSOR_BINDING_TARGET): scripts/test-tensor-binding.cu $(COMMON_OBJS)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
 
-$(OPENING_VERIFY_TARGET): src/verilora-verify-opening.cu $(OPENING_FILE_OBJ) $(COMMON_OBJS)
-	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
+$(OPENING_VERIFY_TARGET): $(OPENING_VERIFY_OBJ) $(LEGACY_CPU_OBJ) $(UNIT_CPU_OBJS)
+	$(CXX) $(CPU_FLAGS) $^ -o $@
 
 $(OPENING_FIXTURE_TARGET): scripts/write-opening-fixture.cu $(OPENING_FILE_OBJ) $(COMMON_OBJS)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
@@ -96,8 +108,8 @@ $(HADAMARD_VERIFY_TARGET): src/verilora-verify-hadamard.cu $(HADAMARD_FILE_OBJ) 
 $(HADAMARD_FIXTURE_TARGET): scripts/write-hadamard-fixture.cu $(HADAMARD_FILE_OBJ) $(OPENING_FILE_OBJ) $(COMMON_OBJS)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
 
-$(TRACE_REPLAY_TARGET): src/verilora-replay-transcript.cu $(OPENING_TRACE_OBJ) $(COMMON_OBJS)
-	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@
+$(TRACE_REPLAY_TARGET): $(TRACE_REPLAY_OBJ) $(OPENING_TRACE_OBJ) $(LEGACY_CPU_OBJ) $(UNIT_CPU_OBJS)
+	$(CXX) $(CPU_FLAGS) $^ -o $@
 
 $(TRACE_FIXTURE_TARGET): scripts/write-transcript-trace.cu $(COMMON_OBJS)
 	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $^ -o $@

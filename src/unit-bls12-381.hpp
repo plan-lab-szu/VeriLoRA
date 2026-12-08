@@ -133,6 +133,12 @@ UnitG1Affine derive_safe_generator(std::uint16_t suite_id,
                                    std::uint64_t index,
                                    std::uint32_t* hit_counter = nullptr);
 
+std::vector<UnitG1Affine> derive_safe_generators_range(
+    std::uint16_t suite_id,
+    const std::string& family_tag,
+    std::uint64_t start_index,
+    std::size_t count);
+
 std::vector<UnitG1Affine> derive_safe_generators(std::uint16_t suite_id,
                                                  const std::string& family_tag,
                                                  std::size_t count);

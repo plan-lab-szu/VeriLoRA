@@ -1403,8 +1403,11 @@ DEVICE blstrs__g1__G1Affine_jacobian blstrs__g1__G1Affine_add_mixed(blstrs__g1__
   const blstrs__fp__Fp u2 = blstrs__fp__Fp_mul(b.x, z1z1);
   const blstrs__fp__Fp s2 = blstrs__fp__Fp_mul(blstrs__fp__Fp_mul(b.y, a.z), z1z1);
 
-  if(blstrs__fp__Fp_eq(a.x, u2) && blstrs__fp__Fp_eq(a.y, s2)) {
+  if(blstrs__fp__Fp_eq(a.x, u2)) {
+    if(blstrs__fp__Fp_eq(a.y, s2)) {
       return blstrs__g1__G1Affine_double(a);
+    }
+    return blstrs__g1__G1Affine_ZERO;
   }
 
   const blstrs__fp__Fp h = blstrs__fp__Fp_sub(u2, a.x); // H = U2-X1
@@ -1442,8 +1445,11 @@ DEVICE blstrs__g1__G1Affine_jacobian blstrs__g1__G1Affine_add(blstrs__g1__G1Affi
   blstrs__fp__Fp s1 = blstrs__fp__Fp_mul(blstrs__fp__Fp_mul(a.y, b.z), z2z2); // S1 = Y1*Z2*Z2Z2
   const blstrs__fp__Fp s2 = blstrs__fp__Fp_mul(blstrs__fp__Fp_mul(b.y, a.z), z1z1); // S2 = Y2*Z1*Z1Z1
 
-  if(blstrs__fp__Fp_eq(u1, u2) && blstrs__fp__Fp_eq(s1, s2))
-    return blstrs__g1__G1Affine_double(a);
+  if(blstrs__fp__Fp_eq(u1, u2)) {
+    if(blstrs__fp__Fp_eq(s1, s2))
+      return blstrs__g1__G1Affine_double(a);
+    return blstrs__g1__G1Affine_ZERO;
+  }
   else {
     const blstrs__fp__Fp h = blstrs__fp__Fp_sub(u2, u1); // H = U2-U1
     blstrs__fp__Fp i = blstrs__fp__Fp_double(h); i = blstrs__fp__Fp_sqr(i); // I = (2*H)^2

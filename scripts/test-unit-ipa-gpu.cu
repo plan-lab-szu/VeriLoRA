@@ -485,15 +485,22 @@ void test_legacy_entry_point_g1_validation() {
     const UnitG1Affine valid_pt = derive_safe_generator(
         kGeneratorSuiteSha256TaiCofactorV1, "hyrax-col", 0);
     const G1Jacobian_t valid_jac = unit_affine_to_g1_jacobian(valid_pt);
+    const G1Jacobian_t inf_jac = unit_affine_to_g1_jacobian(g1_infinity());
     const G1Jacobian_t off_jac = unit_affine_to_g1_jacobian(make_off_curve_point());
     const G1Jacobian_t ord3_jac = unit_affine_to_g1_jacobian(make_order3_point());
     const G1Jacobian_t ord3r_jac =
         unit_affine_to_g1_jacobian(make_order_3r_point(valid_pt));
     G1Jacobian_t noncanon_jac = valid_jac;
     for (unsigned i = 0; i < 12; ++i) noncanon_jac.x.val[i] = 0xffffffffU;
+    G1Jacobian_t malformed_inf_79{};
+    malformed_inf_79.x.val[0] = 7U;
+    malformed_inf_79.y.val[0] = 9U;
+    G1Jacobian_t zero_inf_000{};
 
-    // 1. proof_file_validation::require_valid_g1 accepts valid and rejects all 4 bad types.
+    // 1. proof_file_validation::require_valid_g1 accepts valid and canonical infinity,
+    //    and rejects off-curve, order-3, order-3r, non-canonical Fp, and malformed Z=0.
     proof_file_validation::require_valid_g1(valid_jac);
+    proof_file_validation::require_valid_g1(inf_jac);
     require_any_throw([&]() { proof_file_validation::require_valid_g1(off_jac); },
                       "require_valid_g1 off-curve");
     require_any_throw([&]() { proof_file_validation::require_valid_g1(ord3_jac); },
@@ -502,6 +509,39 @@ void test_legacy_entry_point_g1_validation() {
                       "require_valid_g1 order-3r");
     require_any_throw([&]() { proof_file_validation::require_valid_g1(noncanon_jac); },
                       "require_valid_g1 non-canonical Fp");
+    require_any_throw([&]() { proof_file_validation::require_valid_g1(malformed_inf_79); },
+                      "require_valid_g1 malformed (7, 9, 0)");
+    require_any_throw([&]() { proof_file_validation::require_valid_g1(zero_inf_000); },
+                      "require_valid_g1 non-canonical (0, 0, 0)");
+
+    // 1b. GPU IPA prover and commit_rows enforce VLUNIT v1.0 bounds before shifting/allocating.
+    {
+        std::vector<Fr_t> dummy_fr(4, Fr_t{1, 0, 0, 0, 0, 0, 0, 0});
+        FrTensor dummy_tensor(4, dummy_fr.data());
+        G1TensorJacobian tiny_g = derive_safe_generators_gpu(
+            kGeneratorSuiteSha256TaiCofactorV1, "hyrax-col", 0, 4);
+        const UnitG1Affine U_ipa = derive_safe_generator(
+            kGeneratorSuiteSha256TaiCofactorV1, "hyrax-ipa-u", 0);
+        require_unit_error(
+            [&]() { (void)unit_commit_rows_gpu(tiny_g, dummy_tensor, 4096, 32768); },
+            "ERR_BOUNDS", "GPU commit_rows rejects rows*cols=2^27");
+        require_unit_error(
+            [&]() {
+                UnitTranscript fs_b;
+                std::vector<UnitFr> pc16(16, fr_one()), pr0;
+                (void)unit_ipa_prove_gpu(fs_b, "b", nullptr, 0, dummy_tensor,
+                                         1, 65536, pc16, pr0, tiny_g, U_ipa);
+            },
+            "ERR_BOUNDS", "GPU ipa_prove rejects d=16 > 15");
+        require_unit_error(
+            [&]() {
+                UnitTranscript fs_b;
+                std::vector<UnitFr> pc15(15, fr_one()), pr12(12, fr_one());
+                (void)unit_ipa_prove_gpu(fs_b, "b", nullptr, 0, dummy_tensor,
+                                         4096, 32768, pc15, pr12, tiny_g, U_ipa);
+            },
+            "ERR_BOUNDS", "GPU ipa_prove rejects d+r=27 > 26");
+    }
 
     // 2. verify_multilinear_opening rejects off-curve, order-3, order-3r, non-canonical
     //    in both commitment and proof elements.
@@ -520,8 +560,9 @@ void test_legacy_entry_point_g1_validation() {
     require(verify_multilinear_opening(gens, com, point, claim, proof),
             "legacy control opening must accept");
 
-    const G1Jacobian_t bad_points[4] = {off_jac, ord3_jac, ord3r_jac, noncanon_jac};
-    for (int idx = 0; idx < 4; ++idx) {
+    const G1Jacobian_t bad_points[6] = {
+        off_jac, ord3_jac, ord3r_jac, noncanon_jac, malformed_inf_79, zero_inf_000};
+    for (int idx = 0; idx < 6; ++idx) {
         G1TensorJacobian bad_com(1, bad_points[idx]);
         require(!verify_multilinear_opening(gens, bad_com, point, claim, proof),
                 "legacy verifier accepted invalid commitment point");
@@ -533,14 +574,20 @@ void test_legacy_entry_point_g1_validation() {
     proof_transcript_deactivate();
 
     // 3. Binary file deserializers G1TensorJacobian(filename) and G1TensorAffine(filename)
-    //    must reject invalid points.
+    //    must reject invalid points (including order-3 and malformed Z=0 infinity).
     (void)mkdir("results", 0755);
     const std::string jac_path = "results/test-unit-ipa-invalid-jac.bin";
+    const std::string jac_inf_path = "results/test-unit-ipa-invalid-jac-inf.bin";
     const std::string aff_path = "results/test-unit-ipa-invalid-aff.bin";
     {
         std::ofstream out(jac_path, std::ios::binary | std::ios::trunc);
         require(static_cast<bool>(out), "failed to open temp jac bin");
         out.write(reinterpret_cast<const char*>(&ord3_jac), sizeof(G1Jacobian_t));
+    }
+    {
+        std::ofstream out(jac_inf_path, std::ios::binary | std::ios::trunc);
+        require(static_cast<bool>(out), "failed to open temp jac inf bin");
+        out.write(reinterpret_cast<const char*>(&malformed_inf_79), sizeof(G1Jacobian_t));
     }
     {
         G1Affine_t ord3_aff{ord3_jac.x, ord3_jac.y};
@@ -551,14 +598,18 @@ void test_legacy_entry_point_g1_validation() {
     try {
         require_any_throw([&]() { G1TensorJacobian loaded(jac_path); },
                           "G1TensorJacobian(file) order-3");
+        require_any_throw([&]() { G1TensorJacobian loaded(jac_inf_path); },
+                          "G1TensorJacobian(file) malformed (7, 9, 0)");
         require_any_throw([&]() { G1TensorAffine loaded(aff_path); },
                           "G1TensorAffine(file) order-3");
     } catch (...) {
         std::remove(jac_path.c_str());
+        std::remove(jac_inf_path.c_str());
         std::remove(aff_path.c_str());
         throw;
     }
     std::remove(jac_path.c_str());
+    std::remove(jac_inf_path.c_str());
     std::remove(aff_path.c_str());
 
     std::cout << "LEGACY_G1_VALIDATION_REJECT_ALL\n";

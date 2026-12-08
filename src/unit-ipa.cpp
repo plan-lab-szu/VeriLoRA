@@ -18,6 +18,23 @@ std::size_t exact_log2(std::uint64_t x) {
     return d;
 }
 
+void validate_phys_shape(std::uint64_t rows, std::uint64_t cols) {
+    if (rows == 0 || rows > kUnitMaxPhysRows ||
+        cols < 2 || cols > kUnitMaxPhysCols ||
+        !is_power_of_two(rows) || !is_power_of_two(cols) ||
+        rows > kUnitMaxPhysElems / cols) {
+        throw UnitProofError("ERR_BOUNDS", "invalid physical tensor dimensions");
+    }
+}
+
+void validate_ipa_bit_dims(std::size_t col_bits, std::size_t row_bits) {
+    if (col_bits == 0 || col_bits > kUnitMaxIpaRounds ||
+        row_bits > kUnitMaxRowBits ||
+        col_bits + row_bits > kUnitMaxTotalBits) {
+        throw UnitProofError("ERR_BOUNDS", "IPA dimension exceeds VLUNIT v1.0 bounds");
+    }
+}
+
 }  // namespace
 
 std::vector<UnitFr> unit_mle_weights(const std::vector<UnitFr>& point) {
@@ -48,13 +65,10 @@ void unit_split_layout_point(UnitLayoutKind layout,
                              const std::vector<UnitFr>& u_row,
                              std::vector<UnitFr>& p_col_out,
                              std::vector<UnitFr>& p_row_out) {
-    if (phys_rows == 0 || phys_rows > kUnitMaxPhysRows ||
-        phys_cols < 2 || phys_cols > kUnitMaxPhysCols ||
-        !is_power_of_two(phys_rows) || !is_power_of_two(phys_cols)) {
-        throw UnitProofError("ERR_BOUNDS", "invalid physical tensor dimensions");
-    }
+    validate_phys_shape(phys_rows, phys_cols);
     const std::size_t dc_phys = exact_log2(phys_cols);
     const std::size_t dr_phys = exact_log2(phys_rows);
+    validate_ipa_bit_dims(dc_phys, dr_phys);
     if (layout == UnitLayoutKind::Padded2D) {
         if (u_col.size() != dc_phys || u_row.size() != dr_phys) {
             throw UnitProofError("ERR_VIEW_MISMATCH",
@@ -65,7 +79,18 @@ void unit_split_layout_point(UnitLayoutKind layout,
         return;
     }
     if (layout == UnitLayoutKind::FlatFolded) {
-        if (u_col.size() + u_row.size() != dc_phys + dr_phys) {
+        // VLUNIT v1.0 Section 4.2: phys_cols = min(E, 32768), phys_rows = E / phys_cols.
+        const std::uint64_t elems =
+            static_cast<std::uint64_t>(phys_rows) * static_cast<std::uint64_t>(phys_cols);
+        const std::uint64_t expected_cols =
+            elems < kUnitMaxPhysCols ? elems : static_cast<std::uint64_t>(kUnitMaxPhysCols);
+        if (static_cast<std::uint64_t>(phys_cols) != expected_cols ||
+            static_cast<std::uint64_t>(phys_rows) != elems / expected_cols) {
+            throw UnitProofError("ERR_BOUNDS",
+                                 "LAYOUT_FLAT_FOLDED requires phys_cols = min(E, 32768)");
+        }
+        if (u_col.size() > kUnitMaxTotalBits || u_row.size() > kUnitMaxTotalBits ||
+            u_col.size() + u_row.size() != dc_phys + dr_phys) {
             throw UnitProofError("ERR_VIEW_MISMATCH",
                                  "flat-folded total coordinate width mismatch");
         }
@@ -81,7 +106,8 @@ void unit_split_layout_point(UnitLayoutKind layout,
 }
 
 std::vector<std::uint8_t> unit_ipa_serialize(const UnitIpaProof& proof) {
-    if (proof.L.size() != proof.R.size() || proof.L.empty() || proof.L.size() > 20) {
+    if (proof.L.size() != proof.R.size() || proof.L.empty() ||
+        proof.L.size() > kUnitMaxIpaRounds) {
         throw UnitProofError("ERR_RECORD_FRAMING", "invalid IPA round count");
     }
     const std::size_t d = proof.L.size();
@@ -104,7 +130,7 @@ std::vector<std::uint8_t> unit_ipa_serialize(const UnitIpaProof& proof) {
 UnitIpaProof unit_ipa_deserialize(const std::uint8_t* data,
                                   std::size_t len,
                                   std::size_t d) {
-    if (d == 0 || d > 20) {
+    if (d == 0 || d > kUnitMaxIpaRounds) {
         throw UnitProofError("ERR_BOUNDS", "invalid IPA dimension d");
     }
     const std::size_t expected = 64 + 192 * d;
@@ -135,8 +161,8 @@ std::vector<UnitG1Affine> unit_commit_rows_cpu(
     const std::vector<UnitFr>& matrix,
     std::size_t rows,
     std::size_t cols) {
-    if (rows == 0 || cols == 0 || cols > G_col.size() ||
-        matrix.size() != rows * cols) {
+    validate_phys_shape(rows, cols);
+    if (cols > G_col.size() || matrix.size() != rows * cols) {
         throw UnitProofError("ERR_BOUNDS", "unit_commit_rows_cpu shape mismatch");
     }
     std::vector<UnitG1Affine> g_slice(G_col.begin(),
@@ -164,9 +190,13 @@ UnitIpaProof unit_ipa_prove_cpu(UnitTranscript& fs,
                                 const std::vector<UnitG1Affine>& G_col,
                                 const UnitG1Affine& U_ipa) {
     const std::size_t d = p_col.size();
-    if (d == 0 || d > 20 || cols != (static_cast<std::size_t>(1) << d) ||
-        rows != (static_cast<std::size_t>(1) << p_row.size()) ||
-        matrix.size() != rows * cols || G_col.size() < cols) {
+    validate_ipa_bit_dims(d, p_row.size());
+    const std::uint64_t expected_cols = static_cast<std::uint64_t>(1) << d;
+    const std::uint64_t expected_rows = static_cast<std::uint64_t>(1) << p_row.size();
+    if (static_cast<std::uint64_t>(cols) != expected_cols ||
+        static_cast<std::uint64_t>(rows) != expected_rows ||
+        matrix.size() != static_cast<std::size_t>(expected_rows * expected_cols) ||
+        G_col.size() < cols) {
         throw UnitProofError("ERR_BOUNDS", "unit_ipa_prove_cpu shape mismatch");
     }
     g1_validate_or_throw(U_ipa);
@@ -267,9 +297,7 @@ void unit_ipa_verify(UnitTranscript& fs,
                      const std::vector<UnitG1Affine>& G_col,
                      const UnitG1Affine& U_ipa) {
     const std::size_t d = p_col.size();
-    if (d == 0 || d > 20 || p_row.size() > 16) {
-        throw UnitProofError("ERR_BOUNDS", "IPA point dimension out of bounds");
-    }
+    validate_ipa_bit_dims(d, p_row.size());
     const std::size_t W = static_cast<std::size_t>(1) << d;
     const std::size_t R = static_cast<std::size_t>(1) << p_row.size();
     if (C_rows.size() != R || G_col.size() < W ||
@@ -384,6 +412,25 @@ void unit_ipa_verify(UnitTranscript& fs,
         throw UnitProofError("ERR_OPENING_REJECTED",
                              "Bulletproofs/Hyrax IPA group verification failed");
     }
+}
+
+void unit_ipa_verify_suite(std::uint16_t generator_suite_id,
+                           UnitTranscript& fs,
+                           const std::string& prefix,
+                           const std::uint8_t* target_bytes,
+                           std::size_t target_len,
+                           const std::vector<UnitG1Affine>& C_rows,
+                           const std::vector<UnitFr>& p_col,
+                           const std::vector<UnitFr>& p_row,
+                           const UnitIpaProof& proof) {
+    validate_ipa_bit_dims(p_col.size(), p_row.size());
+    const std::size_t W = static_cast<std::size_t>(1) << p_col.size();
+    const std::vector<UnitG1Affine> G_col =
+        derive_safe_generators(generator_suite_id, "hyrax-col", W);
+    const UnitG1Affine U_ipa =
+        derive_safe_generator(generator_suite_id, "hyrax-ipa-u", 0);
+    unit_ipa_verify(fs, prefix, target_bytes, target_len,
+                    C_rows, p_col, p_row, proof, G_col, U_ipa);
 }
 
 }  // namespace verilora_unit

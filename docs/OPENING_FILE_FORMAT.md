@@ -6,11 +6,13 @@ proof file supplies a claimed evaluation and opening elements. The verifier
 never receives the tensor used to create the commitment.
 
 All integers are unsigned little-endian 32-bit values. An `Fr` has eight limbs.
-A Jacobian `G1` point has `x`, `y`, and `z` coordinates, each with twelve limbs.
-No structure padding is written. The verifier rejects truncated files, extra
-bytes, unsupported versions and out-of-range section lengths.
-It also rejects scalar and base-field coordinates that are not canonical
-integers below their respective moduli.
+A Jacobian `G1` point has `x`, `y`, and `z` coordinates in BLS12-381 Montgomery
+`Fp` form, each with twelve limbs; `(0, Fp_ONE_mont, 0)` is the unique canonical
+encoding of the point at infinity. No structure padding is written. The verifier
+rejects truncated files, extra bytes, unsupported versions, and out-of-range
+section lengths. It also rejects non-canonical scalar/base-field integers,
+malformed `z == 0` infinity encodings, off-curve points, and non-subgroup points
+(via the BLS12-381 endomorphism check `[-x_0^2] P = (beta_endo * x, y)`).
 
 | File | Bytes in order |
 |---|---|
@@ -18,11 +20,15 @@ integers below their respective moduli.
 | Proof | `VLOPRF`, version byte `1`, zero byte; claimed `Fr`; proof element count; that many G1 points |
 
 Both processes initialize the Fiat-Shamir transcript with the
-`verilora-opening-file-v1` program domain and derive the same public generator
-vector. They absorb the dimensions and row commitments, derive the row and
+`verilora-opening-file-v1` program domain, absorb
+`commitment.generator-suite = sha256-tai-cofactor-v1` and
+`commitment.generator-width = cols`, and independently derive the same suite-1
+safe generator vector (`hyrax-col[0..cols-1]`) via hash-to-curve with cofactor
+clearing. They absorb the dimensions and row commitments, derive the row and
 column challenge coordinates, then absorb the claimed evaluation and all
-proof elements. The verifier checks the opening equation against the public
-commitments and its derived challenge point.
+proof elements. The standalone `verilora-verify-opening` binary runs purely on
+CPU (zero CUDA linkage or GPU kernels) and checks the opening equation against
+the public commitments and its derived challenge point.
 
 ```bash
 make ARCH=sm_80 test-opening-file
@@ -30,11 +36,14 @@ make ARCH=sm_80 test-opening-file
   results/opening-file/first.proof
 ```
 
-The current generator construction exposes the discrete-log relationships
-between generators, so this opening is not a computationally binding proof.
-The format also does not validate serialized points for curve membership or
-subgroup membership. These limitations must be resolved before treating the
-standalone verifier as a sound training-step verifier.
+While suite-1 safe generators and full BLS12-381 canonical/on-curve/subgroup
+checks are now enforced at the file boundary, this legacy v1 opening format
+still carries important limitations: commitments have no blinding factors
+(not zero-knowledge), the opening uses the legacy evaluation-folding format
+rather than the frozen `VLUNIT v1.0` Bulletproofs/Hyrax IPA opening, and it is
+not wired into a full training-step unit proof. Treat this binary only as a
+standalone legacy opening check rather than a full zero-knowledge training
+verifier.
 
 The same two record types support a separate linear equality demonstration.
 It uses the `verilora-linear-file-v1` program domain, absorbs two row

@@ -41,6 +41,11 @@ inline void require_canonical(const Fp_t& value) {
         throw std::runtime_error("non-canonical base field element");
 }
 
+// Validate a Montgomery-Jacobian G1 point (x, y, z) on the file/verifier boundary:
+//   - all Fp coordinates canonical (< p),
+//   - if z == 0, only the unique canonical infinity encoding (0, Fp_ONE_mont, 0)
+//     matching blstrs__g1__G1Affine_ZERO is accepted (arbitrary (X, Y, 0) rejected),
+//   - if z != 0, affine point satisfies y^2 = x^3 + 4 and prime-order subgroup check.
 inline void require_valid_g1(const G1Jacobian_t& value) {
     require_canonical(value.x);
     require_canonical(value.y);

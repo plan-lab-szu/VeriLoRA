@@ -1,19 +1,22 @@
+#include "legacy-opening-cpu.hpp"
 #include "opening-trace.cuh"
-#include "proof-transcript.cuh"
 
 #include <cstdint>
 #include <fstream>
 #include <iostream>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace {
 
+using verilora_legacy_cpu::LegacyFr;
+using verilora_legacy_cpu::LegacyTranscriptCpu;
+using verilora_legacy_cpu::format_fr;
+
 std::string read_bytes(std::istream& in, std::size_t size) {
     std::string out(size, '\0');
-    if (size) in.read(&out[0], size);
+    if (size) in.read(&out[0], static_cast<std::streamsize>(size));
     if (!in) throw std::runtime_error("transcript trace truncated");
     return out;
 }
@@ -51,12 +54,6 @@ std::uint32_t parse_length(const std::string& value) {
     return static_cast<std::uint32_t>(result);
 }
 
-std::string fr_text(const Fr_t& value) {
-    std::ostringstream out;
-    out << value;
-    return out.str();
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -77,15 +74,15 @@ int main(int argc, char** argv) {
             throw std::runtime_error("transcript trace version mismatch");
         const std::string initial_state = read_bytes(in, 64);
         check_hex(initial_state);
-        ProofTranscript transcript;
-        if (initial_state != transcript.state_hex)
+        LegacyTranscriptCpu transcript;
+        if (initial_state != transcript.state_hex())
             throw std::runtime_error("transcript trace initial state mismatch");
         OpeningTraceVerifier opening_verifier;
         UpdateTraceVerifier update_verifier;
 
         enum Phase { Normal, AwaitLength, AwaitResponses } phase = Normal;
         std::string request;
-        std::vector<Fr_t> expected;
+        std::vector<LegacyFr> expected;
         std::size_t response_index = 0;
         std::uint64_t events = 0;
         for (;;) {
@@ -99,7 +96,7 @@ int main(int argc, char** argv) {
                 if (check_update) update_verifier.finish(opening_verifier);
                 const std::string footer = read_bytes(in, 64);
                 check_hex(footer);
-                if (footer != transcript.state_hex)
+                if (footer != transcript.state_hex())
                     throw std::runtime_error("transcript trace digest mismatch");
                 if (in.peek() != std::char_traits<char>::eof())
                     throw std::runtime_error("transcript trace has trailing bytes");
@@ -147,7 +144,7 @@ int main(int argc, char** argv) {
                 if (phase != AwaitResponses ||
                     tag != "challenge.response." +
                         std::to_string(response_index) ||
-                    value != fr_text(expected[response_index]))
+                    value != format_fr(expected[response_index]))
                     throw std::runtime_error("challenge response mismatch");
                 transcript.absorb(tag, value);
                 if (++response_index == expected.size()) phase = Normal;

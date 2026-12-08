@@ -1,8 +1,10 @@
-#include "opening-file.cuh"
-#include "proof-transcript.cuh"
+#include "legacy-opening-cpu.hpp"
+#include "unit-bls12-381.hpp"
 
+#include <cstdint>
 #include <iostream>
 #include <stdexcept>
+#include <vector>
 
 int main(int argc, char** argv) {
     if (argc != 3) {
@@ -10,30 +12,54 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
-        const OpeningPublicFile statement = read_opening_public_file(argv[1]);
-        const OpeningProofFile proof = read_opening_proof_file(argv[2]);
-        ProofTranscript transcript;
+        using namespace verilora_legacy_cpu;
+        using namespace verilora_unit;
+
+        const LegacyOpeningPublicFile statement =
+            read_legacy_opening_public_file(argv[1]);
+        const LegacyOpeningProofFile proof =
+            read_legacy_opening_proof_file(argv[2]);
+
+        LegacyTranscriptCpu transcript;
         transcript.absorb("program", "verilora-opening-file-v1");
-        proof_transcript_activate(transcript);
-        Commitment generators = Commitment::random(statement.cols);
-        proof_transcript_absorb_uint("opening.rows", statement.rows);
-        proof_transcript_absorb_uint("opening.cols", statement.cols);
-        for (const G1Jacobian_t& row : statement.commitments)
-            proof_transcript_absorb_g1("opening.commitment", row);
-        const auto ur = random_vec(ceilLog2(statement.rows));
-        const auto uc = random_vec(ceilLog2(statement.cols));
-        std::vector<Fr_t> point(uc);
-        point.insert(point.end(), ur.begin(), ur.end());
-        proof_transcript_absorb_fr("opening.claim", proof.claim);
-        proof_transcript_absorb_uint("opening.proof-size", proof.elements.size());
-        for (const G1Jacobian_t& element : proof.elements)
-            proof_transcript_absorb_g1("opening.proof-element", element);
-        G1TensorJacobian commitments(statement.rows,
-                                     statement.commitments.data());
-        const bool valid = verify_multilinear_opening(
-            generators, commitments, point, proof.claim, proof.elements);
+        transcript.absorb("commitment.generator-suite",
+                          "sha256-tai-cofactor-v1");
+        transcript.absorb_uint("commitment.generator-width", statement.cols);
+        const std::vector<UnitG1Affine> generators = derive_safe_generators(
+            kGeneratorSuiteSha256TaiCofactorV1, "hyrax-col", statement.cols);
+
+        transcript.absorb_uint("opening.rows", statement.rows);
+        transcript.absorb_uint("opening.cols", statement.cols);
+        std::vector<UnitG1Affine> commitments;
+        commitments.reserve(statement.commitments.size());
+        for (const LegacyG1Jacobian& row : statement.commitments) {
+            transcript.absorb_g1("opening.commitment", row);
+            commitments.push_back(legacy_g1_to_unit_checked(row));
+        }
+
+        const std::vector<LegacyFr> ur =
+            transcript.random_vec(ceil_log2(statement.rows));
+        const std::vector<LegacyFr> uc =
+            transcript.random_vec(ceil_log2(statement.cols));
+        std::vector<UnitFr> point;
+        point.reserve(uc.size() + ur.size());
+        for (const LegacyFr& c : uc) point.push_back(legacy_fr_to_unit_checked(c));
+        for (const LegacyFr& r : ur) point.push_back(legacy_fr_to_unit_checked(r));
+
+        transcript.absorb_fr("opening.claim", proof.claim);
+        transcript.absorb_uint("opening.proof-size",
+                               static_cast<std::uint32_t>(proof.elements.size()));
+        std::vector<UnitG1Affine> proof_points;
+        proof_points.reserve(proof.elements.size());
+        for (const LegacyG1Jacobian& element : proof.elements) {
+            transcript.absorb_g1("opening.proof-element", element);
+            proof_points.push_back(legacy_g1_to_unit_checked(element));
+        }
+
+        const UnitFr claim = legacy_fr_to_unit_checked(proof.claim);
+        const bool valid = verify_legacy_multilinear_opening_cpu(
+            generators, commitments, point, claim, proof_points);
         const std::string digest = transcript.digest_hex();
-        proof_transcript_deactivate();
         if (!valid) {
             std::cout << "OPENING_FILE_REJECT invalid opening\n";
             return 2;
@@ -41,7 +67,6 @@ int main(int argc, char** argv) {
         std::cout << "OPENING_FILE_ACCEPT transcript_digest=" << digest << '\n';
         return 0;
     } catch (const std::exception& error) {
-        proof_transcript_deactivate();
         std::cout << "OPENING_FILE_REJECT " << error.what() << '\n';
         return 2;
     }

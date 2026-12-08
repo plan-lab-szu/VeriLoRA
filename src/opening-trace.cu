@@ -1,9 +1,18 @@
 #include "opening-trace.cuh"
-#include "proof-file-validation.cuh"
 
 #include <stdexcept>
 
 namespace {
+
+using verilora_legacy_cpu::LegacyFp;
+using verilora_legacy_cpu::LegacyFr;
+using verilora_legacy_cpu::LegacyG1Jacobian;
+using verilora_legacy_cpu::ceil_log2;
+using verilora_legacy_cpu::legacy_fr_to_unit_checked;
+using verilora_legacy_cpu::legacy_g1_to_unit_checked;
+using verilora_legacy_cpu::verify_legacy_multilinear_opening_cpu;
+using verilora_unit::UnitFr;
+using verilora_unit::UnitG1Affine;
 
 bool ends_with(const std::string& value, const std::string& suffix) {
     return value.size() >= suffix.size() &&
@@ -38,55 +47,59 @@ std::uint32_t hex_limb(const std::string& text, std::size_t offset) {
     return result;
 }
 
-Fr_t parse_fr(const std::string& text) {
+UnitFr parse_fr(const std::string& text) {
     if (text.size() != 66 || text.compare(0, 2, "0x") != 0)
         throw std::runtime_error("invalid scalar encoding in trace");
-    Fr_t value{};
+    LegacyFr value{};
     for (unsigned i = 0; i < 8; ++i)
         value.val[7 - i] = hex_limb(text, 2 + 8 * i);
-    proof_file_validation::require_canonical(value);
-    return value;
+    return legacy_fr_to_unit_checked(value);
 }
 
-Fp_t parse_fp(const std::string& text, std::size_t offset) {
+LegacyFp parse_fp(const std::string& text, std::size_t offset) {
     if (text.compare(offset, 2, "0x") != 0)
         throw std::runtime_error("invalid point encoding in trace");
-    Fp_t value{};
+    LegacyFp value{};
     for (unsigned i = 0; i < 12; ++i)
         value.val[11 - i] = hex_limb(text, offset + 2 + 8 * i);
     return value;
 }
 
-G1Jacobian_t parse_g1(const std::string& text) {
+UnitG1Affine parse_g1(const std::string& text) {
     if (text.size() != 300 || text[0] != '(' || text[299] != ')' ||
         text.compare(99, 2, ", ") != 0 ||
         text.compare(199, 2, ", ") != 0)
         throw std::runtime_error("invalid point encoding in trace");
-    G1Jacobian_t value{};
+    LegacyG1Jacobian value{};
     value.x = parse_fp(text, 1);
     value.y = parse_fp(text, 101);
     value.z = parse_fp(text, 201);
-    proof_file_validation::require_valid_g1(value);
-    return value;
+    return legacy_g1_to_unit_checked(value);
 }
 
 }  // namespace
 
-const Commitment& OpeningTraceVerifier::safe_generators_for(
+std::vector<UnitG1Affine> OpeningTraceVerifier::safe_generators_for(
     std::uint32_t width) const {
     if (!safe_generator_widths_.count(width))
         throw std::runtime_error("opening generator is missing");
-    auto it = cached_generators_.find(width);
-    if (it == cached_generators_.end()) {
-        std::unique_ptr<Commitment> gens(
-            new Commitment(Commitment::safe_generators(width, "hyrax-col")));
-        it = cached_generators_.emplace(width, std::move(gens)).first;
+    if (hyrax_col_cache_.size() < width) {
+        const std::size_t old_size = hyrax_col_cache_.size();
+        const std::vector<UnitG1Affine> extra =
+            verilora_unit::derive_safe_generators_range(
+                verilora_unit::kGeneratorSuiteSha256TaiCofactorV1,
+                "hyrax-col",
+                static_cast<std::uint64_t>(old_size),
+                static_cast<std::size_t>(width) - old_size);
+        hyrax_col_cache_.insert(hyrax_col_cache_.end(), extra.begin(), extra.end());
     }
-    return *it->second;
+    return std::vector<UnitG1Affine>(
+        hyrax_col_cache_.begin(),
+        hyrax_col_cache_.begin() + static_cast<std::ptrdiff_t>(width));
 }
 
 void OpeningTraceVerifier::on_challenge(
-    const std::string& request, const std::vector<Fr_t>& values) {
+    const std::string& request, const std::vector<LegacyFr>& values) {
     if (request.compare(0, 29, "commitment.public-generators.") == 0) {
         throw std::runtime_error(
             "legacy public-scalar generators are rejected; use sha256-tai-cofactor-v1");
@@ -99,7 +112,7 @@ void OpeningTraceVerifier::on_challenge(
 }
 
 void OpeningTraceVerifier::on_event(const std::string& tag,
-                                     const std::string& value) {
+                                    const std::string& value) {
     if (awaiting_generator_width_) {
         if (tag != "commitment.generator-width")
             throw std::runtime_error(
@@ -113,7 +126,8 @@ void OpeningTraceVerifier::on_event(const std::string& tag,
     }
     if (tag == "commitment.generator-suite") {
         if (opening_active_ || collecting_commitment_)
-            throw std::runtime_error("unexpected generator suite during active record");
+            throw std::runtime_error(
+                "unexpected generator suite during active record");
         if (value != "sha256-tai-cofactor-v1")
             throw std::runtime_error("unsupported generator suite in trace");
         awaiting_generator_width_ = true;
@@ -123,7 +137,7 @@ void OpeningTraceVerifier::on_event(const std::string& tag,
         throw std::runtime_error("unexpected generator width without suite");
     }
     if (tag == "commitment.label") {
-        if (collecting_commitment_ || commitment_rows_.size())
+        if (collecting_commitment_ || !commitment_rows_.empty())
             throw std::runtime_error("incomplete commitment record");
         collecting_commitment_ = true;
         commitment_label_ = value;
@@ -142,7 +156,7 @@ void OpeningTraceVerifier::on_event(const std::string& tag,
         if (!collecting_commitment_ || !commitment_count_ ||
             commitment_rows_.size() >= commitment_count_)
             throw std::runtime_error("unexpected commitment row");
-        parse_g1(value);
+        (void)parse_g1(value);
         commitment_rows_.push_back(value);
         if (commitment_rows_.size() == commitment_count_) {
             if (commitments_.count(commitment_label_))
@@ -211,23 +225,31 @@ void OpeningTraceVerifier::verify_opening() {
         throw std::runtime_error("opening commitment does not match registry");
     if (!safe_generator_widths_.count(opening_.cols))
         throw std::runtime_error("opening generator is missing");
-    if (opening_.challenge_parts[0].size() != ceilLog2(opening_.rows) ||
-        opening_.challenge_parts[1].size() != ceilLog2(opening_.cols))
+    if (opening_.challenge_parts[0].size() != ceil_log2(opening_.rows) ||
+        opening_.challenge_parts[1].size() != ceil_log2(opening_.cols))
         throw std::runtime_error("opening challenge shape mismatch");
 
-    std::vector<G1Jacobian_t> rows;
+    std::vector<UnitG1Affine> rows;
+    rows.reserve(opening_.commitments.size());
     for (const std::string& encoded : opening_.commitments)
         rows.push_back(parse_g1(encoded));
-    std::vector<G1Jacobian_t> proof;
+    std::vector<UnitG1Affine> proof;
+    proof.reserve(opening_.elements.size());
     for (const std::string& encoded : opening_.elements)
         proof.push_back(parse_g1(encoded));
-    const Commitment& public_generators = safe_generators_for(opening_.cols);
-    G1TensorJacobian public_commitment(opening_.rows, rows.data());
-    std::vector<Fr_t> point = opening_.challenge_parts[1];
-    point.insert(point.end(), opening_.challenge_parts[0].begin(),
-                 opening_.challenge_parts[0].end());
-    if (!verify_multilinear_opening(public_generators, public_commitment,
-                                    point, parse_fr(opening_.claim), proof))
+
+    const std::vector<UnitG1Affine> public_generators =
+        safe_generators_for(opening_.cols);
+    std::vector<UnitFr> point;
+    point.reserve(opening_.challenge_parts[1].size() +
+                  opening_.challenge_parts[0].size());
+    for (const LegacyFr& c : opening_.challenge_parts[1])
+        point.push_back(legacy_fr_to_unit_checked(c));
+    for (const LegacyFr& r : opening_.challenge_parts[0])
+        point.push_back(legacy_fr_to_unit_checked(r));
+
+    if (!verify_legacy_multilinear_opening_cpu(
+            public_generators, rows, point, parse_fr(opening_.claim), proof))
         throw std::runtime_error("recorded opening proof rejected");
     opened_.insert(opening_.label);
     ++verified_;
@@ -259,14 +281,14 @@ void OpeningTraceVerifier::finish() const {
 }
 
 void UpdateTraceVerifier::on_challenge(
-    const std::string& request, const std::vector<Fr_t>& values) {
+    const std::string& request, const std::vector<LegacyFr>& values) {
     if (update_seen_ && points_.size() < 2 &&
         request.compare(0, 18, "legacy.random_vec.") == 0)
         points_.push_back(values);
 }
 
 void UpdateTraceVerifier::on_event(const std::string& tag,
-                                    const std::string& value) {
+                                   const std::string& value) {
     if (tag == "commitment.label" &&
         (value == "lr-A-raw" || value == "lr-B-raw" ||
          value == "remainder-A" || value == "remainder-B")) {
@@ -364,7 +386,7 @@ void UpdateTraceVerifier::on_event(const std::string& tag,
         if (!roles.count(role) || claims_.count(role) ||
             points_.size() != 2 || proofs_started_)
             throw std::runtime_error("invalid update claim");
-        parse_fr(value);
+        (void)parse_fr(value);
         claims_[role] = value;
         return;
     }
@@ -386,41 +408,45 @@ void UpdateTraceVerifier::finish(const OpeningTraceVerifier& openings) const {
         scalar_multipliers_.at("A") != learning_rate_ ||
         scalar_multipliers_.at("B") != learning_rate_ ||
         (width_ & (width_ - 1)) != 0 || points_.size() != 2 ||
-        points_[0].size() != ceilLog2(width_) ||
-        points_[1].size() != ceilLog2(width_) ||
+        points_[0].size() != ceil_log2(width_) ||
+        points_[1].size() != ceil_log2(width_) ||
         claim_roles != roles || size_roles != roles ||
         element_roles != roles)
         throw std::runtime_error("incomplete update proof");
-    const Fr_t a_next = parse_fr(claims_.at("A-next"));
-    const Fr_t a_old = parse_fr(claims_.at("A-old"));
-    const Fr_t a_step = parse_fr(claims_.at("A-step"));
-    const Fr_t a_raw = parse_fr(claims_.at("A-raw"));
-    const Fr_t a_gradient = parse_fr(claims_.at("A-gradient"));
-    const Fr_t a_remainder = parse_fr(claims_.at("A-remainder"));
-    const Fr_t b_next = parse_fr(claims_.at("B-next"));
-    const Fr_t b_old = parse_fr(claims_.at("B-old"));
-    const Fr_t b_step = parse_fr(claims_.at("B-step"));
-    const Fr_t b_raw = parse_fr(claims_.at("B-raw"));
-    const Fr_t b_gradient = parse_fr(claims_.at("B-gradient"));
-    const Fr_t b_remainder = parse_fr(claims_.at("B-remainder"));
-    const Fr_t rate{learning_rate_, 0, 0, 0, 0, 0, 0, 0};
-    const Fr_t scale{rescale_factor_, 0, 0, 0, 0, 0, 0, 0};
-    const auto equal_fr = [](const Fr_t& left, const Fr_t& right) {
-        for (unsigned i = 0; i < 8; ++i)
-            if (left.val[i] != right.val[i]) return false;
-        return true;
-    };
-    if (!equal_fr(a_next, a_old - a_step) ||
-        !equal_fr(b_next, b_old - b_step) ||
-        !equal_fr(a_raw, rate * a_gradient) ||
-        !equal_fr(b_raw, rate * b_gradient) ||
-        !equal_fr(a_raw, scale * a_step + a_remainder) ||
-        !equal_fr(b_raw, scale * b_step + b_remainder))
+
+    const UnitFr a_next = parse_fr(claims_.at("A-next"));
+    const UnitFr a_old = parse_fr(claims_.at("A-old"));
+    const UnitFr a_step = parse_fr(claims_.at("A-step"));
+    const UnitFr a_raw = parse_fr(claims_.at("A-raw"));
+    const UnitFr a_gradient = parse_fr(claims_.at("A-gradient"));
+    const UnitFr a_remainder = parse_fr(claims_.at("A-remainder"));
+    const UnitFr b_next = parse_fr(claims_.at("B-next"));
+    const UnitFr b_old = parse_fr(claims_.at("B-old"));
+    const UnitFr b_step = parse_fr(claims_.at("B-step"));
+    const UnitFr b_raw = parse_fr(claims_.at("B-raw"));
+    const UnitFr b_gradient = parse_fr(claims_.at("B-gradient"));
+    const UnitFr b_remainder = parse_fr(claims_.at("B-remainder"));
+    const UnitFr rate = verilora_unit::fr_from_u64(learning_rate_);
+    const UnitFr scale = verilora_unit::fr_from_u64(rescale_factor_);
+    if (a_next != verilora_unit::fr_sub(a_old, a_step) ||
+        b_next != verilora_unit::fr_sub(b_old, b_step) ||
+        a_raw != verilora_unit::fr_mul(rate, a_gradient) ||
+        b_raw != verilora_unit::fr_mul(rate, b_gradient) ||
+        a_raw != verilora_unit::fr_add(verilora_unit::fr_mul(scale, a_step), a_remainder) ||
+        b_raw != verilora_unit::fr_add(verilora_unit::fr_mul(scale, b_step), b_remainder))
         throw std::runtime_error("update equality mismatch");
 
     if (!openings.safe_generator_widths().count(width_))
         throw std::runtime_error("update generator is missing");
-    const Commitment& public_generators = openings.safe_generators_for(width_);
+    const std::vector<UnitG1Affine> public_generators =
+        openings.safe_generators_for(width_);
+
+    std::vector<UnitFr> point_a, point_b;
+    point_a.reserve(points_[0].size());
+    point_b.reserve(points_[1].size());
+    for (const LegacyFr& c : points_[0]) point_a.push_back(legacy_fr_to_unit_checked(c));
+    for (const LegacyFr& c : points_[1]) point_b.push_back(legacy_fr_to_unit_checked(c));
+
     const std::map<std::string, std::string> commitment_labels = {
         {"A-next", "A-next"}, {"A-old", "A"},
         {"A-step", "step-A"}, {"B-next", "B-next"},
@@ -435,18 +461,19 @@ void UpdateTraceVerifier::finish(const OpeningTraceVerifier& openings) const {
         if (registered == openings.commitments().end() ||
             registered->second.size() != 1)
             throw std::runtime_error("update commitment is missing");
-        if (proof_sizes_.at(role) != 4 * ceilLog2(width_) + 1 ||
+        if (proof_sizes_.at(role) != 4 * ceil_log2(width_) + 1 ||
             proof_elements_.at(role).size() != proof_sizes_.at(role))
             throw std::runtime_error("update opening length mismatch");
-        const G1Jacobian_t commitment = parse_g1(registered->second[0]);
-        G1TensorJacobian public_commitment(1, commitment);
-        std::vector<G1Jacobian_t> proof;
+        const std::vector<UnitG1Affine> public_commitment(
+            1, parse_g1(registered->second[0]));
+        std::vector<UnitG1Affine> proof;
+        proof.reserve(proof_elements_.at(role).size());
         for (const std::string& encoded : proof_elements_.at(role))
             proof.push_back(parse_g1(encoded));
-        const std::vector<Fr_t>& point =
-            role[0] == 'A' ? points_[0] : points_[1];
-        if (!verify_multilinear_opening(public_generators,
-                public_commitment, point, parse_fr(claims_.at(role)), proof))
+        const std::vector<UnitFr>& point = role[0] == 'A' ? point_a : point_b;
+        if (!verify_legacy_multilinear_opening_cpu(
+                public_generators, public_commitment, point,
+                parse_fr(claims_.at(role)), proof))
             throw std::runtime_error("recorded update opening rejected");
     }
 }

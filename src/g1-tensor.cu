@@ -169,6 +169,9 @@ DEVICE G1Affine_t G1Affine_minus(G1Affine_t a) {
 }
 
 DEVICE G1Jacobian_t G1Jacobian_minus(G1Jacobian_t a) {
+	if (blstrs__fp__Fp_eq(a.z, blstrs__fp__Fp_ZERO)) {
+		return blstrs__g1__G1Affine_ZERO;
+	}
 	return {a.x, Fp_minus(a.y), a.z};
 }
 
@@ -426,7 +429,7 @@ KERNEL void G1_jacobian_elementwise_minus(GLOBAL G1Jacobian_t* arr_in, GLOBAL G1
 {
     const uint gid = GET_GLOBAL_ID();
     if (gid >= n) return;
-    arr_out[gid] = {arr_in[gid].x, blstrs__fp__Fp_sub(blstrs__fp__Fp_ZERO, arr_in[gid].y), arr_in[gid].z};
+    arr_out[gid] = G1Jacobian_minus(arr_in[gid]);
 }
 
 G1TensorJacobian G1TensorJacobian::operator-() const

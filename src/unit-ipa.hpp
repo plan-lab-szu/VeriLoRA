@@ -25,8 +25,13 @@ struct UnitIpaProof {
     UnitFr a_final{};
 };
 
+// Frozen VLUNIT v1.0 Section 2 & 4.2 tensor/IPA bounds.
+constexpr std::size_t kUnitMaxIpaRounds = 15U;
+constexpr std::size_t kUnitMaxRowBits = 16U;
+constexpr std::size_t kUnitMaxTotalBits = 26U;
 constexpr std::uint32_t kUnitMaxPhysCols = 32768U;
 constexpr std::uint32_t kUnitMaxPhysRows = 65536U;
+constexpr std::uint64_t kUnitMaxPhysElems = 1ULL << 26;
 
 // LSB-first multilinear Lagrange basis weights eq(point, i) for i in [0, 2^d).
 std::vector<UnitFr> unit_mle_weights(const std::vector<UnitFr>& point);
@@ -68,6 +73,12 @@ UnitIpaProof unit_ipa_prove_cpu(UnitTranscript& fs,
 
 // Pure-CPU Bulletproofs/Hyrax IPA verifier (zero GPU kernels, public inputs only).
 // Throws UnitProofError on any invalid point, degenerate challenge, or equation failure.
+//
+// TRUST CONTRACT: The caller MUST supply verifier-derived suite-1 generators
+// G_col[0..2^d-1] = derive_safe_generators(1, "hyrax-col", 2^d) and
+// U_ipa = derive_safe_generator(1, "hyrax-ipa-u", 0). Never pass prover-supplied
+// generators into this overload; use unit_ipa_verify_suite() when no pre-derived
+// verifier generator cache is held.
 void unit_ipa_verify(UnitTranscript& fs,
                      const std::string& prefix,
                      const std::uint8_t* target_bytes,
@@ -78,6 +89,18 @@ void unit_ipa_verify(UnitTranscript& fs,
                      const UnitIpaProof& proof,
                      const std::vector<UnitG1Affine>& G_col,
                      const UnitG1Affine& U_ipa);
+
+// Self-deriving pure-CPU IPA verifier wrapper that validates generator_suite_id
+// and derives G_col[0..2^d-1] and U_ipa internally before verifying.
+void unit_ipa_verify_suite(std::uint16_t generator_suite_id,
+                           UnitTranscript& fs,
+                           const std::string& prefix,
+                           const std::uint8_t* target_bytes,
+                           std::size_t target_len,
+                           const std::vector<UnitG1Affine>& C_rows,
+                           const std::vector<UnitFr>& p_col,
+                           const std::vector<UnitFr>& p_row,
+                           const UnitIpaProof& proof);
 
 }  // namespace verilora_unit
 

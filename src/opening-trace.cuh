@@ -1,11 +1,11 @@
 #ifndef OPENING_TRACE_CUH
 #define OPENING_TRACE_CUH
 
-#include "multilinear-opening.cuh"
+#include "legacy-opening-cpu.hpp"
+#include "unit-bls12-381.hpp"
 
 #include <cstdint>
 #include <map>
-#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -14,7 +14,7 @@ class OpeningTraceVerifier {
 public:
     void on_event(const std::string& tag, const std::string& value);
     void on_challenge(const std::string& request,
-                      const std::vector<Fr_t>& values);
+                      const std::vector<verilora_legacy_cpu::LegacyFr>& values);
     void finish() const;
     std::size_t verified_count() const { return verified_; }
     const std::map<std::string, std::vector<std::string>>& commitments() const {
@@ -23,7 +23,8 @@ public:
     const std::set<std::uint32_t>& safe_generator_widths() const {
         return safe_generator_widths_;
     }
-    const Commitment& safe_generators_for(std::uint32_t width) const;
+    std::vector<verilora_unit::UnitG1Affine> safe_generators_for(
+        std::uint32_t width) const;
 
 private:
     struct Opening {
@@ -31,7 +32,7 @@ private:
         std::uint32_t rows = 0;
         std::uint32_t cols = 0;
         std::vector<std::string> commitments;
-        std::vector<std::vector<Fr_t>> challenge_parts;
+        std::vector<std::vector<verilora_legacy_cpu::LegacyFr>> challenge_parts;
         std::string claim;
         std::uint32_t proof_size = 0;
         std::vector<std::string> elements;
@@ -43,7 +44,7 @@ private:
     std::vector<std::string> commitment_rows_;
     std::map<std::string, std::vector<std::string>> commitments_;
     std::set<std::uint32_t> safe_generator_widths_;
-    mutable std::map<std::uint32_t, std::unique_ptr<Commitment>> cached_generators_;
+    mutable std::vector<verilora_unit::UnitG1Affine> hyrax_col_cache_;
     bool awaiting_generator_width_ = false;
     std::set<std::string> opened_;
     bool opening_active_ = false;
@@ -56,7 +57,7 @@ class UpdateTraceVerifier {
 public:
     void on_event(const std::string& tag, const std::string& value);
     void on_challenge(const std::string& request,
-                      const std::vector<Fr_t>& values);
+                      const std::vector<verilora_legacy_cpu::LegacyFr>& values);
     void finish(const OpeningTraceVerifier& openings) const;
     std::size_t verified_count() const { return proof_elements_.size(); }
 
@@ -70,7 +71,7 @@ private:
     std::map<std::string, std::uint32_t> scalar_multipliers_;
     std::string pending_update_commitment_;
     std::set<std::string> update_commitments_;
-    std::vector<std::vector<Fr_t>> points_;
+    std::vector<std::vector<verilora_legacy_cpu::LegacyFr>> points_;
     std::map<std::string, std::string> claims_;
     std::map<std::string, std::uint32_t> proof_sizes_;
     std::map<std::string, std::vector<std::string>> proof_elements_;

@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
+#include <thread>
 
 namespace verilora_unit {
 namespace {
@@ -803,11 +805,20 @@ UnitG1Affine g1_from_mont_jacobian_checked(const std::uint32_t x[12],
         throw UnitProofError("ERR_NONCANONICAL_FP",
                              "non-canonical base field element");
     }
+    const U384 xu = fp_to_u384(xm);
+    const U384 yu = fp_to_u384(ym);
     const U384 zu = fp_to_u384(zm);
     if (limbs_is_zero(zu)) {
-        return g1_infinity();
+        // Unique canonical Montgomery Jacobian infinity encoding matching
+        // blstrs__g1__G1Affine_ZERO = (0, Fp_ONE_mont, 0). Reject arbitrary
+        // (X, Y, 0) tuples to prevent Jacobian infinity malleability.
+        if (limbs_is_zero(xu) && yu == kFpR) {
+            return g1_infinity();
+        }
+        throw UnitProofError("ERR_POINT_NOT_ON_CURVE",
+                             "non-canonical Jacobian infinity representation");
     }
-    const JacMont jac{fp_to_u384(xm), fp_to_u384(ym), zu};
+    const JacMont jac{xu, yu, zu};
     const UnitG1Affine affine = jac_to_affine(jac);
     g1_validate_or_throw(affine);
     return affine;
@@ -818,9 +829,10 @@ void g1_to_mont_jacobian(const UnitG1Affine& point,
                          std::uint32_t y[12],
                          std::uint32_t z[12]) noexcept {
     if (point.infinity) {
+        const UnitFp one_m = u384_to_fp(kFpR);
         for (std::size_t i = 0; i < 12; ++i) {
             x[i] = 0U;
-            y[i] = 0U;
+            y[i] = one_m.limbs[i];
             z[i] = 0U;
         }
         return;
@@ -853,12 +865,11 @@ UnitG1Affine g1_mul(const UnitG1Affine& a, const UnitFr& scalar) noexcept {
     return jac_to_affine(jac_mul_fr(affine_to_jac(a), fr_to_u256(scalar)));
 }
 
-UnitG1Affine g1_msm(const std::vector<UnitG1Affine>& points,
-                    const std::vector<UnitFr>& scalars) {
-    if (points.size() != scalars.size()) {
-        throw UnitProofError("ERR_BOUNDS", "g1_msm length mismatch");
-    }
-    const std::size_t n = points.size();
+namespace {
+
+UnitG1Affine g1_msm_range(const UnitG1Affine* points,
+                          const UnitFr* scalars,
+                          std::size_t n) {
     if (n == 0) return g1_infinity();
     if (n <= 16) {
         JacMont acc = jac_inf();
@@ -922,6 +933,49 @@ UnitG1Affine g1_msm(const std::vector<UnitG1Affine>& points,
     return jac_to_affine(total);
 }
 
+std::size_t worker_count_for(std::size_t work_items, std::size_t min_per_worker) {
+    if (work_items < min_per_worker * 2) return 1;
+    const unsigned hw = std::thread::hardware_concurrency();
+    const std::size_t max_threads = hw == 0 ? 1 : std::min<std::size_t>(hw, 16);
+    const std::size_t needed = work_items / min_per_worker;
+    return std::max<std::size_t>(1, std::min(max_threads, needed));
+}
+
+}  // namespace
+
+UnitG1Affine g1_msm(const std::vector<UnitG1Affine>& points,
+                    const std::vector<UnitFr>& scalars) {
+    if (points.size() != scalars.size()) {
+        throw UnitProofError("ERR_BOUNDS", "g1_msm length mismatch");
+    }
+    const std::size_t n = points.size();
+    if (n == 0) return g1_infinity();
+    const std::size_t threads = worker_count_for(n, 2048);
+    if (threads <= 1) {
+        return g1_msm_range(points.data(), scalars.data(), n);
+    }
+
+    std::vector<UnitG1Affine> partials(threads, g1_infinity());
+    std::vector<std::thread> workers;
+    workers.reserve(threads);
+    for (std::size_t t = 0; t < threads; ++t) {
+        const std::size_t begin = (n * t) / threads;
+        const std::size_t end = (n * (t + 1)) / threads;
+        workers.emplace_back([&, t, begin, end]() {
+            partials[t] = g1_msm_range(points.data() + begin,
+                                       scalars.data() + begin, end - begin);
+        });
+    }
+    for (std::thread& th : workers) th.join();
+
+    // Accumulate in fixed deterministic chunk order.
+    UnitG1Affine acc = g1_infinity();
+    for (std::size_t t = 0; t < threads; ++t) {
+        acc = g1_add(acc, partials[t]);
+    }
+    return acc;
+}
+
 // ---- Safe generator derivation (sha256-tai-cofactor-v1) ----
 
 UnitG1Affine derive_safe_generator(std::uint16_t suite_id,
@@ -981,21 +1035,57 @@ UnitG1Affine derive_safe_generator(std::uint16_t suite_id,
                              std::to_string(index) + "]");
 }
 
-std::vector<UnitG1Affine> derive_safe_generators(std::uint16_t suite_id,
-                                                 const std::string& family_tag,
-                                                 std::size_t count) {
+std::vector<UnitG1Affine> derive_safe_generators_range(
+    std::uint16_t suite_id,
+    const std::string& family_tag,
+    std::uint64_t start_index,
+    std::size_t count) {
     if (suite_id != kGeneratorSuiteSha256TaiCofactorV1) {
         throw UnitProofError("ERR_UNSUPPORTED_GENERATOR_SUITE",
                              "unsupported generator_suite_id=" +
                                  std::to_string(suite_id));
     }
-    std::vector<UnitG1Affine> out;
-    out.reserve(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        out.push_back(derive_safe_generator(suite_id, family_tag,
-                                            static_cast<std::uint64_t>(i)));
+    std::vector<UnitG1Affine> out(count);
+    if (count == 0) return out;
+    const std::size_t threads = worker_count_for(count, 32);
+    if (threads <= 1) {
+        for (std::size_t i = 0; i < count; ++i) {
+            out[i] = derive_safe_generator(
+                suite_id, family_tag,
+                start_index + static_cast<std::uint64_t>(i));
+        }
+        return out;
+    }
+
+    std::vector<std::exception_ptr> errors(threads);
+    std::vector<std::thread> workers;
+    workers.reserve(threads);
+    for (std::size_t t = 0; t < threads; ++t) {
+        const std::size_t begin = (count * t) / threads;
+        const std::size_t end = (count * (t + 1)) / threads;
+        workers.emplace_back([&, t, begin, end]() {
+            try {
+                for (std::size_t i = begin; i < end; ++i) {
+                    out[i] = derive_safe_generator(
+                        suite_id, family_tag,
+                        start_index + static_cast<std::uint64_t>(i));
+                }
+            } catch (...) {
+                errors[t] = std::current_exception();
+            }
+        });
+    }
+    for (std::thread& th : workers) th.join();
+    for (std::exception_ptr& err : errors) {
+        if (err) std::rethrow_exception(err);
     }
     return out;
+}
+
+std::vector<UnitG1Affine> derive_safe_generators(std::uint16_t suite_id,
+                                                 const std::string& family_tag,
+                                                 std::size_t count) {
+    return derive_safe_generators_range(suite_id, family_tag, 0ULL, count);
 }
 
 }  // namespace verilora_unit

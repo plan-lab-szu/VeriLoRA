@@ -125,10 +125,16 @@ std::vector<UnitG1Affine> unit_commit_rows_gpu(const G1TensorJacobian& G_col,
                                                const FrTensor& tensor,
                                                uint rows,
                                                uint cols) {
+    if (rows == 0 || rows > verilora_unit::kUnitMaxPhysRows ||
+        cols < 2 || cols > verilora_unit::kUnitMaxPhysCols ||
+        (rows & (rows - 1)) != 0 || (cols & (cols - 1)) != 0 ||
+        static_cast<std::uint64_t>(rows) >
+            verilora_unit::kUnitMaxPhysElems / static_cast<std::uint64_t>(cols)) {
+        throw UnitProofError("ERR_BOUNDS", "unit_commit_rows_gpu invalid physical dimensions");
+    }
     const std::uint64_t total =
         static_cast<std::uint64_t>(rows) * static_cast<std::uint64_t>(cols);
-    if (rows == 0 || cols == 0 || cols > G_col.size ||
-        total != static_cast<std::uint64_t>(tensor.size)) {
+    if (cols > G_col.size || total != static_cast<std::uint64_t>(tensor.size)) {
         throw UnitProofError("ERR_BOUNDS", "unit_commit_rows_gpu shape mismatch");
     }
     G1TensorJacobian g_prefix(cols);
@@ -164,10 +170,18 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
                                 const G1TensorJacobian& G_col,
                                 const UnitG1Affine& U_ipa) {
     const std::size_t d = p_col.size();
-    const std::uint64_t total =
-        static_cast<std::uint64_t>(rows) * static_cast<std::uint64_t>(cols);
-    if (d == 0 || d > 20 || p_row.size() > 16 ||
-        cols != (1U << d) || rows != (1U << p_row.size()) ||
+    const std::size_t r_bits = p_row.size();
+    if (d == 0 || d > verilora_unit::kUnitMaxIpaRounds ||
+        r_bits > verilora_unit::kUnitMaxRowBits ||
+        d + r_bits > verilora_unit::kUnitMaxTotalBits) {
+        throw UnitProofError("ERR_BOUNDS",
+                             "unit_ipa_prove_gpu dimension exceeds VLUNIT v1.0 bounds");
+    }
+    const std::uint64_t expected_cols = static_cast<std::uint64_t>(1) << d;
+    const std::uint64_t expected_rows = static_cast<std::uint64_t>(1) << r_bits;
+    const std::uint64_t total = expected_rows * expected_cols;
+    if (static_cast<std::uint64_t>(cols) != expected_cols ||
+        static_cast<std::uint64_t>(rows) != expected_rows ||
         total != static_cast<std::uint64_t>(tensor.size) ||
         G_col.size < cols) {
         throw UnitProofError("ERR_BOUNDS", "unit_ipa_prove_gpu shape mismatch");
