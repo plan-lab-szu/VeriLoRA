@@ -159,9 +159,9 @@ FrTensor build_eq_levels_gpu(const std::vector<UnitFr>& u) {
         eq_expand_level_kernel<<<rp_grid(prev_sz), 256>>>(
             levels.gpu_data + prev_off, levels.gpu_data + cur_off,
             prev_sz, omu, ub);
+        check_rp_cuda(cudaGetLastError(), "eq_levels expand launch");
     }
     if (d - 1U > cpu_max_lev) {
-        check_rp_cuda(cudaGetLastError(), "eq_levels expand launch");
         check_rp_cuda(cudaDeviceSynchronize(), "eq_levels expand sync");
     }
     return levels;
@@ -180,7 +180,7 @@ FrTensor build_eq_vec_gpu(const std::vector<UnitFr>& u) {
         for (std::size_t i = 0; i < w.size(); ++i) h[i] = unit_fr_to_fr(w[i]);
         return FrTensor(static_cast<uint>(h.size()), h.data());
     }
-    // Use eq_levels of length (1 << (d + 1)) - 1? Better: ping-pong two buffers of size 2^d.
+    // Ping-pong two buffers of size 2^d.
     const uint full = 1U << d;
     std::vector<UnitFr> u_low(u.begin(), u.begin() + 10);
     const std::vector<UnitFr> w10 = unit_mle_weights(u_low);
@@ -199,9 +199,9 @@ FrTensor build_eq_vec_gpu(const std::vector<UnitFr>& u) {
         const Fr_t ub = unit_fr_to_fr(u[bit]);
         const Fr_t omu = unit_fr_to_fr(fr_sub(one, u[bit]));
         eq_expand_level_kernel<<<rp_grid(prev_sz), 256>>>(src, dst, prev_sz, omu, ub);
+        check_rp_cuda(cudaGetLastError(), "eq_vec expand launch");
         std::swap(src, dst);
     }
-    check_rp_cuda(cudaGetLastError(), "eq_vec expand launch");
     check_rp_cuda(cudaDeviceSynchronize(), "eq_vec expand sync");
     if (src == buf_a.gpu_data) return buf_a;
     return buf_b;
@@ -770,10 +770,20 @@ std::unique_ptr<FrTensor> compute_inv_plus_beta_gpu(const FrTensor& vec,
 std::unique_ptr<FrTensor> materialize_view_2d_gpu(const UnitProverBackend& backend,
                                                   const UnitTensorView& view,
                                                   uint req_rows,
-                                                  uint req_cols) {
-    const uint Mp = (req_rows == 1U) ? 1U : unit_next_pow2_u32(req_rows);
-    const uint Np = (req_cols == 1U) ? 1U : std::max<uint>(2U, unit_next_pow2_u32(req_cols));
+                                                  uint req_cols,
+                                                  uint target_phys_rows,
+                                                  uint target_phys_cols) {
+    if (req_rows == 0U || req_cols == 0U ||
+        !unit_is_pow2(target_phys_rows) || !unit_is_pow2(target_phys_cols) ||
+        target_phys_rows < req_rows || target_phys_cols < req_cols) {
+        throw UnitProofError("ERR_BOUNDS", "invalid materialize_view_2d_gpu target physical dims");
+    }
+    const uint Mp = target_phys_rows;
+    const uint Np = target_phys_cols;
     const std::uint64_t total = static_cast<std::uint64_t>(Mp) * Np;
+    if (total > kUnitMaxPhysElems) {
+        throw UnitProofError("ERR_BOUNDS", "materialize_view_2d_gpu total exceeds limit");
+    }
 
     if (view.is_public_sentinel()) {
         std::unique_ptr<FrTensor> out(new FrTensor(static_cast<uint>(total)));
@@ -1334,6 +1344,14 @@ HadamardSumcheckOut run_hadamard_sumcheck_gpu(UnitProverBackend& backend,
                                               const std::vector<UnitFr>& u,
                                               const UnitFr& init_claim) {
     const uint d = static_cast<uint>(u.size());
+    if (d == 0U || d > kUnitMaxTotalBits) {
+        throw UnitProofError("ERR_BOUNDS", "invalid Hadamard sumcheck dimension");
+    }
+    const std::uint64_t expected_N = static_cast<std::uint64_t>(1ULL) << d;
+    if (static_cast<std::uint64_t>(L_init.size) != expected_N ||
+        static_cast<std::uint64_t>(R_init.size) != expected_N) {
+        throw UnitProofError("ERR_BOUNDS", "Hadamard sumcheck buffer extent mismatch");
+    }
     const uint N = L_init.size;
     const FrTensor eq_levels = build_eq_levels_gpu(u);
 
@@ -1846,15 +1864,15 @@ void unit_prove_hadamard_record_gpu(UnitProverBackend& backend,
     const std::vector<UnitFr> u_c(u.begin(), u.begin() + static_cast<std::ptrdiff_t>(d_c));
     const std::vector<UnitFr> u_r(u.begin() + static_cast<std::ptrdiff_t>(d_c), u.end());
 
-    // Materialize left & right (Mp x Np) and evaluate init_claim = eval(out, u).
-    auto L_mat = materialize_view_2d_gpu(backend, left_view, M, N);
-    auto R_mat = materialize_view_2d_gpu(backend, right_view, M, N);
+    // Materialize left & right with explicit physical (Mp x Np), Np >= 2, and evaluate init_claim.
+    auto L_mat = materialize_view_2d_gpu(backend, left_view, M, N, Mp, Np);
+    auto R_mat = materialize_view_2d_gpu(backend, right_view, M, N, Mp, Np);
     UnitFr init_claim{};
     if (out_view.is_public_sentinel()) {
         init_claim = unit_eval_public_sentinel(
             UnitPublicTables::get(), out_view.tensor_id, M, N, u_c, u_r);
     } else {
-        auto O_mat = materialize_view_2d_gpu(backend, out_view, M, N);
+        auto O_mat = materialize_view_2d_gpu(backend, out_view, M, N, Mp, Np);
         const FrTensor eq_u = build_eq_vec_gpu(u);
         init_claim = dot_product_gpu(O_mat->gpu_data, eq_u.gpu_data, O_mat->size);
     }
@@ -1929,7 +1947,7 @@ void unit_prove_mask_zero_record_gpu(UnitProverBackend& backend,
     const std::vector<UnitFr> u_c(u.begin(), u.begin() + static_cast<std::ptrdiff_t>(d_c));
     const std::vector<UnitFr> u_r(u.begin() + static_cast<std::ptrdiff_t>(d_c), u.end());
 
-    auto T_mat = materialize_view_2d_gpu(backend, target_view, M, N);
+    auto T_mat = materialize_view_2d_gpu(backend, target_view, M, N, Mp, Np);
     FrTensor mask_mat(Mp * Np);
     rp_materialize_mask_indicator_kernel<<<rp_grid(static_cast<std::uint64_t>(Mp) * Np), 256>>>(
         mask_mat.gpu_data, M, N, Mp, Np);
@@ -2010,8 +2028,11 @@ void unit_prove_matmul_record_gpu(UnitProverBackend& backend,
     const std::vector<UnitFr> u_out =
         (d_n > 0U) ? backend.challenge("mm.uout", d_n) : std::vector<UnitFr>{};
 
-    // Fold A (mp x kp) along u_batch -> fa (kp).
-    auto A_mat = materialize_view_2d_gpu(backend, a_view, m, k);
+    // Fold A with explicit physical (mp x kp), kp >= 2, along u_batch -> fa (kp).
+    auto A_mat = materialize_view_2d_gpu(backend, a_view, m, k, mp, kp);
+    if (static_cast<std::uint64_t>(A_mat->size) != static_cast<std::uint64_t>(mp) * kp) {
+        throw UnitProofError("ERR_BOUNDS", "REC_MATMUL A materialized buffer size mismatch");
+    }
     FrTensor fa(kp);
     const FrTensor eq_batch = build_eq_vec_gpu(u_batch);
     fold_rows_by_eq_kernel<<<rp_grid(kp), 256>>>(
@@ -2020,22 +2041,32 @@ void unit_prove_matmul_record_gpu(UnitProverBackend& backend,
     check_rp_cuda(cudaDeviceSynchronize(), "mm fold A sync");
     A_mat.reset();
 
-    // Fold B (kp x np) along u_out -> fb (kp).
+    // Fold B with explicit physical dims along u_out -> fb (kp).
     FrTensor fb(kp);
     if (n == 1U) {
         if (b_view.is_public_sentinel()) {
-            auto B_mat = materialize_view_2d_gpu(backend, b_view, k, 1U);
+            // Preserve 1-column public B layout (kp x 1) for n == 1 reduction.
+            auto B_mat = materialize_view_2d_gpu(backend, b_view, k, 1U, kp, 1U);
+            if (B_mat->size != kp) {
+                throw UnitProofError("ERR_BOUNDS", "REC_MATMUL public B n==1 size mismatch");
+            }
             check_rp_cuda(cudaMemcpy(fb.gpu_data, B_mat->gpu_data, sizeof(Fr_t) * kp,
                                      cudaMemcpyDeviceToDevice),
                           "mm copy B_pub n==1");
         } else {
-            auto B_mat = materialize_view_2d_gpu(backend, b_view, 1U, k);
+            auto B_mat = materialize_view_2d_gpu(backend, b_view, 1U, k, 1U, kp);
+            if (B_mat->size != kp) {
+                throw UnitProofError("ERR_BOUNDS", "REC_MATMUL committed B n==1 size mismatch");
+            }
             check_rp_cuda(cudaMemcpy(fb.gpu_data, B_mat->gpu_data, sizeof(Fr_t) * kp,
                                      cudaMemcpyDeviceToDevice),
                           "mm copy B_vec n==1");
         }
     } else {
-        auto B_mat = materialize_view_2d_gpu(backend, b_view, k, n);
+        auto B_mat = materialize_view_2d_gpu(backend, b_view, k, n, kp, np);
+        if (static_cast<std::uint64_t>(B_mat->size) != static_cast<std::uint64_t>(kp) * np) {
+            throw UnitProofError("ERR_BOUNDS", "REC_MATMUL B materialized buffer size mismatch");
+        }
         const FrTensor eq_out = build_eq_vec_gpu(u_out);
         fold_cols_by_eq_kernel<<<rp_grid(kp), 256>>>(
             B_mat->gpu_data, eq_out.gpu_data, fb.gpu_data, kp, np);
@@ -2177,6 +2208,15 @@ void unit_prove_lookup_mapping_record_gpu(UnitProverBackend& backend,
                                           const UnitTensorView& mult_view,
                                           std::vector<std::uint8_t>& record_stream) {
     const UnitPublicTables& tables = UnitPublicTables::get();
+    if (table_id != kTableExp && table_id != kTableSilu && table_id != kTableSiluGrad) {
+        throw UnitProofError("ERR_LOOKUP_TABLE_EVAL",
+                             "invalid table_id in unit_prove_lookup_mapping_record_gpu");
+    }
+    if (table_N != tables.table_size(table_id) || !unit_is_pow2(query_D) ||
+        query_D < table_N || query_D > kUnitMaxPhysElems) {
+        throw UnitProofError("ERR_LOOKUP_RANGE_MISMATCH",
+                             "table_N/query_D mismatch in unit_prove_lookup_mapping_record_gpu");
+    }
     const std::int32_t table_low = tables.table_low(table_id);
     const std::uint32_t K = unit_log2_pow2(query_D);
     const std::uint32_t inv_c = std::min<std::uint32_t>(query_D, kUnitMaxPhysCols);

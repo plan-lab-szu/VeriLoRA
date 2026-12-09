@@ -1290,6 +1290,23 @@ void UnitRecordVerifierSession::verify_lookup_mapping(
     const UnitFr r_c = fs_.challenge_one("lum.rc");
     const UnitFr beta = fs_.challenge_one("lum.beta");
 
+    // Fail-closed zero-denominator check immediately after deriving (r_c, beta)
+    // per VLUNIT v1.0 Section 6.3 (before absorbing inline inv_rows or sumcheck).
+    {
+        const std::int32_t table_low = tables_.table_low(table_id);
+        const std::vector<UnitFr>& M_tbl = tables_.table_output_fr(table_id);
+        const UnitFr one = fr_one();
+        UnitFr cur_in = unit_fr_from_i64(table_low);
+        for (std::uint32_t i = 0; i < table_N; ++i) {
+            const UnitFr t_com = fr_add(cur_in, fr_mul(r_c, M_tbl[i]));
+            if (fr_is_zero(fr_add(t_com, beta))) {
+                throw UnitProofError("ERR_LOOKUP_ZERO_DENOM",
+                                     "REC_LOOKUP_MAPPING denominator T_com[i] + beta == 0");
+            }
+            cur_in = fr_add(cur_in, one);
+        }
+    }
+
     for (std::uint32_t r = 0; r < inv_r; ++r) {
         fs_.absorb_g1_aff96("lum.inv." + std::to_string(r), inv_rows[r]);
     }
