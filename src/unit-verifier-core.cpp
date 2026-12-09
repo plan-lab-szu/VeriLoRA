@@ -1064,14 +1064,6 @@ void UnitRecordVerifierSession::verify_lookup_range_body(
                              static_cast<std::size_t>(K) * 128U + 192U) {
         throw UnitProofError("ERR_RECORD_FRAMING", "truncated lookup body");
     }
-    std::vector<UnitG1Affine> inv_rows = pr.read_g1_batch(inv_r);
-    std::vector<std::array<UnitFr, 4>> rounds(K);
-    for (std::uint32_t i = 0; i < K; ++i) {
-        for (int j = 0; j < 4; ++j) rounds[i][j] = pr.read_fr();
-    }
-    const UnitFr final_claim = pr.read_fr();
-    std::vector<UnitFr> terminal(5U);
-    for (std::size_t i = 0; i < 5U; ++i) terminal[i] = pr.read_fr();
 
     const auto vq48 = q_v.encode48();
     const auto vm48 = m_v.encode48();
@@ -1085,7 +1077,8 @@ void UnitRecordVerifierSession::verify_lookup_range_body(
 
     const UnitFr beta = fs_.challenge_one(prefix + "lu.beta");
 
-    // Fail-closed O(1) zero-denominator check immediately after deriving beta:
+    // Fail-closed O(1) zero-denominator check immediately after deriving beta
+    // and strictly BEFORE decoding/validating inline inv_rows per VLUNIT v1.0 Section 6.3:
     // table_low + i + beta == 0 iff (-beta - table_low) in [0, table_N).
     {
         const UnitFr offset = fr_sub(fr_neg(beta), unit_fr_from_i64(table_low));
@@ -1097,6 +1090,15 @@ void UnitRecordVerifierSession::verify_lookup_range_body(
                                  "REC_LOOKUP_RANGE denominator T_i + beta == 0");
         }
     }
+
+    std::vector<UnitG1Affine> inv_rows = pr.read_g1_batch(inv_r);
+    std::vector<std::array<UnitFr, 4>> rounds(K);
+    for (std::uint32_t i = 0; i < K; ++i) {
+        for (int j = 0; j < 4; ++j) rounds[i][j] = pr.read_fr();
+    }
+    const UnitFr final_claim = pr.read_fr();
+    std::vector<UnitFr> terminal(5U);
+    for (std::size_t i = 0; i < 5U; ++i) terminal[i] = pr.read_fr();
 
     // Absorb inline inverse commitments BEFORE alpha and u.
     for (std::uint32_t r = 0; r < inv_r; ++r) {
@@ -1266,14 +1268,6 @@ void UnitRecordVerifierSession::verify_lookup_mapping(
                              static_cast<std::size_t>(K) * 128U + 192U) {
         throw UnitProofError("ERR_RECORD_FRAMING", "truncated lookup body");
     }
-    std::vector<UnitG1Affine> inv_rows = pr.read_g1_batch(inv_r);
-    std::vector<std::array<UnitFr, 4>> rounds(K);
-    for (std::uint32_t i = 0; i < K; ++i) {
-        for (int j = 0; j < 4; ++j) rounds[i][j] = pr.read_fr();
-    }
-    const UnitFr final_claim = pr.read_fr();
-    std::vector<UnitFr> terminal(5U);
-    for (std::size_t i = 0; i < 5U; ++i) terminal[i] = pr.read_fr();
 
     const auto vin48 = qin_v.encode48();
     const auto vout48 = qout_v.encode48();
@@ -1291,7 +1285,7 @@ void UnitRecordVerifierSession::verify_lookup_mapping(
     const UnitFr beta = fs_.challenge_one("lum.beta");
 
     // Fail-closed zero-denominator check immediately after deriving (r_c, beta)
-    // per VLUNIT v1.0 Section 6.3 (before absorbing inline inv_rows or sumcheck).
+    // and strictly BEFORE decoding/validating inline inv_rows per VLUNIT v1.0 Section 6.3.
     {
         const std::int32_t table_low = tables_.table_low(table_id);
         const std::vector<UnitFr>& M_tbl = tables_.table_output_fr(table_id);
@@ -1306,6 +1300,15 @@ void UnitRecordVerifierSession::verify_lookup_mapping(
             cur_in = fr_add(cur_in, one);
         }
     }
+
+    std::vector<UnitG1Affine> inv_rows = pr.read_g1_batch(inv_r);
+    std::vector<std::array<UnitFr, 4>> rounds(K);
+    for (std::uint32_t i = 0; i < K; ++i) {
+        for (int j = 0; j < 4; ++j) rounds[i][j] = pr.read_fr();
+    }
+    const UnitFr final_claim = pr.read_fr();
+    std::vector<UnitFr> terminal(5U);
+    for (std::size_t i = 0; i < 5U; ++i) terminal[i] = pr.read_fr();
 
     for (std::uint32_t r = 0; r < inv_r; ++r) {
         fs_.absorb_g1_aff96("lum.inv." + std::to_string(r), inv_rows[r]);

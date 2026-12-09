@@ -773,6 +773,7 @@ std::unique_ptr<FrTensor> materialize_view_2d_gpu(const UnitProverBackend& backe
                                                   uint req_cols,
                                                   uint target_phys_rows,
                                                   uint target_phys_cols) {
+    view.validate_syntax();
     if (req_rows == 0U || req_cols == 0U ||
         !unit_is_pow2(target_phys_rows) || !unit_is_pow2(target_phys_cols) ||
         target_phys_rows < req_rows || target_phys_cols < req_cols) {
@@ -786,6 +787,34 @@ std::unique_ptr<FrTensor> materialize_view_2d_gpu(const UnitProverBackend& backe
     }
 
     if (view.is_public_sentinel()) {
+        const std::uint32_t sid = view.tensor_id;
+        if (sid == kPubZero || sid == kPubOnes) {
+            // Valid for any positive requested extent.
+        } else if (sid == kPubOnesS) {
+            if (!((req_rows == kUnitS1SeqLen && req_cols == 1U) ||
+                  (req_rows == 1U && req_cols == kUnitS1SeqLen))) {
+                throw UnitProofError("ERR_VIEW_MISMATCH",
+                                     "PUB_ONES_S requires (64,1) or (1,64)");
+            }
+        } else if (sid == kPubCausalMask) {
+            if (req_rows != kUnitS1SeqLen || req_cols != kUnitS1SeqLen) {
+                throw UnitProofError("ERR_VIEW_MISMATCH",
+                                     "PUB_CAUSAL_MASK requires (64,64)");
+            }
+        } else if (sid == kPubRopeCos || sid == kPubRopeSinFwd || sid == kPubRopeSinInv) {
+            if ((req_rows != 64U && req_rows != 128U) || req_cols != kUnitS1HiddenDim) {
+                throw UnitProofError("ERR_VIEW_MISMATCH",
+                                     "PUB_ROPE_* requires (64|128,4096)");
+            }
+        } else if (sid == kPubRmsTarget) {
+            if (req_rows != 1U || (req_cols != 64U && req_cols != 128U)) {
+                throw UnitProofError("ERR_VIEW_MISMATCH",
+                                     "PUB_RMS_TARGET requires (1,64|128)");
+            }
+        } else {
+            throw UnitProofError("ERR_UNKNOWN_TENSOR_ID",
+                                 "unknown public sentinel in materialize_view_2d_gpu");
+        }
         std::unique_ptr<FrTensor> out(new FrTensor(static_cast<uint>(total)));
         rp_materialize_public_kernel<<<rp_grid(total), 256>>>(
             out->gpu_data, view.tensor_id, req_rows, req_cols, Mp, Np,
@@ -797,17 +826,34 @@ std::unique_ptr<FrTensor> materialize_view_2d_gpu(const UnitProverBackend& backe
 
     const UnitTensorMeta& m = backend.meta(view.tensor_id);
     const FrTensor& src = backend.witness(view.tensor_id);
+    const std::uint64_t src_expected_elems =
+        static_cast<std::uint64_t>(m.phys_rows) * static_cast<std::uint64_t>(m.phys_cols);
+    if (src_expected_elems == 0ULL || src_expected_elems > kUnitMaxPhysElems ||
+        static_cast<std::uint64_t>(src.size) != src_expected_elems) {
+        throw UnitProofError("ERR_BOUNDS",
+                             "materialize_view_2d_gpu source witness extent mismatch");
+    }
+    const UnitLayoutKind layout = static_cast<UnitLayoutKind>(m.layout_kind);
+    const uint eff_rows = view.is_transposed() ? req_cols : req_rows;
+    const uint eff_cols = view.is_transposed() ? req_rows : req_cols;
 
     if (view.view_mode == kViewDirect) {
+        if (eff_rows != m.logical_rows || eff_cols != m.logical_cols) {
+            throw UnitProofError("ERR_VIEW_MISMATCH",
+                                 "VIEW_DIRECT logical shape mismatch in materialize_view_2d_gpu");
+        }
         if (!view.is_transposed() &&
-            m.layout_kind == static_cast<std::uint8_t>(UnitLayoutKind::Padded2D) &&
+            layout == UnitLayoutKind::Padded2D &&
             m.phys_rows == Mp && m.phys_cols == Np) {
             return unit_clone_fr_tensor_checked(src);
         }
         const uint src_stride =
-            (m.layout_kind == static_cast<std::uint8_t>(UnitLayoutKind::FlatFolded))
-                ? m.logical_cols
-                : m.phys_cols;
+            (layout == UnitLayoutKind::FlatFolded) ? m.logical_cols : m.phys_cols;
+        if (static_cast<std::uint64_t>(m.logical_rows) * src_stride >
+            static_cast<std::uint64_t>(src.size)) {
+            throw UnitProofError("ERR_BOUNDS",
+                                 "VIEW_DIRECT source stride exceeds witness extent");
+        }
         std::unique_ptr<FrTensor> out(new FrTensor(static_cast<uint>(total)));
         rp_materialize_direct_kernel<<<rp_grid(total), 256>>>(
             src.gpu_data, out->gpu_data, m.logical_rows, m.logical_cols, src_stride,
@@ -817,7 +863,16 @@ std::unique_ptr<FrTensor> materialize_view_2d_gpu(const UnitProverBackend& backe
         return out;
     }
     if (view.view_mode == kViewRowBroadcast || view.view_mode == kViewColBroadcast) {
-        const bool by_row = (view.view_mode == kViewRowBroadcast) ^ view.is_transposed();
+        const bool is_row_bc = (view.view_mode == kViewRowBroadcast);
+        const uint expected_src_len = is_row_bc ? view.param0 : view.param1;
+        if (layout != UnitLayoutKind::Padded2D || m.logical_rows != 1U ||
+            view.param0 != eff_rows || view.param1 != eff_cols ||
+            m.logical_cols != expected_src_len ||
+            static_cast<std::uint64_t>(src.size) < static_cast<std::uint64_t>(expected_src_len)) {
+            throw UnitProofError("ERR_VIEW_MISMATCH",
+                                 "VIEW_ROW/COL_BROADCAST shape or source extent mismatch");
+        }
+        const bool by_row = is_row_bc ^ view.is_transposed();
         std::unique_ptr<FrTensor> out(new FrTensor(static_cast<uint>(total)));
         rp_materialize_broadcast_kernel<<<rp_grid(total), 256>>>(
             src.gpu_data, out->gpu_data, req_rows, req_cols, Mp, Np, by_row);
@@ -826,25 +881,58 @@ std::unique_ptr<FrTensor> materialize_view_2d_gpu(const UnitProverBackend& backe
         return out;
     }
     if (view.view_mode == kViewHeadSlice) {
-        std::unique_ptr<FrTensor> out(new FrTensor(64U * 128U));
-        rp_materialize_head_slice_kernel<<<rp_grid(64U * 128U), 256>>>(
+        const std::uint32_t B = backend.batch_size();
+        if ((B != 1U && B != 2U) || layout != UnitLayoutKind::Padded2D ||
+            m.logical_rows != B * kUnitS1SeqLen || m.logical_cols != kUnitS1HiddenDim ||
+            m.phys_rows != B * kUnitS1SeqLen || m.phys_cols != kUnitS1HiddenDim ||
+            view.param0 >= B || view.param1 >= kUnitS1NumHeads ||
+            eff_rows != kUnitS1SeqLen || eff_cols != kUnitS1HeadDim ||
+            Mp != req_rows || Np != req_cols || total != 64ULL * 128ULL) {
+            throw UnitProofError("ERR_VIEW_MISMATCH",
+                                 "VIEW_HEAD_SLICE shape, target extent, or (b,h) mismatch");
+        }
+        std::unique_ptr<FrTensor> out(new FrTensor(static_cast<uint>(total)));
+        rp_materialize_head_slice_kernel<<<rp_grid(total), 256>>>(
             src.gpu_data, out->gpu_data, view.param0, view.param1, view.is_transposed());
         check_rp_cuda(cudaGetLastError(), "rp_materialize_head_slice launch");
         check_rp_cuda(cudaDeviceSynchronize(), "rp_materialize_head_slice sync");
         return out;
     }
     if (view.view_mode == kViewBhsSlice) {
-        std::unique_ptr<FrTensor> out(new FrTensor(64U * 64U));
-        rp_materialize_bhs_slice_kernel<<<rp_grid(64U * 64U), 256>>>(
+        const std::uint32_t B = backend.batch_size();
+        if ((B != 1U && B != 2U) || layout != UnitLayoutKind::Padded2D ||
+            m.logical_rows != B * kUnitS1NumHeads * kUnitS1SeqLen ||
+            m.logical_cols != kUnitS1SeqLen ||
+            m.phys_rows != B * kUnitS1NumHeads * kUnitS1SeqLen ||
+            m.phys_cols != kUnitS1SeqLen ||
+            view.param0 >= B || view.param1 >= kUnitS1NumHeads ||
+            eff_rows != kUnitS1SeqLen || eff_cols != kUnitS1SeqLen ||
+            Mp != kUnitS1SeqLen || Np != kUnitS1SeqLen || total != 64ULL * 64ULL) {
+            throw UnitProofError("ERR_VIEW_MISMATCH",
+                                 "VIEW_BHS_SLICE shape, target extent, or (b,h) mismatch");
+        }
+        std::unique_ptr<FrTensor> out(new FrTensor(static_cast<uint>(total)));
+        rp_materialize_bhs_slice_kernel<<<rp_grid(total), 256>>>(
             src.gpu_data, out->gpu_data, view.param0, view.param1, view.is_transposed());
         check_rp_cuda(cudaGetLastError(), "rp_materialize_bhs_slice launch");
         check_rp_cuda(cudaDeviceSynchronize(), "rp_materialize_bhs_slice sync");
         return out;
     }
     if (view.view_mode == kViewRowSelect) {
+        const std::uint32_t block_idx = view.param0;
+        const std::uint32_t block_rows = view.param1;
+        if (layout != UnitLayoutKind::Padded2D ||
+            block_rows == 0U || !unit_is_pow2(block_rows) ||
+            m.phys_rows % block_rows != 0U ||
+            static_cast<std::uint64_t>(block_idx) * block_rows >= m.logical_rows ||
+            static_cast<std::uint64_t>(block_idx + 1U) * block_rows > m.phys_rows ||
+            eff_rows > block_rows || eff_cols > m.logical_cols) {
+            throw UnitProofError("ERR_VIEW_MISMATCH",
+                                 "VIEW_ROW_SELECT block or target shape mismatch");
+        }
         std::unique_ptr<FrTensor> out(new FrTensor(static_cast<uint>(total)));
         rp_materialize_row_select_kernel<<<rp_grid(total), 256>>>(
-            src.gpu_data, out->gpu_data, view.param0, view.param1,
+            src.gpu_data, out->gpu_data, block_idx, block_rows,
             m.logical_rows, m.logical_cols, m.phys_cols,
             req_rows, req_cols, Mp, Np, view.is_transposed());
         check_rp_cuda(cudaGetLastError(), "rp_materialize_row_select launch");
@@ -852,11 +940,17 @@ std::unique_ptr<FrTensor> materialize_view_2d_gpu(const UnitProverBackend& backe
         return out;
     }
     if (view.view_mode == kViewConstPad) {
-        const uint flat_D = 1U << view.param0;
-        if (static_cast<std::uint64_t>(flat_D) != total) {
+        if (layout != UnitLayoutKind::Padded2D ||
+            view.param0 == 0U || view.param0 > kUnitMaxTotalBits) {
+            throw UnitProofError("ERR_VIEW_MISMATCH",
+                                 "VIEW_CONST_PAD requires Padded2D source and valid K");
+        }
+        const std::uint64_t flat_D64 = 1ULL << view.param0;
+        if (flat_D64 < src_expected_elems || flat_D64 != total) {
             throw UnitProofError("ERR_VIEW_MISMATCH",
                                  "VIEW_CONST_PAD flat size mismatch in materialize_view_2d_gpu");
         }
+        const uint flat_D = static_cast<uint>(flat_D64);
         std::unique_ptr<FrTensor> flat(new FrTensor(flat_D));
         rp_materialize_const_pad_flat_kernel<<<rp_grid(flat_D), 256>>>(
             src.gpu_data, flat->gpu_data, m.logical_rows, m.logical_cols,
@@ -879,8 +973,21 @@ std::unique_ptr<FrTensor> materialize_flat_lookup_query_gpu(
     const UnitProverBackend& backend,
     const UnitTensorView& view,
     uint query_D) {
+    view.validate_syntax();
+    if (view.is_public_sentinel() || view.is_transposed() ||
+        !unit_is_pow2(query_D) || query_D > kUnitMaxPhysElems) {
+        throw UnitProofError("ERR_VIEW_MISMATCH",
+                             "invalid lookup query view or query_D");
+    }
     const UnitTensorMeta& m = backend.meta(view.tensor_id);
     const FrTensor& src = backend.witness(view.tensor_id);
+    const std::uint64_t src_expected_elems =
+        static_cast<std::uint64_t>(m.phys_rows) * static_cast<std::uint64_t>(m.phys_cols);
+    if (src_expected_elems == 0ULL || src_expected_elems > kUnitMaxPhysElems ||
+        static_cast<std::uint64_t>(src.size) != src_expected_elems) {
+        throw UnitProofError("ERR_BOUNDS",
+                             "lookup query source witness extent mismatch");
+    }
     if (view.view_mode == kViewDirect) {
         if (src.size != query_D) {
             throw UnitProofError("ERR_BOUNDS", "direct lookup query size != query_D");
@@ -888,6 +995,13 @@ std::unique_ptr<FrTensor> materialize_flat_lookup_query_gpu(
         return unit_clone_fr_tensor_checked(src);
     }
     if (view.view_mode == kViewConstPad) {
+        if (m.layout_kind != static_cast<std::uint8_t>(UnitLayoutKind::Padded2D) ||
+            view.param0 == 0U || view.param0 > kUnitMaxTotalBits ||
+            (1ULL << view.param0) != static_cast<std::uint64_t>(query_D) ||
+            static_cast<std::uint64_t>(query_D) < src_expected_elems) {
+            throw UnitProofError("ERR_VIEW_MISMATCH",
+                                 "lookup VIEW_CONST_PAD shape or K mismatch");
+        }
         std::unique_ptr<FrTensor> flat(new FrTensor(query_D));
         rp_materialize_const_pad_flat_kernel<<<rp_grid(query_D), 256>>>(
             src.gpu_data, flat->gpu_data, m.logical_rows, m.logical_cols,
@@ -1842,8 +1956,15 @@ void unit_prove_hadamard_record_gpu(UnitProverBackend& backend,
                                     const UnitTensorView& left_view,
                                     const UnitTensorView& right_view,
                                     std::vector<std::uint8_t>& record_stream) {
+    if (M == 0U || N == 0U) {
+        throw UnitProofError("ERR_BOUNDS", "REC_HADAMARD requires positive M and N");
+    }
     const std::uint32_t Mp = (M == 1U) ? 1U : unit_next_pow2_u32(M);
     const std::uint32_t Np = std::max<std::uint32_t>(2U, unit_next_pow2_u32(N));
+    const std::uint64_t expected_elems = static_cast<std::uint64_t>(Mp) * Np;
+    if (expected_elems > kUnitMaxPhysElems) {
+        throw UnitProofError("ERR_BOUNDS", "REC_HADAMARD physical size exceeds limit");
+    }
     const std::uint32_t d_c = unit_log2_pow2(Np);
     const std::uint32_t d_r = unit_log2_pow2(Mp);
     const std::uint32_t d = d_c + d_r;
@@ -1867,6 +1988,10 @@ void unit_prove_hadamard_record_gpu(UnitProverBackend& backend,
     // Materialize left & right with explicit physical (Mp x Np), Np >= 2, and evaluate init_claim.
     auto L_mat = materialize_view_2d_gpu(backend, left_view, M, N, Mp, Np);
     auto R_mat = materialize_view_2d_gpu(backend, right_view, M, N, Mp, Np);
+    if (static_cast<std::uint64_t>(L_mat->size) != expected_elems ||
+        static_cast<std::uint64_t>(R_mat->size) != expected_elems) {
+        throw UnitProofError("ERR_BOUNDS", "REC_HADAMARD L/R materialized extent mismatch");
+    }
     UnitFr init_claim{};
     if (out_view.is_public_sentinel()) {
         init_claim = unit_eval_public_sentinel(
@@ -1874,6 +1999,10 @@ void unit_prove_hadamard_record_gpu(UnitProverBackend& backend,
     } else {
         auto O_mat = materialize_view_2d_gpu(backend, out_view, M, N, Mp, Np);
         const FrTensor eq_u = build_eq_vec_gpu(u);
+        if (static_cast<std::uint64_t>(O_mat->size) != expected_elems ||
+            O_mat->size != eq_u.size) {
+            throw UnitProofError("ERR_BOUNDS", "REC_HADAMARD out materialized extent mismatch");
+        }
         init_claim = dot_product_gpu(O_mat->gpu_data, eq_u.gpu_data, O_mat->size);
     }
     backend.absorb_fr("had.init-claim", init_claim);
@@ -1929,8 +2058,16 @@ void unit_prove_mask_zero_record_gpu(UnitProverBackend& backend,
                                      std::uint32_t N,
                                      const UnitTensorView& target_view,
                                      std::vector<std::uint8_t>& record_stream) {
+    if (M == 0U || N == 0U || target_view.is_public_sentinel()) {
+        throw UnitProofError("ERR_VIEW_MISMATCH",
+                             "REC_MASK_ZERO requires positive dims and committed target");
+    }
     const std::uint32_t Mp = (M == 1U) ? 1U : unit_next_pow2_u32(M);
     const std::uint32_t Np = std::max<std::uint32_t>(2U, unit_next_pow2_u32(N));
+    const std::uint64_t expected_elems = static_cast<std::uint64_t>(Mp) * Np;
+    if (expected_elems > kUnitMaxPhysElems) {
+        throw UnitProofError("ERR_BOUNDS", "REC_MASK_ZERO physical size exceeds limit");
+    }
     const std::uint32_t d_c = unit_log2_pow2(Np);
     const std::uint32_t d_r = unit_log2_pow2(Mp);
     const std::uint32_t d = d_c + d_r;
@@ -1948,13 +2085,17 @@ void unit_prove_mask_zero_record_gpu(UnitProverBackend& backend,
     const std::vector<UnitFr> u_r(u.begin() + static_cast<std::ptrdiff_t>(d_c), u.end());
 
     auto T_mat = materialize_view_2d_gpu(backend, target_view, M, N, Mp, Np);
-    FrTensor mask_mat(Mp * Np);
-    rp_materialize_mask_indicator_kernel<<<rp_grid(static_cast<std::uint64_t>(Mp) * Np), 256>>>(
+    const FrTensor eq_u = build_eq_vec_gpu(u);
+    if (static_cast<std::uint64_t>(T_mat->size) != expected_elems ||
+        T_mat->size != eq_u.size) {
+        throw UnitProofError("ERR_BOUNDS", "REC_MASK_ZERO target materialized extent mismatch");
+    }
+    FrTensor mask_mat(static_cast<uint>(expected_elems));
+    rp_materialize_mask_indicator_kernel<<<rp_grid(expected_elems), 256>>>(
         mask_mat.gpu_data, M, N, Mp, Np);
     check_rp_cuda(cudaGetLastError(), "mz mask launch");
     check_rp_cuda(cudaDeviceSynchronize(), "mz mask sync");
 
-    const FrTensor eq_u = build_eq_vec_gpu(u);
     const UnitFr init_claim = dot_product_gpu(T_mat->gpu_data, eq_u.gpu_data, T_mat->size);
     backend.absorb_fr("mz.init-claim", init_claim);
 
