@@ -25,14 +25,14 @@ ACCEPT_RE = re.compile(
 def run_verify(verifier: str, args, timeout_s: float = 600.0):
     env = dict(os.environ)
     env["CUDA_VISIBLE_DEVICES"] = ""
+    # Capture raw bytes (text=False) so universal-newline translation cannot hide CR/CRLF.
     proc = subprocess.run(
         [verifier] + list(args),
         env=env,
         capture_output=True,
-        text=True,
         timeout=timeout_s,
     )
-    return proc.returncode, proc.stdout, proc.stderr.strip()
+    return proc.returncode, proc.stdout, proc.stderr.decode("utf-8", errors="replace").strip()
 
 
 def parse_vluprf_frames(proof: bytes):
@@ -69,9 +69,9 @@ def main():
     rc, raw_out, err = run_verify(args.verifier, [args.statement, args.proof])
     if rc != 0:
         raise RuntimeError(f"honest verify failed: rc={rc} stdout={raw_out!r} stderr={err!r}")
-    if not raw_out.endswith("\n") or "\n" in raw_out[:-1] or "\r" in raw_out[:-1]:
-        raise RuntimeError(f"honest stdout is not a single LF-terminated line: {raw_out!r}")
-    out = raw_out[:-1]
+    if not raw_out.endswith(b"\n") or b"\n" in raw_out[:-1] or b"\r" in raw_out[:-1]:
+        raise RuntimeError(f"honest stdout is not a single raw LF-terminated line: {raw_out!r}")
+    out = raw_out[:-1].decode("utf-8")
     m = ACCEPT_RE.match(out)
     if not m:
         raise RuntimeError(f"honest stdout does not match Section 8.4 format: {out!r}")
@@ -89,11 +89,11 @@ def main():
         rc_c, raw_out_c, err_c = run_verify(args.verifier, cli_args, timeout_s=timeout_s)
         if rc_c != 2:
             raise RuntimeError(f"FAIL [{label}]: expected rc=2 got rc={rc_c} stdout={raw_out_c!r} stderr={err_c!r}")
-        if not raw_out_c.endswith("\n") or "\n" in raw_out_c[:-1] or "\r" in raw_out_c[:-1]:
+        if not raw_out_c.endswith(b"\n") or b"\n" in raw_out_c[:-1] or b"\r" in raw_out_c[:-1]:
             raise RuntimeError(
-                f"FAIL [{label}]: reject stdout must be a single LF-terminated line, got {raw_out_c!r}"
+                f"FAIL [{label}]: reject stdout must be a single raw LF-terminated line, got {raw_out_c!r}"
             )
-        out_c = raw_out_c[:-1]
+        out_c = raw_out_c[:-1].decode("utf-8")
         if not out_c.startswith(f"UNIT_PROOF_REJECT {expect_code} "):
             raise RuntimeError(
                 f"FAIL [{label}]: expected 'UNIT_PROOF_REJECT {expect_code} ...', got {out_c!r}"
