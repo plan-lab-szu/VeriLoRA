@@ -816,7 +816,45 @@ void test_negative_view_materialization_gpu(const UnitProverContext& ctx) {
         },
         "ERR_VIEW_MISMATCH", "neg GPU lookup VIEW_CONST_PAD K mismatch");
 
-    std::cout << "GPU_NEGATIVE_VIEW_BOUNDS_ACCEPT cases=9\n";
+    // (j) Lookup range with short multiplicity witness (1x2 mult for table_N=4)
+    require_reject(
+        [&]() {
+            unit_prove_lookup_range_record_gpu(
+                prover, 0U, 4U, 4U, 0, view_const_pad(0U, 2U, fr_zero()),
+                view_direct(0U), dummy_stream);
+        },
+        "ERR_VIEW_MISMATCH", "neg GPU lookup range short mult");
+
+    // (k) Lookup range with query_D < table_N (2 < 4)
+    require_reject(
+        [&]() {
+            unit_prove_lookup_range_record_gpu(
+                prover, 0U, 2U, 4U, 0, view_direct(0U),
+                view_direct(5U), dummy_stream);
+        },
+        "ERR_LOOKUP_RANGE_MISMATCH", "neg GPU lookup range query_D < table_N");
+
+    // (l) Lookup mapping with short multiplicity witness (1x4 mult for EXP table_N=8192)
+    require_reject(
+        [&]() {
+            unit_prove_lookup_mapping_record_gpu(
+                prover, 0U, 8192U, 8192U, kTableExp,
+                view_const_pad(0U, 13U, unit_fr_from_i64(-8191)),
+                view_const_pad(0U, 13U, fr_zero()),
+                view_direct(5U), dummy_stream);
+        },
+        "ERR_VIEW_MISMATCH", "neg GPU lookup mapping short mult");
+
+    // (m) Public sentinel PUB_ONES with invalid (4x4) shape
+    require_reject(
+        [&]() {
+            unit_prove_hadamard_record_gpu(
+                prover, 0U, 4U, 4U, view_direct(2U),
+                view_public(kPubOnes), view_direct(2U), dummy_stream);
+        },
+        "ERR_VIEW_MISMATCH", "neg GPU PUB_ONES 4x4 mismatch");
+
+    std::cout << "GPU_NEGATIVE_VIEW_BOUNDS_ACCEPT cases=13\n";
 }
 
 // ---------------------------------------------------------------------------
@@ -1865,7 +1903,8 @@ std::size_t test_targeted_field_tampers_gpu(const UnitProverContext& ctx,
         const std::size_t rs_rem_open_inv_off = rs_rem_open_q_off + 256U;
         const std::size_t rs_rem_open_m_off = rs_rem_open_inv_off + 448U;
         const std::size_t rs_qrec_off = rs_rem_open_m_off + 448U;
-        const std::size_t rs_qrec_open0_off = rs_qrec_off + 12U + 32U + 5U * 80U;
+        const std::size_t rs_qrec_terms_off = rs_qrec_off + 12U + 32U;
+        const std::size_t rs_qrec_open0_off = rs_qrec_terms_off + 5U * 80U;
         const std::size_t rs_qlimb_off = rs_qrec_open0_off + 5U * 256U;
         const std::size_t rs_qlimb_inv_off = rs_qlimb_off + 12U + 2U * 48U;
         const std::size_t rs_qlimb_rounds_off = rs_qlimb_inv_off + 2U * 96U;
@@ -1876,7 +1915,8 @@ std::size_t test_targeted_field_tampers_gpu(const UnitProverContext& ctx,
         const std::size_t rs_qlimb_open_m_off = rs_qlimb_open_inv_off + (64U + 192U * 15U);
         require_true(rs_qlimb_open_m_off + (64U + 192U * 15U) == f.size(), "0x0A exact offsets");
 
-        // Top-level header fields
+        // Top-level header fields (ALL 9 fields: M, N, scale_s, quotient_limbs, reserved_zero,
+        // input, quotient, remainder, q_limbs)
         {
             auto b = f;
             write_u32_at(b, 12U + 0U, 0U);
@@ -1904,10 +1944,45 @@ std::size_t test_targeted_field_tampers_gpu(const UnitProverContext& ctx,
         }
         {
             auto b = f;
+            write_u32_at(b, 12U + 16U + 0U * 48U, 9999U);  // parent input view mismatch vs rs.eq.
+            expect_frame_err(ssha, base_decls, b, "ERR_VIEW_MISMATCH", "0x0A bad input tid", true);
+        }
+        {
+            auto b = f;
+            write_u32_at(b, 12U + 16U + 1U * 48U, 9999U);  // parent quotient view mismatch vs rs.eq.
+            expect_frame_err(ssha, base_decls, b, "ERR_VIEW_MISMATCH", "0x0A bad quotient tid", true);
+        }
+        {
+            auto b = f;
             write_u32_at(b, 12U + 16U + 2U * 48U, 9999U);  // remainder tid unknown
             expect_frame_err(ssha, base_decls, b, "ERR_UNKNOWN_TENSOR_ID", "0x0A bad rem tid");
         }
-        // Sub-body 1: rs.eq.
+        {
+            auto b = f;
+            write_u32_at(b, 12U + 16U + 3U * 48U, 9999U);  // q_limbs tid unknown
+            expect_frame_err(ssha, base_decls, b, "ERR_UNKNOWN_TENSOR_ID", "0x0A bad q_limbs tid");
+        }
+        // Sub-body 1: rs.eq. (ALL fields: M, N, term_count, reserved_zero, const, coeff, view, claim, L, R, a_final)
+        {
+            auto b = f;
+            write_u32_at(b, rs_eq_off + 0U, 2U);
+            expect_frame_err(ssha, base_decls, b, "ERR_UNEXPECTED_RECORD", "0x0A rs.eq. M", true);
+        }
+        {
+            auto b = f;
+            write_u32_at(b, rs_eq_off + 4U, 4U);
+            expect_frame_err(ssha, base_decls, b, "ERR_UNEXPECTED_RECORD", "0x0A rs.eq. N", true);
+        }
+        {
+            auto b = f;
+            write_u16_at(b, rs_eq_off + 8U, 2U);
+            expect_frame_err(ssha, base_decls, b, "ERR_UNEXPECTED_RECORD", "0x0A rs.eq. term_count", true);
+        }
+        {
+            auto b = f;
+            b[rs_eq_off + 10U] = 1U;
+            expect_frame_err(ssha, base_decls, b, "ERR_UNSUPPORTED_FLAGS", "0x0A rs.eq. reserved_zero", true);
+        }
         {
             auto b = f;
             add_fr_at(b, rs_eq_off + 12U, fr_one());  // const_term != 0
@@ -1917,6 +1992,11 @@ std::size_t test_targeted_field_tampers_gpu(const UnitProverContext& ctx,
             auto b = f;
             add_fr_at(b, rs_eq_terms_off, fr_one());  // coeff[0] mismatch
             expect_frame_err(ssha, base_decls, b, "ERR_VIEW_MISMATCH", "0x0A rs.eq. coeff", true);
+        }
+        {
+            auto b = f;
+            write_u32_at(b, rs_eq_terms_off + 32U, 9999U);  // view[0] mismatch
+            expect_frame_err(ssha, base_decls, b, "ERR_VIEW_MISMATCH", "0x0A rs.eq. view[0]", true);
         }
         {
             auto b = f;
@@ -1931,7 +2011,24 @@ std::size_t test_targeted_field_tampers_gpu(const UnitProverContext& ctx,
             expect_frame_err(ssha, base_decls, b, "ERR_SUMCHECK_ROUND",
                              "0x0A rs.eq. forged L[0] [batched FS]", true);
         }
-        // Sub-body 2: rs.rem. (nested lookup metadata, inv_rows, rounds, final_claim, terminal, IPA L/R/a_final)
+        {
+            auto b = f;
+            mutate_g1_valid_wrong(b, rs_eq_open0_off + 32U + 96U);  // open_0.R[0]
+            expect_frame_err(ssha, base_decls, b, "ERR_OPENING_REJECTED",
+                             "0x0A rs.eq. forged R[0] [unbatched]", false);
+            expect_frame_err(ssha, base_decls, b, "ERR_SUMCHECK_ROUND",
+                             "0x0A rs.eq. forged R[0] [batched FS]", true);
+        }
+        {
+            auto b = f;
+            add_fr_at(b, rs_eq_open0_off + 256U - 32U, fr_one());  // open_0.a_final
+            expect_frame_err(ssha, base_decls, b, "ERR_OPENING_REJECTED",
+                             "0x0A rs.eq. forged a_final [unbatched]", false);
+            expect_frame_err(ssha, base_decls, b, "ERR_SUMCHECK_ROUND",
+                             "0x0A rs.eq. forged a_final [batched FS]", true);
+        }
+        // Sub-body 2: rs.rem. (ALL fields: query_D, table_N, table_low, query_view, mult_view,
+        // inv_rows, rounds, final_claim, terminal, open_{q,inv,m}.claim, L, R, a_final)
         {
             auto b = f;
             write_u32_at(b, rs_rem_off + 0U, 8U);  // query_D mismatch vs expected 4
@@ -1949,8 +2046,23 @@ std::size_t test_targeted_field_tampers_gpu(const UnitProverContext& ctx,
         }
         {
             auto b = f;
+            write_u32_at(b, rs_rem_off + 12U, 9999U);  // nested query_view mismatch
+            expect_frame_err(ssha, base_decls, b, "ERR_VIEW_MISMATCH", "0x0A rs.rem. query_view", true);
+        }
+        {
+            auto b = f;
+            write_u32_at(b, rs_rem_off + 12U + 48U, 9999U);  // nested mult_view unknown tid
+            expect_frame_err(ssha, base_decls, b, "ERR_UNKNOWN_TENSOR_ID", "0x0A rs.rem. mult_view", true);
+        }
+        {
+            auto b = f;
             b[rs_rem_inv_off + 48U] ^= 0x01U;
             expect_frame_err(ssha, base_decls, b, "ERR_POINT_NOT_ON_CURVE", "0x0A rs.rem. off-curve inv", true);
+        }
+        {
+            auto b = f;
+            mutate_g1_valid_wrong(b, rs_rem_inv_off);
+            expect_frame_err(ssha, base_decls, b, "ERR_SUMCHECK_ROUND", "0x0A rs.rem. forged inv", true);
         }
         {
             auto b = f;
@@ -1966,6 +2078,21 @@ std::size_t test_targeted_field_tampers_gpu(const UnitProverContext& ctx,
             auto b = f;
             add_fr_at(b, rs_rem_term_off + 3U * 32U, fr_one());
             expect_frame_err(ssha, base_decls, b, "ERR_SUMCHECK_TERMINAL", "0x0A rs.rem. terminal[3]", true);
+        }
+        {
+            auto b = f;
+            add_fr_at(b, rs_rem_open_q_off, fr_one());
+            expect_frame_err(ssha, base_decls, b, "ERR_SUMCHECK_TERMINAL", "0x0A rs.rem. open_q.claim", true);
+        }
+        {
+            auto b = f;
+            add_fr_at(b, rs_rem_open_inv_off, fr_one());
+            expect_frame_err(ssha, base_decls, b, "ERR_SUMCHECK_TERMINAL", "0x0A rs.rem. open_inv.claim", true);
+        }
+        {
+            auto b = f;
+            add_fr_at(b, rs_rem_open_m_off, fr_one());
+            expect_frame_err(ssha, base_decls, b, "ERR_SUMCHECK_TERMINAL", "0x0A rs.rem. open_m.claim", true);
         }
         {
             auto b = f;
@@ -1991,7 +2118,27 @@ std::size_t test_targeted_field_tampers_gpu(const UnitProverContext& ctx,
             expect_frame_err(ssha, base_decls, b, "ERR_SUMCHECK_ROUND",
                              "0x0A rs.rem. forged a_final [batched FS]", true);
         }
-        // Sub-body 3: rs.qrec.
+        // Sub-body 3: rs.qrec. (ALL fields: M, N, term_count, reserved_zero, const, coeff, view, claim, L, R, a_final)
+        {
+            auto b = f;
+            write_u32_at(b, rs_qrec_off + 0U, 2U);
+            expect_frame_err(ssha, base_decls, b, "ERR_UNEXPECTED_RECORD", "0x0A rs.qrec. M", true);
+        }
+        {
+            auto b = f;
+            write_u32_at(b, rs_qrec_off + 4U, 4U);
+            expect_frame_err(ssha, base_decls, b, "ERR_UNEXPECTED_RECORD", "0x0A rs.qrec. N", true);
+        }
+        {
+            auto b = f;
+            write_u16_at(b, rs_qrec_off + 8U, 4U);
+            expect_frame_err(ssha, base_decls, b, "ERR_UNEXPECTED_RECORD", "0x0A rs.qrec. term_count", true);
+        }
+        {
+            auto b = f;
+            b[rs_qrec_off + 10U] = 1U;
+            expect_frame_err(ssha, base_decls, b, "ERR_UNSUPPORTED_FLAGS", "0x0A rs.qrec. reserved_zero", true);
+        }
         {
             auto b = f;
             add_fr_at(b, rs_qrec_off + 12U, fr_one());  // const_term != 2^63
@@ -1999,8 +2146,34 @@ std::size_t test_targeted_field_tampers_gpu(const UnitProverContext& ctx,
         }
         {
             auto b = f;
+            add_fr_at(b, rs_qrec_terms_off, fr_one());  // coeff[0] mismatch
+            expect_frame_err(ssha, base_decls, b, "ERR_VIEW_MISMATCH", "0x0A rs.qrec. coeff", true);
+        }
+        {
+            auto b = f;
+            write_u32_at(b, rs_qrec_terms_off + 32U, 9999U);  // view[0] mismatch
+            expect_frame_err(ssha, base_decls, b, "ERR_VIEW_MISMATCH", "0x0A rs.qrec. view[0]", true);
+        }
+        {
+            auto b = f;
             add_fr_at(b, rs_qrec_open0_off, fr_one());
             expect_frame_err(ssha, base_decls, b, "ERR_AFFINE_MISMATCH", "0x0A rs.qrec. claim", true);
+        }
+        {
+            auto b = f;
+            mutate_g1_valid_wrong(b, rs_qrec_open0_off + 32U);  // open_0.L[0]
+            expect_frame_err(ssha, base_decls, b, "ERR_OPENING_REJECTED",
+                             "0x0A rs.qrec. forged L[0] [unbatched]", false);
+            expect_frame_err(ssha, base_decls, b, "ERR_SUMCHECK_ROUND",
+                             "0x0A rs.qrec. forged L[0] [batched FS]", true);
+        }
+        {
+            auto b = f;
+            mutate_g1_valid_wrong(b, rs_qrec_open0_off + 32U + 96U);  // open_0.R[0]
+            expect_frame_err(ssha, base_decls, b, "ERR_OPENING_REJECTED",
+                             "0x0A rs.qrec. forged R[0] [unbatched]", false);
+            expect_frame_err(ssha, base_decls, b, "ERR_SUMCHECK_ROUND",
+                             "0x0A rs.qrec. forged R[0] [batched FS]", true);
         }
         {
             auto b = f;
@@ -2010,7 +2183,8 @@ std::size_t test_targeted_field_tampers_gpu(const UnitProverContext& ctx,
             expect_frame_err(ssha, base_decls, b, "ERR_SUMCHECK_ROUND",
                              "0x0A rs.qrec. forged a_final [batched FS]", true);
         }
-        // Sub-body 4: rs.qlimb. (nested lookup metadata, inv_rows, rounds, final_claim, terminal, IPA L/R/a_final)
+        // Sub-body 4: rs.qlimb. (ALL fields: query_D, table_N, table_low, query_view, mult_view,
+        // inv_rows, rounds, final_claim, terminal, open_{q,inv,m}.claim, L, R, a_final)
         {
             auto b = f;
             write_u32_at(b, rs_qlimb_off + 0U, 32768U);
@@ -2028,8 +2202,23 @@ std::size_t test_targeted_field_tampers_gpu(const UnitProverContext& ctx,
         }
         {
             auto b = f;
+            write_u32_at(b, rs_qlimb_off + 12U, 9999U);
+            expect_frame_err(ssha, base_decls, b, "ERR_VIEW_MISMATCH", "0x0A rs.qlimb. query_view", true);
+        }
+        {
+            auto b = f;
+            write_u32_at(b, rs_qlimb_off + 12U + 48U, 9999U);
+            expect_frame_err(ssha, base_decls, b, "ERR_UNKNOWN_TENSOR_ID", "0x0A rs.qlimb. mult_view", true);
+        }
+        {
+            auto b = f;
             b[rs_qlimb_inv_off + 48U] ^= 0x01U;
             expect_frame_err(ssha, base_decls, b, "ERR_POINT_NOT_ON_CURVE", "0x0A rs.qlimb. off-curve inv", true);
+        }
+        {
+            auto b = f;
+            mutate_g1_valid_wrong(b, rs_qlimb_inv_off);
+            expect_frame_err(ssha, base_decls, b, "ERR_SUMCHECK_ROUND", "0x0A rs.qlimb. forged inv", true);
         }
         {
             auto b = f;
@@ -2045,6 +2234,21 @@ std::size_t test_targeted_field_tampers_gpu(const UnitProverContext& ctx,
             auto b = f;
             add_fr_at(b, rs_qlimb_term_off + 3U * 32U, fr_one());
             expect_frame_err(ssha, base_decls, b, "ERR_SUMCHECK_TERMINAL", "0x0A rs.qlimb. terminal[3]", true);
+        }
+        {
+            auto b = f;
+            add_fr_at(b, rs_qlimb_open_q_off, fr_one());
+            expect_frame_err(ssha, base_decls, b, "ERR_SUMCHECK_TERMINAL", "0x0A rs.qlimb. open_q.claim", true);
+        }
+        {
+            auto b = f;
+            add_fr_at(b, rs_qlimb_open_inv_off, fr_one());
+            expect_frame_err(ssha, base_decls, b, "ERR_SUMCHECK_TERMINAL", "0x0A rs.qlimb. open_inv.claim", true);
+        }
+        {
+            auto b = f;
+            add_fr_at(b, rs_qlimb_open_m_off, fr_one());
+            expect_frame_err(ssha, base_decls, b, "ERR_SUMCHECK_TERMINAL", "0x0A rs.qlimb. open_m.claim", true);
         }
         {
             auto b = f;

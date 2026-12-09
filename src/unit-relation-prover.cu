@@ -788,8 +788,14 @@ std::unique_ptr<FrTensor> materialize_view_2d_gpu(const UnitProverBackend& backe
 
     if (view.is_public_sentinel()) {
         const std::uint32_t sid = view.tensor_id;
-        if (sid == kPubZero || sid == kPubOnes) {
+        if (sid == kPubZero) {
             // Valid for any positive requested extent.
+        } else if (sid == kPubOnes) {
+            if (!((req_rows == kUnitS1HiddenDim && req_cols == 1U) ||
+                  (req_rows == 1U && req_cols == kUnitS1HiddenDim))) {
+                throw UnitProofError("ERR_VIEW_MISMATCH",
+                                     "PUB_ONES requires (4096,1) or (1,4096)");
+            }
         } else if (sid == kPubOnesS) {
             if (!((req_rows == kUnitS1SeqLen && req_cols == 1U) ||
                   (req_rows == 1U && req_cols == kUnitS1SeqLen))) {
@@ -1139,8 +1145,18 @@ LookupSumcheckOut run_lookup_sumcheck_gpu(UnitProverBackend& backend,
                                           const std::vector<UnitFr>& u) {
     const uint D = A_init.size;
     const uint N = B_init.size;
+    if (!unit_is_pow2(D) || !unit_is_pow2(N) || N < 2U || D < N ||
+        D > kUnitMaxPhysElems || S_init.size != D || T_init.size != N ||
+        m_init.size != N) {
+        throw UnitProofError("ERR_BOUNDS",
+                             "run_lookup_sumcheck_gpu operand size/domain mismatch");
+    }
     const uint K = unit_log2_pow2(D);
     const uint n = unit_log2_pow2(N);
+    if (u.size() != K) {
+        throw UnitProofError("ERR_BOUNDS",
+                             "run_lookup_sumcheck_gpu challenge length u.size() != K");
+    }
     const uint d1 = K - n;
     const uint d2 = n;
 
@@ -1363,6 +1379,27 @@ void prove_lookup_range_body_gpu(UnitProverBackend& backend,
                                  const UnitTensorView& query_view,
                                  const UnitTensorView& mult_view,
                                  UnitByteWriter& payload_w) {
+    query_view.validate_syntax();
+    mult_view.validate_syntax();
+    if (!unit_is_pow2(query_D) || !unit_is_pow2(table_N) ||
+        table_N < 2U || query_D < table_N || query_D > kUnitMaxPhysElems ||
+        query_view.is_public_sentinel() || mult_view.is_public_sentinel()) {
+        throw UnitProofError("ERR_LOOKUP_RANGE_MISMATCH",
+                             "invalid lookup range domain or operand view");
+    }
+    if (mult_view.view_mode != kViewDirect || mult_view.is_transposed()) {
+        throw UnitProofError("ERR_VIEW_MISMATCH",
+                             "lookup range mult_view must be non-transposed VIEW_DIRECT");
+    }
+    const UnitTensorMeta& m_meta_check = backend.meta(mult_view.tensor_id);
+    const FrTensor& m_vec = backend.witness(mult_view.tensor_id);
+    const std::uint64_t m_phys =
+        static_cast<std::uint64_t>(m_meta_check.phys_rows) * m_meta_check.phys_cols;
+    if (m_meta_check.logical_rows != 1U || m_meta_check.logical_cols != table_N ||
+        m_phys != table_N || m_vec.size != table_N) {
+        throw UnitProofError("ERR_VIEW_MISMATCH",
+                             "lookup range multiplicity witness shape/size != table_N");
+    }
     const std::uint32_t K = unit_log2_pow2(query_D);
     const std::uint32_t inv_c = std::min<std::uint32_t>(query_D, kUnitMaxPhysCols);
     const std::uint32_t inv_r = query_D / inv_c;
@@ -1401,7 +1438,6 @@ void prove_lookup_range_body_gpu(UnitProverBackend& backend,
     const UnitFr alpha = backend.challenge_one(prefix + "lu.alpha");
     const std::vector<UnitFr> u = backend.challenge(prefix + "lu.u", K);
 
-    const FrTensor& m_vec = backend.witness(mult_view.tensor_id);
     const LookupSumcheckOut sc = run_lookup_sumcheck_gpu(
         backend, prefix + "lu.", *A_vec, *S_flat, *B_vec, T_vec, m_vec, alpha, beta, u);
 
@@ -2349,14 +2385,32 @@ void unit_prove_lookup_mapping_record_gpu(UnitProverBackend& backend,
                                           const UnitTensorView& mult_view,
                                           std::vector<std::uint8_t>& record_stream) {
     const UnitPublicTables& tables = UnitPublicTables::get();
+    query_in_view.validate_syntax();
+    query_out_view.validate_syntax();
+    mult_view.validate_syntax();
     if (table_id != kTableExp && table_id != kTableSilu && table_id != kTableSiluGrad) {
         throw UnitProofError("ERR_LOOKUP_TABLE_EVAL",
                              "invalid table_id in unit_prove_lookup_mapping_record_gpu");
     }
     if (table_N != tables.table_size(table_id) || !unit_is_pow2(query_D) ||
-        query_D < table_N || query_D > kUnitMaxPhysElems) {
+        query_D < table_N || query_D > kUnitMaxPhysElems ||
+        query_in_view.is_public_sentinel() || query_out_view.is_public_sentinel() ||
+        mult_view.is_public_sentinel()) {
         throw UnitProofError("ERR_LOOKUP_RANGE_MISMATCH",
-                             "table_N/query_D mismatch in unit_prove_lookup_mapping_record_gpu");
+                             "table_N/query_D/view mismatch in unit_prove_lookup_mapping_record_gpu");
+    }
+    if (mult_view.view_mode != kViewDirect || mult_view.is_transposed()) {
+        throw UnitProofError("ERR_VIEW_MISMATCH",
+                             "lookup mapping mult_view must be non-transposed VIEW_DIRECT");
+    }
+    const UnitTensorMeta& m_meta_check = backend.meta(mult_view.tensor_id);
+    const FrTensor& m_vec = backend.witness(mult_view.tensor_id);
+    const std::uint64_t m_phys =
+        static_cast<std::uint64_t>(m_meta_check.phys_rows) * m_meta_check.phys_cols;
+    if (m_meta_check.logical_rows != 1U || m_meta_check.logical_cols != table_N ||
+        m_phys != table_N || m_vec.size != table_N) {
+        throw UnitProofError("ERR_VIEW_MISMATCH",
+                             "lookup mapping multiplicity witness shape/size != table_N");
     }
     const std::int32_t table_low = tables.table_low(table_id);
     const std::uint32_t K = unit_log2_pow2(query_D);
@@ -2415,7 +2469,6 @@ void unit_prove_lookup_mapping_record_gpu(UnitProverBackend& backend,
     const UnitFr alpha = backend.challenge_one("lum.alpha");
     const std::vector<UnitFr> u = backend.challenge("lum.u", K);
 
-    const FrTensor& m_vec = backend.witness(mult_view.tensor_id);
     const LookupSumcheckOut sc = run_lookup_sumcheck_gpu(
         backend, "lum.", *A_vec, S_com, *B_vec, T_com, m_vec, alpha, beta, u);
 
