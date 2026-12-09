@@ -8,6 +8,7 @@
 #include <fstream>
 #include <limits>
 #include <sstream>
+#include <sys/stat.h>
 
 namespace verilora_unit {
 
@@ -1526,6 +1527,20 @@ UnitResolvedViewOpening unit_resolve_flat_view_opening(
 // ---- File I/O & Hashing Helpers ----
 
 std::vector<std::uint8_t> unit_read_file_bytes(const std::string& path) {
+    if (path.empty()) {
+        throw UnitProofError("ERR_IO", "empty input file path");
+    }
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) {
+        throw UnitProofError("ERR_IO", "failed to stat file for reading: " + path);
+    }
+    if (!S_ISREG(st.st_mode)) {
+        throw UnitProofError("ERR_IO", "input path is not a regular file: " + path);
+    }
+    constexpr std::uint64_t kMaxUnitFileBytes = 4ULL << 30;
+    if (st.st_size < 0 || static_cast<std::uint64_t>(st.st_size) > kMaxUnitFileBytes) {
+        throw UnitProofError("ERR_BOUNDS", "input file size exceeds limit: " + path);
+    }
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs.good()) {
         throw UnitProofError("ERR_IO", "failed to open file for reading: " + path);
@@ -1534,11 +1549,14 @@ std::vector<std::uint8_t> unit_read_file_bytes(const std::string& path) {
     if (sz < 0) {
         throw UnitProofError("ERR_IO", "failed to query file size: " + path);
     }
+    if (static_cast<std::uint64_t>(sz) > kMaxUnitFileBytes) {
+        throw UnitProofError("ERR_BOUNDS", "input file size exceeds limit: " + path);
+    }
     ifs.seekg(0, std::ios::beg);
     std::vector<std::uint8_t> out(static_cast<std::size_t>(sz));
     if (sz > 0) {
         ifs.read(reinterpret_cast<char*>(out.data()), sz);
-        if (!ifs.good()) {
+        if (!ifs.good() || ifs.gcount() != sz) {
             throw UnitProofError("ERR_IO", "failed reading file: " + path);
         }
     }

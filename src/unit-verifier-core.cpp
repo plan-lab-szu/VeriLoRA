@@ -1549,13 +1549,15 @@ void UnitRecordVerifierSession::finalize_and_check(
     }
 }
 
-UnitVerifyResult unit_verify_unit_proof_bytes(
+namespace {
+
+UnitVerifyResult verify_unit_proof_bytes_impl(
     const std::vector<std::uint8_t>& statement_bytes,
     const std::vector<std::uint8_t>& proof_bytes,
-    const std::vector<UnitG1Affine>& G_col,
-    const UnitG1Affine& U_ipa,
-    bool batch_ipa) {
-    const auto t0 = Clock::now();
+    const std::vector<UnitG1Affine>* G_col_opt,
+    const UnitG1Affine* U_ipa_opt,
+    bool batch_ipa,
+    Clock::time_point t0) {
     const UnitStatement stmt =
         UnitStatement::deserialize(statement_bytes.data(), statement_bytes.size());
     const std::array<std::uint8_t, 32> stmt_sha =
@@ -1585,21 +1587,55 @@ UnitVerifyResult unit_verify_unit_proof_bytes(
         throw UnitProofError("ERR_RECORD_FRAMING",
                              "proof truncated before body_byte_length");
     }
+    const std::size_t after_body = pr.remaining() - static_cast<std::size_t>(hdr.body_byte_length);
+    if (after_body < 40U) {
+        throw UnitProofError("ERR_RECORD_FRAMING",
+                             "proof truncated before VLUEOF footer");
+    }
+    if (after_body > 40U) {
+        throw UnitProofError("ERR_TRAILING_BYTES",
+                             "unexpected trailing bytes after VLUEOF footer: " +
+                                 std::to_string(after_body - 40U));
+    }
+    {
+        UnitByteReader footer_peek(
+            proof_bytes.data() + body_start + static_cast<std::size_t>(hdr.body_byte_length),
+            40U);
+        (void)UnitProofFooter::deserialize(footer_peek);
+    }
+
+    std::vector<UnitG1Affine> derived_G_col;
+    UnitG1Affine derived_U_ipa{};
+    const std::vector<UnitG1Affine>* G_col_use = G_col_opt;
+    const UnitG1Affine* U_ipa_use = U_ipa_opt;
+    if (G_col_use == nullptr || U_ipa_use == nullptr) {
+        derived_G_col = derive_safe_generators(
+            stmt.generator_suite_id, "hyrax-col", kUnitMaxPhysCols);
+        derived_U_ipa = derive_safe_generator(
+            stmt.generator_suite_id, "hyrax-ipa-u", 0ULL);
+        G_col_use = &derived_G_col;
+        U_ipa_use = &derived_U_ipa;
+    }
 
     UnitRecordVerifierSession session(
         stmt_sha, stmt.boundaries, stmt.batch_size, stmt.layer_start,
-        G_col, U_ipa, batch_ipa);
+        *G_col_use, *U_ipa_use, batch_ipa);
+    UnitByteReader body_reader(
+        proof_bytes.data() + body_start,
+        static_cast<std::size_t>(hdr.body_byte_length));
     for (std::uint32_t seq = 0; seq < hdr.record_count; ++seq) {
-        session.verify_next_frame(pr, &sched.records[seq]);
+        session.verify_next_frame(body_reader, &sched.records[seq]);
     }
-    const std::size_t body_consumed = pr.pos() - body_start;
-    if (static_cast<std::uint64_t>(body_consumed) != hdr.body_byte_length) {
+    if (body_reader.remaining() != 0U) {
         throw UnitProofError("ERR_RECORD_FRAMING",
                              "record stream byte length != header.body_byte_length");
     }
 
-    const UnitProofFooter footer = UnitProofFooter::deserialize(pr);
-    pr.expect_eof();
+    UnitByteReader footer_reader(
+        proof_bytes.data() + body_start + static_cast<std::size_t>(hdr.body_byte_length),
+        40U);
+    const UnitProofFooter footer = UnitProofFooter::deserialize(footer_reader);
+    footer_reader.expect_eof();
 
     session.finalize_and_check(hdr.record_count, proof_sha, footer.transcript_digest);
 
@@ -1611,15 +1647,48 @@ UnitVerifyResult unit_verify_unit_proof_bytes(
     return res;
 }
 
+}  // namespace
+
+UnitVerifyResult unit_verify_unit_proof_bytes(
+    const std::vector<std::uint8_t>& statement_bytes,
+    const std::vector<std::uint8_t>& proof_bytes,
+    const std::vector<UnitG1Affine>& G_col,
+    const UnitG1Affine& U_ipa,
+    bool batch_ipa) {
+    return verify_unit_proof_bytes_impl(
+        statement_bytes, proof_bytes, &G_col, &U_ipa, batch_ipa, Clock::now());
+}
+
 UnitVerifyResult unit_verify_unit_proof_files(
     const std::string& statement_path,
     const std::string& proof_path,
     const std::vector<UnitG1Affine>& G_col,
     const UnitG1Affine& U_ipa,
     bool batch_ipa) {
+    const auto t0 = Clock::now();
     const std::vector<std::uint8_t> stmt_bytes = unit_read_file_bytes(statement_path);
     const std::vector<std::uint8_t> proof_bytes = unit_read_file_bytes(proof_path);
-    return unit_verify_unit_proof_bytes(stmt_bytes, proof_bytes, G_col, U_ipa, batch_ipa);
+    return verify_unit_proof_bytes_impl(
+        stmt_bytes, proof_bytes, &G_col, &U_ipa, batch_ipa, t0);
+}
+
+UnitVerifyResult unit_verify_unit_proof_bytes_auto_suite(
+    const std::vector<std::uint8_t>& statement_bytes,
+    const std::vector<std::uint8_t>& proof_bytes,
+    bool batch_ipa) {
+    return verify_unit_proof_bytes_impl(
+        statement_bytes, proof_bytes, nullptr, nullptr, batch_ipa, Clock::now());
+}
+
+UnitVerifyResult unit_verify_unit_proof_files_auto_suite(
+    const std::string& statement_path,
+    const std::string& proof_path,
+    bool batch_ipa) {
+    const auto t0 = Clock::now();
+    const std::vector<std::uint8_t> stmt_bytes = unit_read_file_bytes(statement_path);
+    const std::vector<std::uint8_t> proof_bytes = unit_read_file_bytes(proof_path);
+    return verify_unit_proof_bytes_impl(
+        stmt_bytes, proof_bytes, nullptr, nullptr, batch_ipa, t0);
 }
 
 }  // namespace verilora_unit

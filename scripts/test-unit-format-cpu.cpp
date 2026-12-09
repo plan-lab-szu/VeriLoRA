@@ -1,5 +1,6 @@
 #include "unit-format.hpp"
 #include "unit-schedule.hpp"
+#include "unit-verifier-core.hpp"
 #include "unit-transcript.hpp"
 
 #include <cmath>
@@ -696,6 +697,80 @@ void test_s1_schedule_both_batches() {
                         "ERR_STATEMENT_SCHEMA", "layer_start>65535 rejected");
 }
 
+void test_file_io_and_auto_suite_prechecks() {
+    // unit_read_file_bytes must fail closed on empty path, directory, and missing file.
+    require_reject_code([]() { (void)unit_read_file_bytes(""); },
+                        "ERR_IO", "empty input path rejected");
+    require_reject_code([]() { (void)unit_read_file_bytes("."); },
+                        "ERR_IO", "directory path rejected");
+    require_reject_code([]() { (void)unit_read_file_bytes("nonexistent_unit_test_file.bin"); },
+                        "ERR_IO", "missing file rejected");
+
+    // unit_verify_unit_proof_bytes_auto_suite pre-checks must reject malformed
+    // framing/headers/footer magic before generator derivation.
+    const UnitG1Affine g0 = derive_safe_generator(
+        kGeneratorSuiteSha256TaiCofactorV1, "hyrax-col", 0ULL);
+    UnitStatement st{};
+    st.scope_flags = kUnitScopeFlagSynthWeights;
+    st.batch_size = 1U;
+    st.layer_start = 0U;
+    st.model_revision = "synthetic-s1";
+    const UnitSchedule sched = build_s1_schedule(1U, 0U);
+    st.boundaries.resize(kUnitS1BoundaryCount);
+    for (std::size_t i = 0; i < kUnitS1BoundaryCount; ++i) {
+        st.boundaries[i].meta = sched.tensors[i];
+        st.boundaries[i].row_commitments.assign(sched.tensors[i].phys_rows, g0);
+    }
+    const std::vector<std::uint8_t> stmt_bytes = st.serialize();
+    const std::array<std::uint8_t, 32> stmt_sha =
+        unit_sha256_bytes(stmt_bytes.data(), stmt_bytes.size());
+
+    auto make_proof = [&](std::uint32_t rec_cnt, std::uint64_t body_len,
+                          std::size_t actual_body_bytes, bool bad_eof,
+                          std::size_t extra_tail) {
+        UnitProofHeader hdr{};
+        hdr.flags = kUnitFlagsV1;
+        hdr.statement_sha256 = stmt_sha;
+        hdr.record_count = rec_cnt;
+        hdr.body_byte_length = body_len;
+        UnitByteWriter w;
+        hdr.serialize(w);
+        w.buf.insert(w.buf.end(), actual_body_bytes, 0x00U);
+        UnitProofFooter ftr{};
+        ftr.serialize(w);
+        if (bad_eof) w.buf[w.buf.size() - 40U] ^= 1U;
+        w.buf.insert(w.buf.end(), extra_tail, 0x00U);
+        return w.buf;
+    };
+
+    const std::uint32_t exp_recs = static_cast<std::uint32_t>(sched.records.size());
+    require_reject_code(
+        [&]() {
+            (void)unit_verify_unit_proof_bytes_auto_suite(
+                stmt_bytes, make_proof(exp_recs - 1U, 0U, 0U, false, 0U), true);
+        },
+        "ERR_UNEXPECTED_RECORD", "auto-suite rejects wrong record_count");
+    require_reject_code(
+        [&]() {
+            (void)unit_verify_unit_proof_bytes_auto_suite(
+                stmt_bytes, make_proof(exp_recs, 16U, 8U, false, 0U), true);
+        },
+        "ERR_RECORD_FRAMING", "auto-suite rejects truncated footer after body");
+    require_reject_code(
+        [&]() {
+            (void)unit_verify_unit_proof_bytes_auto_suite(
+                stmt_bytes, make_proof(exp_recs, 0U, 0U, false, 1U), true);
+        },
+        "ERR_TRAILING_BYTES", "auto-suite rejects trailing bytes after VLUEOF");
+    require_reject_code(
+        [&]() {
+            (void)unit_verify_unit_proof_bytes_auto_suite(
+                stmt_bytes, make_proof(exp_recs, 0U, 0U, true, 0U), true);
+        },
+        "ERR_MAGIC_OR_VERSION", "auto-suite rejects bad VLUEOF magic");
+    std::cout << "CPU_AUTO_SUITE_PRECHECKS_ACCEPT\n";
+}
+
 }  // namespace
 
 int main() {
@@ -705,6 +780,7 @@ int main() {
         test_views_and_lookup_tables();
         test_statement_codec_and_tamper();
         test_s1_schedule_both_batches();
+        test_file_io_and_auto_suite_prechecks();
         std::cout << "UNIT_FORMAT_CPU_ACCEPT\n";
         return 0;
     } catch (const std::exception& err) {

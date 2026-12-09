@@ -47,7 +47,7 @@ UNIT_RELATIONS_GPU_TARGET := $(BUILD_DIR)/test-unit-relations-gpu
 UNIT_RELATIONS_GPU_OBJ := $(BUILD_DIR)/test-unit-relations-gpu.o
 UNIT_PROVE_TARGET := $(BUILD_DIR)/verilora-prove-unit
 UNIT_PROVE_OBJ := $(BUILD_DIR)/verilora-prove-unit.o
-UNIT_PROVE_CPU_CHECK_TARGET := $(BUILD_DIR)/test-unit-prove-cpu-check
+UNIT_VERIFY_TARGET := $(BUILD_DIR)/verilora-verify-unit
 .DEFAULT_GOAL := all
 
 UNIT_CPU_NAMES := unit-bls12-381 unit-transcript unit-ipa unit-format unit-schedule unit-verifier-core
@@ -190,9 +190,9 @@ $(UNIT_RELATIONS_GPU_TARGET): $(UNIT_RELATIONS_GPU_OBJ) $(COMMON_OBJS)
 $(UNIT_PROVE_TARGET): $(UNIT_PROVE_OBJ) $(COMMON_OBJS)
 	$(NVCC) $(NVCC_FLAGS) $^ -o $@
 
-$(UNIT_PROVE_CPU_CHECK_TARGET): scripts/test-unit-prove-cpu-check.cpp $(UNIT_CPU_OBJS)
+$(UNIT_VERIFY_TARGET): src/verilora-verify-unit.cpp src/unit-verifier-core.hpp src/unit-format.hpp src/unit-bls12-381.hpp $(UNIT_CPU_OBJS)
 	@mkdir -p $(BUILD_DIR)
-	$(CXX) $(CPU_FLAGS) $(INCLUDES) $^ -o $@
+	$(CXX) $(CPU_FLAGS) $(INCLUDES) src/verilora-verify-unit.cpp $(UNIT_CPU_OBJS) -o $@
 
 $(BUILD_DIR)/%.o: src/%.cpp
 	@mkdir -p $(BUILD_DIR)
@@ -277,6 +277,12 @@ test-unit-relations-gpu: $(UNIT_RELATIONS_GPU_TARGET)
 .PHONY: test-unit-registry-gpu
 test-unit-registry-gpu: $(UNIT_REGISTRY_GPU_TARGET)
 	$(UNIT_REGISTRY_GPU_TARGET)
+
+.PHONY: test-unit-verify-cli
+UNIT_VERIFY_STMT ?= results/unit-b1.vlustm
+UNIT_VERIFY_PROOF ?= results/unit-b1.vluprf
+test-unit-verify-cli: $(UNIT_VERIFY_TARGET)
+	CUDA_VISIBLE_DEVICES="" python3 scripts/test-unit-verify-cli.py --verifier $(UNIT_VERIFY_TARGET) --statement $(UNIT_VERIFY_STMT) --proof $(UNIT_VERIFY_PROOF)
 
 check:
 	scripts/check-release.sh

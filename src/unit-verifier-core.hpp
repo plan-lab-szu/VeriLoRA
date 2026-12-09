@@ -139,6 +139,21 @@ UnitVerifyResult unit_verify_unit_proof_files(
     const UnitG1Affine& U_ipa,
     bool batch_ipa = true);
 
+// Single-pass standalone verifier entry points that fail-closed validate
+// statement, proof header, statement_sha256, schedule record_count, body/footer
+// framing, and VLUEOF magic BEFORE independently deriving suite-1 generators on
+// pure CPU. `unit_verify_unit_proof_files_auto_suite` measures `verify_s`
+// strictly from before opening the files through final verdict.
+UnitVerifyResult unit_verify_unit_proof_bytes_auto_suite(
+    const std::vector<std::uint8_t>& statement_bytes,
+    const std::vector<std::uint8_t>& proof_bytes,
+    bool batch_ipa = true);
+
+UnitVerifyResult unit_verify_unit_proof_files_auto_suite(
+    const std::string& statement_path,
+    const std::string& proof_path,
+    bool batch_ipa = true);
+
 }  // namespace verilora_unit
 
 #endif
