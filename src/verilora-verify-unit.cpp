@@ -2,6 +2,7 @@
 #include "unit-format.hpp"
 #include "unit-verifier-core.hpp"
 
+#include <chrono>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
@@ -10,9 +11,25 @@
 namespace {
 
 using namespace verilora_unit;
+using Clock = std::chrono::steady_clock;
 
 void print_usage(std::ostream& os) {
     os << "usage: verilora-verify-unit <statement.vlustm> <proof.vluprf> [--no-batch-ipa]\n";
+}
+
+// Enforce frozen Section 8.4 single-line stdout verdict format even if input
+// paths or options contain embedded newlines or control characters.
+std::string sanitize_single_line(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (c < 0x20U || c == 0x7fU) {
+            out.push_back(' ');
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
 }
 
 }  // namespace
@@ -61,22 +78,28 @@ int main(int argc, char** argv) {
             throw UnitProofError("ERR_IO", "expected <statement.vlustm> and <proof.vluprf>");
         }
 
+        // Measure wall-clock time strictly from before opening files through
+        // full verification and state teardown immediately prior to emitting
+        // the Section 8.4 verdict line.
+        const auto t_wall0 = Clock::now();
         const bool batch_ipa = !has_no_batch;
         const UnitVerifyResult res =
             unit_verify_unit_proof_files_auto_suite(stmt_path, proof_path, batch_ipa);
+        const double verify_s =
+            std::chrono::duration<double>(Clock::now() - t_wall0).count();
 
         std::cout << std::fixed << std::setprecision(6)
                   << "UNIT_PROOF_ACCEPT"
-                  << " verify_s=" << res.verify_s
+                  << " verify_s=" << verify_s
                   << " records=" << res.record_count
                   << " transcript_digest=0x" << res.transcript_digest_hex
                   << '\n';
         return 0;
     } catch (const UnitProofError& err) {
-        std::cout << "UNIT_PROOF_REJECT " << err.what() << '\n';
+        std::cout << "UNIT_PROOF_REJECT " << sanitize_single_line(err.what()) << '\n';
         return 2;
     } catch (const std::exception& err) {
-        std::cout << "UNIT_PROOF_REJECT ERR_IO " << err.what() << '\n';
+        std::cout << "UNIT_PROOF_REJECT ERR_IO " << sanitize_single_line(err.what()) << '\n';
         return 2;
     }
 }

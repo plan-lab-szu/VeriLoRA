@@ -3,12 +3,15 @@
 #include "sha256.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <limits>
 #include <sstream>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace verilora_unit {
 
@@ -1530,9 +1533,28 @@ std::vector<std::uint8_t> unit_read_file_bytes(const std::string& path) {
     if (path.empty()) {
         throw UnitProofError("ERR_IO", "empty input file path");
     }
+    // Open once with O_NONBLOCK so FIFOs/devices cannot block, then fstat the
+    // exact opened file descriptor to avoid stat->open TOCTOU races.
+    struct FdGuard {
+        int fd = -1;
+        ~FdGuard() noexcept {
+            if (fd >= 0) ::close(fd);
+        }
+    } guard;
+    int flags = O_RDONLY | O_NONBLOCK;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    do {
+        guard.fd = ::open(path.c_str(), flags);
+    } while (guard.fd < 0 && errno == EINTR);
+    if (guard.fd < 0) {
+        throw UnitProofError("ERR_IO", "failed to open file for reading: " + path);
+    }
+
     struct stat st{};
-    if (::stat(path.c_str(), &st) != 0) {
-        throw UnitProofError("ERR_IO", "failed to stat file for reading: " + path);
+    if (::fstat(guard.fd, &st) != 0) {
+        throw UnitProofError("ERR_IO", "failed to stat open file descriptor: " + path);
     }
     if (!S_ISREG(st.st_mode)) {
         throw UnitProofError("ERR_IO", "input path is not a regular file: " + path);
@@ -1541,24 +1563,24 @@ std::vector<std::uint8_t> unit_read_file_bytes(const std::string& path) {
     if (st.st_size < 0 || static_cast<std::uint64_t>(st.st_size) > kMaxUnitFileBytes) {
         throw UnitProofError("ERR_BOUNDS", "input file size exceeds limit: " + path);
     }
-    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-    if (!ifs.good()) {
-        throw UnitProofError("ERR_IO", "failed to open file for reading: " + path);
-    }
-    const std::streamoff sz = ifs.tellg();
-    if (sz < 0) {
-        throw UnitProofError("ERR_IO", "failed to query file size: " + path);
-    }
-    if (static_cast<std::uint64_t>(sz) > kMaxUnitFileBytes) {
-        throw UnitProofError("ERR_BOUNDS", "input file size exceeds limit: " + path);
-    }
-    ifs.seekg(0, std::ios::beg);
-    std::vector<std::uint8_t> out(static_cast<std::size_t>(sz));
-    if (sz > 0) {
-        ifs.read(reinterpret_cast<char*>(out.data()), sz);
-        if (!ifs.good() || ifs.gcount() != sz) {
+
+    const std::size_t expected = static_cast<std::size_t>(st.st_size);
+    std::vector<std::uint8_t> out;
+    out.reserve(expected);
+    std::uint8_t chunk[65536];
+    for (;;) {
+        const ssize_t n = ::read(guard.fd, chunk, sizeof(chunk));
+        if (n < 0) {
+            if (errno == EINTR) continue;
             throw UnitProofError("ERR_IO", "failed reading file: " + path);
         }
+        if (n == 0) break;
+        const std::size_t got = static_cast<std::size_t>(n);
+        if (static_cast<std::uint64_t>(out.size()) + static_cast<std::uint64_t>(got) >
+            kMaxUnitFileBytes) {
+            throw UnitProofError("ERR_BOUNDS", "input file grew beyond size limit: " + path);
+        }
+        out.insert(out.end(), chunk, chunk + got);
     }
     return out;
 }

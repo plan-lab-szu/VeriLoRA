@@ -22,11 +22,17 @@ ACCEPT_RE = re.compile(
 )
 
 
-def run_verify(verifier: str, args):
+def run_verify(verifier: str, args, timeout_s: float = 600.0):
     env = dict(os.environ)
     env["CUDA_VISIBLE_DEVICES"] = ""
-    proc = subprocess.run([verifier] + list(args), env=env, capture_output=True, text=True)
-    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+    proc = subprocess.run(
+        [verifier] + list(args),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+    )
+    return proc.returncode, proc.stdout, proc.stderr.strip()
 
 
 def parse_vluprf_frames(proof: bytes):
@@ -60,9 +66,12 @@ def main():
         honest_proof = f.read()
 
     # 1. Honest control (default batched IPA)
-    rc, out, err = run_verify(args.verifier, [args.statement, args.proof])
+    rc, raw_out, err = run_verify(args.verifier, [args.statement, args.proof])
     if rc != 0:
-        raise RuntimeError(f"honest verify failed: rc={rc} stdout={out!r} stderr={err!r}")
+        raise RuntimeError(f"honest verify failed: rc={rc} stdout={raw_out!r} stderr={err!r}")
+    if not raw_out.endswith("\n") or "\n" in raw_out[:-1] or "\r" in raw_out[:-1]:
+        raise RuntimeError(f"honest stdout is not a single LF-terminated line: {raw_out!r}")
+    out = raw_out[:-1]
     m = ACCEPT_RE.match(out)
     if not m:
         raise RuntimeError(f"honest stdout does not match Section 8.4 format: {out!r}")
@@ -75,11 +84,16 @@ def main():
 
     cases = 0
 
-    def assert_reject_cli(label: str, cli_args, expect_code: str):
+    def assert_reject_cli(label: str, cli_args, expect_code: str, timeout_s: float = 600.0):
         nonlocal cases
-        rc_c, out_c, err_c = run_verify(args.verifier, cli_args)
+        rc_c, raw_out_c, err_c = run_verify(args.verifier, cli_args, timeout_s=timeout_s)
         if rc_c != 2:
-            raise RuntimeError(f"FAIL [{label}]: expected rc=2 got rc={rc_c} stdout={out_c!r} stderr={err_c!r}")
+            raise RuntimeError(f"FAIL [{label}]: expected rc=2 got rc={rc_c} stdout={raw_out_c!r} stderr={err_c!r}")
+        if not raw_out_c.endswith("\n") or "\n" in raw_out_c[:-1] or "\r" in raw_out_c[:-1]:
+            raise RuntimeError(
+                f"FAIL [{label}]: reject stdout must be a single LF-terminated line, got {raw_out_c!r}"
+            )
+        out_c = raw_out_c[:-1]
         if not out_c.startswith(f"UNIT_PROOF_REJECT {expect_code} "):
             raise RuntimeError(
                 f"FAIL [{label}]: expected 'UNIT_PROOF_REJECT {expect_code} ...', got {out_c!r}"
@@ -121,6 +135,19 @@ def main():
         assert_reject_cli("cli_dir_as_stmt", [td, args.proof], "ERR_IO")
         assert_reject_cli("cli_dir_as_proof", [args.statement, td], "ERR_IO")
         assert_reject_cli("cli_devnull_as_stmt", ["/dev/null", args.proof], "ERR_IO")
+        fifo_path = os.path.join(td, "test.fifo")
+        os.mkfifo(fifo_path)
+        assert_reject_cli("cli_fifo_nonblocking", [fifo_path, args.proof], "ERR_IO", timeout_s=5.0)
+        assert_reject_cli(
+            "cli_newline_path_single_line",
+            [os.path.join(td, "bad\nline\rpath.vlustm"), args.proof],
+            "ERR_IO",
+        )
+        assert_reject_cli(
+            "cli_newline_option_single_line",
+            ["--bad\nopt", args.statement, args.proof],
+            "ERR_IO",
+        )
         empty_file = os.path.join(td, "empty.bin")
         with open(empty_file, "wb") as f:
             pass
