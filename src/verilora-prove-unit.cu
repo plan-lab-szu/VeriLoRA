@@ -6,6 +6,7 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -13,6 +14,8 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -29,13 +32,73 @@ void print_usage(std::ostream& os) {
 }
 
 bool parse_u32_strict(const std::string& s, std::uint32_t& out) {
-    if (s.empty() || s[0] == '-' || s[0] == '+') return false;
+    if (s.empty()) return false;
+    for (unsigned char c : s) {
+        if (c < '0' || c > '9') return false;
+    }
     errno = 0;
     char* end = nullptr;
     const unsigned long long v = std::strtoull(s.c_str(), &end, 10);
     if (errno == ERANGE || !end || *end != '\0' || v > 0xFFFFFFFFULL) return false;
     out = static_cast<std::uint32_t>(v);
     return true;
+}
+
+std::string canonicalize_output_path(const std::string& path, int depth = 0) {
+    if (path.empty() || depth > 16) return path;
+    char resolved[PATH_MAX];
+    if (::realpath(path.c_str(), resolved) != nullptr) {
+        return std::string(resolved);
+    }
+
+    // Handle dangling symlinks (lstat succeeds on link, realpath fails on target).
+    struct stat lst{};
+    if (::lstat(path.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) {
+        char link_buf[PATH_MAX];
+        const ssize_t n = ::readlink(path.c_str(), link_buf, sizeof(link_buf) - 1U);
+        if (n > 0) {
+            link_buf[n] = '\0';
+            std::string target(link_buf);
+            if (!target.empty() && target[0] != '/') {
+                const std::size_t slash = path.find_last_of('/');
+                const std::string parent =
+                    (slash == std::string::npos) ? "." : (slash == 0U ? "/" : path.substr(0U, slash));
+                target = parent + "/" + target;
+            }
+            return canonicalize_output_path(target, depth + 1);
+        }
+    }
+
+    // Strip redundant trailing slashes (unless root "/").
+    std::string trimmed = path;
+    while (trimmed.size() > 1U && trimmed.back() == '/') {
+        trimmed.pop_back();
+    }
+    const std::size_t slash = trimmed.find_last_of('/');
+    const std::string parent =
+        (slash == std::string::npos) ? "." : (slash == 0U ? "/" : trimmed.substr(0U, slash));
+    const std::string base =
+        (slash == std::string::npos) ? trimmed : trimmed.substr(slash + 1U);
+
+    if (::realpath(parent.c_str(), resolved) != nullptr) {
+        std::string canon_parent(resolved);
+        if (base.empty() || base == ".") return canon_parent;
+        if (canon_parent == "/") return "/" + base;
+        return canon_parent + "/" + base;
+    }
+    return trimmed;
+}
+
+bool paths_refer_to_same_target(const std::string& a, const std::string& b) {
+    if (a == b) return true;
+    struct stat sa{};
+    struct stat sb{};
+    if (::stat(a.c_str(), &sa) == 0 && ::stat(b.c_str(), &sb) == 0) {
+        if (sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino) {
+            return true;
+        }
+    }
+    return canonicalize_output_path(a) == canonicalize_output_path(b);
 }
 
 bool parse_hex32_strict(const std::string& hex_in, std::array<std::uint8_t, 32>& out) {
@@ -173,8 +236,8 @@ int main(int argc, char** argv) {
             print_usage(std::cerr);
             throw UnitProofError("ERR_IO", "--statement and --proof are required");
         }
-        if (stmt_path == proof_path) {
-            throw UnitProofError("ERR_IO", "--statement and --proof must be distinct paths");
+        if (paths_refer_to_same_target(stmt_path, proof_path)) {
+            throw UnitProofError("ERR_IO", "--statement and --proof must resolve to distinct files");
         }
         if (cfg.weight_dir.empty() && has_digest) {
             throw UnitProofError("ERR_STATEMENT_SCHEMA",
@@ -234,6 +297,9 @@ int main(int argc, char** argv) {
         ftr.transcript_digest = res.final_transcript_digest;
 
         unit_write_file_bytes(stmt_path, res.statement_bytes.data(), res.statement_bytes.size());
+        if (paths_refer_to_same_target(stmt_path, proof_path)) {
+            throw UnitProofError("ERR_IO", "--statement and --proof resolved to the same file after write");
+        }
         write_proof_file_streaming(proof_path, hdr, res.record_stream, ftr);
         const double io_s =
             std::chrono::duration<double>(Clock::now() - t_io0).count();
