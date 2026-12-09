@@ -284,6 +284,10 @@ UNIT_VERIFY_PROOF ?= results/unit-b1.vluprf
 test-unit-verify-cli: $(UNIT_VERIFY_TARGET)
 	CUDA_VISIBLE_DEVICES="" python3 scripts/test-unit-verify-cli.py --verifier $(UNIT_VERIFY_TARGET) --statement $(UNIT_VERIFY_STMT) --proof $(UNIT_VERIFY_PROOF)
 
+.PHONY: test-unit-proof-tamper
+test-unit-proof-tamper: $(UNIT_VERIFY_TARGET)
+	CUDA_VISIBLE_DEVICES="" python3 scripts/test-unit-proof-tamper.py --verifier $(UNIT_VERIFY_TARGET) --statement $(UNIT_VERIFY_STMT) --proof $(UNIT_VERIFY_PROOF)
+
 check:
 	scripts/check-release.sh
 
