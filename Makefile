@@ -45,6 +45,9 @@ UNIT_REGISTRY_GPU_TARGET := $(BUILD_DIR)/test-unit-registry-gpu
 UNIT_REGISTRY_GPU_OBJ := $(BUILD_DIR)/test-unit-registry-gpu.o
 UNIT_RELATIONS_GPU_TARGET := $(BUILD_DIR)/test-unit-relations-gpu
 UNIT_RELATIONS_GPU_OBJ := $(BUILD_DIR)/test-unit-relations-gpu.o
+UNIT_PROVE_TARGET := $(BUILD_DIR)/verilora-prove-unit
+UNIT_PROVE_OBJ := $(BUILD_DIR)/verilora-prove-unit.o
+UNIT_PROVE_CPU_CHECK_TARGET := $(BUILD_DIR)/test-unit-prove-cpu-check
 .DEFAULT_GOAL := all
 
 UNIT_CPU_NAMES := unit-bls12-381 unit-transcript unit-ipa unit-format unit-schedule unit-verifier-core
@@ -72,6 +75,7 @@ $(BUILD_DIR)/unit-ipa-gpu.o: src/unit-ipa-gpu.cuh src/safe-generators.cuh src/un
 $(BUILD_DIR)/unit-prover-registry.o: src/unit-prover-registry.cuh src/unit-format.hpp src/unit-schedule.hpp src/unit-transcript.hpp src/unit-ipa-gpu.cuh src/safe-generators.cuh
 $(BUILD_DIR)/unit-layer-driver.o: src/unit-layer-driver.cuh src/unit-prover-registry.cuh src/unit-format.hpp src/unit-schedule.hpp src/unit-transcript.hpp src/safe-generators.cuh
 $(BUILD_DIR)/unit-relation-prover.o: src/unit-relation-prover.cuh src/unit-layer-driver.cuh src/unit-prover-registry.cuh src/unit-format.hpp src/unit-schedule.hpp src/unit-transcript.hpp src/unit-ipa-gpu.cuh src/safe-generators.cuh
+$(UNIT_PROVE_OBJ): src/unit-relation-prover.cuh src/unit-layer-driver.cuh src/unit-prover-registry.cuh src/unit-format.hpp src/unit-schedule.hpp src/unit-transcript.hpp src/unit-ipa-gpu.cuh src/safe-generators.cuh
 $(BUILD_DIR)/commitment.o: src/commitment.cuh src/safe-generators.cuh
 $(BUILD_DIR)/g1-tensor.o: src/g1-tensor.cuh src/proof-file-validation.cuh src/unit-bls12-381.hpp
 $(BUILD_DIR)/multilinear-opening.o: src/multilinear-opening.cuh src/legacy-opening-cpu.hpp src/proof-file-validation.cuh src/unit-bls12-381.hpp
@@ -182,6 +186,13 @@ $(UNIT_RELATIONS_GPU_OBJ): scripts/test-unit-relations-gpu.cu src/unit-relation-
 
 $(UNIT_RELATIONS_GPU_TARGET): $(UNIT_RELATIONS_GPU_OBJ) $(COMMON_OBJS)
 	$(NVCC) $(NVCC_FLAGS) $^ -o $@
+
+$(UNIT_PROVE_TARGET): $(UNIT_PROVE_OBJ) $(COMMON_OBJS)
+	$(NVCC) $(NVCC_FLAGS) $^ -o $@
+
+$(UNIT_PROVE_CPU_CHECK_TARGET): scripts/test-unit-prove-cpu-check.cpp $(UNIT_CPU_OBJS)
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CPU_FLAGS) $(INCLUDES) $^ -o $@
 
 $(BUILD_DIR)/%.o: src/%.cpp
 	@mkdir -p $(BUILD_DIR)

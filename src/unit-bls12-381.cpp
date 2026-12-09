@@ -935,6 +935,71 @@ std::vector<UnitG1Affine> g1_batch_from_mont_jacobian_checked(
     return out;
 }
 
+UnitG1Affine g1_combine_mont_jacobian_windows_checked(
+    const UnitMontJacobian* windows,
+    std::size_t count,
+    unsigned window_bits) {
+    if (window_bits == 0U || window_bits > 16U) {
+        throw UnitProofError(
+            "ERR_BOUNDS",
+            "g1_combine_mont_jacobian_windows_checked invalid window_bits");
+    }
+    if (count == 0U) return g1_infinity();
+    if (!windows) {
+        throw UnitProofError(
+            "ERR_BOUNDS",
+            "g1_combine_mont_jacobian_windows_checked null windows pointer");
+    }
+
+    const U384 four_m = fp_mont_double(fp_mont_double(kFpR));
+    JacMont acc = jac_inf();
+    for (std::size_t w = count; w > 0U; --w) {
+        if (w < count && !jac_is_inf(acc)) {
+            for (unsigned d = 0U; d < window_bits; ++d) {
+                acc = jac_double(acc);
+            }
+        }
+        const UnitMontJacobian& cur_in = windows[w - 1U];
+        UnitFp xm{}, ym{}, zm{};
+        for (std::size_t i = 0; i < 12; ++i) {
+            xm.limbs[i] = cur_in.x[i];
+            ym.limbs[i] = cur_in.y[i];
+            zm.limbs[i] = cur_in.z[i];
+        }
+        if (!fp_is_canonical(xm) || !fp_is_canonical(ym) || !fp_is_canonical(zm)) {
+            throw UnitProofError("ERR_NONCANONICAL_FP",
+                                 "non-canonical base field element");
+        }
+        const U384 xu = fp_to_u384(xm);
+        const U384 yu = fp_to_u384(ym);
+        const U384 zu = fp_to_u384(zm);
+        if (limbs_is_zero(zu)) {
+            if (limbs_is_zero(xu) && yu == kFpR) {
+                continue;
+            }
+            throw UnitProofError(
+                "ERR_POINT_NOT_ON_CURVE",
+                "non-canonical Jacobian infinity representation");
+        }
+        const U384 lhs = fp_mont_sqr(yu);
+        const U384 x2 = fp_mont_sqr(xu);
+        const U384 x3 = fp_mont_mul(x2, xu);
+        const U384 z2 = fp_mont_sqr(zu);
+        const U384 z4 = fp_mont_sqr(z2);
+        const U384 z6 = fp_mont_mul(z4, z2);
+        const U384 rhs = fp_mont_add(x3, fp_mont_mul(four_m, z6));
+        if (lhs != rhs) {
+            throw UnitProofError(
+                "ERR_POINT_NOT_ON_CURVE",
+                "Montgomery Jacobian window point is not on G1 curve");
+        }
+        acc = jac_add(acc, JacMont{xu, yu, zu});
+    }
+    const UnitG1Affine affine = jac_to_affine(acc);
+    g1_validate_or_throw(affine);
+    return affine;
+}
+
 void g1_to_mont_jacobian(const UnitG1Affine& point,
                          std::uint32_t x[12],
                          std::uint32_t y[12],

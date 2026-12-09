@@ -972,6 +972,82 @@ void test_ipa_layouts_and_exhaustive_tamper() {
     std::cout << "CPU_IPA_TAMPER_REJECT_ALL\n";
 }
 
+void test_mont_jacobian_window_combiner() {
+    const std::vector<UnitG1Affine> G = derive_safe_generators(
+        kGeneratorSuiteSha256TaiCofactorV1, "hyrax-col", 8);
+
+    // Empty returns infinity; invalid window_bits or null pointer rejects.
+    require_true(
+        g1_combine_mont_jacobian_windows_checked(nullptr, 0, 3).infinity,
+        "empty window combiner == infinity");
+    require_reject_code(
+        [&]() { (void)g1_combine_mont_jacobian_windows_checked(nullptr, 1, 3); },
+        "ERR_BOUNDS", "null windows with count > 0");
+    UnitMontJacobian inf_win{};
+    g1_to_mont_jacobian(g1_infinity(), inf_win.x.data(), inf_win.y.data(), inf_win.z.data());
+    require_reject_code(
+        [&]() { (void)g1_combine_mont_jacobian_windows_checked(&inf_win, 1, 0); },
+        "ERR_BOUNDS", "window_bits == 0");
+    require_reject_code(
+        [&]() { (void)g1_combine_mont_jacobian_windows_checked(&inf_win, 1, 17); },
+        "ERR_BOUNDS", "window_bits > 16");
+
+    // All-infinity windows return infinity.
+    std::vector<UnitMontJacobian> all_inf(4, inf_win);
+    require_true(
+        g1_combine_mont_jacobian_windows_checked(all_inf.data(), all_inf.size(), 3).infinity,
+        "all-infinity windows == infinity");
+
+    // Multi-window Horner combination with interspersed infinities (window_bits = 3).
+    std::vector<UnitG1Affine> pts = {G[0], g1_infinity(), G[1], G[2], g1_infinity(), G[3]};
+    std::vector<UnitMontJacobian> wins(pts.size());
+    for (std::size_t i = 0; i < pts.size(); ++i) {
+        g1_to_mont_jacobian(pts[i], wins[i].x.data(), wins[i].y.data(), wins[i].z.data());
+    }
+    const UnitG1Affine got =
+        g1_combine_mont_jacobian_windows_checked(wins.data(), wins.size(), 3);
+    UnitG1Affine expected = g1_infinity();
+    for (std::size_t i = 0; i < pts.size(); ++i) {
+        expected = g1_add(expected, g1_mul(pts[i], fr_from_u64(1ULL << (3U * i))));
+    }
+    require_true(got == expected, "window combiner matches exact 2^(3i) linear combination");
+
+    // Reject non-canonical Fp limb (>= p), malformed Z=0 infinity, off-curve, and non-subgroup.
+    {
+        std::vector<UnitMontJacobian> bad = wins;
+        bad[0].x.fill(0xffffffffU);
+        require_reject_code(
+            [&]() { (void)g1_combine_mont_jacobian_windows_checked(bad.data(), bad.size(), 3); },
+            "ERR_NONCANONICAL_FP", "non-canonical limb in window");
+    }
+    {
+        std::vector<UnitMontJacobian> bad = wins;
+        bad[1].x[0] = 1U;  // Z == 0 with X != 0
+        require_reject_code(
+            [&]() { (void)g1_combine_mont_jacobian_windows_checked(bad.data(), bad.size(), 3); },
+            "ERR_POINT_NOT_ON_CURVE", "malformed Z=0 infinity window");
+    }
+    {
+        std::vector<UnitMontJacobian> bad = wins;
+        bad[0].y[0] ^= 1U;  // breaks Y^2 == X^3 + 4 Z^6
+        require_reject_code(
+            [&]() { (void)g1_combine_mont_jacobian_windows_checked(bad.data(), bad.size(), 3); },
+            "ERR_POINT_NOT_ON_CURVE", "off-curve window");
+    }
+    {
+        UnitFp two_fp{};
+        two_fp.limbs[0] = 2U;
+        const UnitG1Affine order3{fp_zero(), two_fp, false};
+        UnitMontJacobian bad_sub{};
+        g1_to_mont_jacobian(order3, bad_sub.x.data(), bad_sub.y.data(), bad_sub.z.data());
+        require_reject_code(
+            [&]() { (void)g1_combine_mont_jacobian_windows_checked(&bad_sub, 1, 3); },
+            "ERR_POINT_NOT_IN_SUBGROUP", "order-3 non-subgroup window");
+    }
+
+    std::cout << "CPU_WINDOW_COMBINER_ACCEPT\n";
+}
+
 }  // namespace
 
 int main() {
@@ -982,6 +1058,7 @@ int main() {
         test_record_level_kat_a_and_b();
         test_msm_differential();
         test_ipa_layouts_and_exhaustive_tamper();
+        test_mont_jacobian_window_combiner();
         std::cout << "UNIT_CRYPTO_CPU_ACCEPT\n";
         return 0;
     } catch (const std::exception& err) {

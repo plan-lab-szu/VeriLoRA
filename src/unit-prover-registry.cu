@@ -90,14 +90,44 @@ FrTensor upload_i32_public_table(const std::vector<std::int32_t>& host) {
     return FrTensor(static_cast<uint>(host.size()), host.data());
 }
 
+G1TensorJacobian derive_affine_col_generators_gpu(uint max_cols) {
+    G1TensorJacobian dev = derive_safe_generators_gpu(
+        verilora_unit::kGeneratorSuiteSha256TaiCofactorV1,
+        "hyrax-col",
+        0ULL,
+        max_cols);
+    if (max_cols == 0U) return dev;
+    std::vector<G1Jacobian_t> host_jac(max_cols);
+    check_reg_cuda(
+        cudaMemcpy(host_jac.data(), dev.gpu_data,
+                   static_cast<std::size_t>(max_cols) * sizeof(G1Jacobian_t),
+                   cudaMemcpyDeviceToHost),
+        "UnitProverContext G_col readback");
+    std::vector<verilora_unit::UnitMontJacobian> packed(max_cols);
+    for (uint i = 0; i < max_cols; ++i) {
+        for (std::size_t limb = 0; limb < 12; ++limb) {
+            packed[i].x[limb] = host_jac[i].x.val[limb];
+            packed[i].y[limb] = host_jac[i].y.val[limb];
+            packed[i].z[limb] = host_jac[i].z.val[limb];
+        }
+    }
+    const std::vector<verilora_unit::UnitG1Affine> aff =
+        verilora_unit::g1_batch_from_mont_jacobian_checked(packed);
+    for (uint i = 0; i < max_cols; ++i) {
+        host_jac[i] = unit_affine_to_g1_jacobian(aff[i]);
+    }
+    check_reg_cuda(
+        cudaMemcpy(dev.gpu_data, host_jac.data(),
+                   static_cast<std::size_t>(max_cols) * sizeof(G1Jacobian_t),
+                   cudaMemcpyHostToDevice),
+        "UnitProverContext G_col affine upload");
+    return dev;
+}
+
 }  // namespace
 
 UnitProverContext::UnitProverContext(uint max_cols)
-    : G_col(derive_safe_generators_gpu(
-          verilora_unit::kGeneratorSuiteSha256TaiCofactorV1,
-          "hyrax-col",
-          0ULL,
-          max_cols)),
+    : G_col(derive_affine_col_generators_gpu(max_cols)),
       U_ipa(verilora_unit::derive_safe_generator(
           verilora_unit::kGeneratorSuiteSha256TaiCofactorV1,
           "hyrax-ipa-u",

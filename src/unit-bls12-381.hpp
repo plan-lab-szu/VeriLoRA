@@ -130,6 +130,16 @@ struct UnitMontJacobian {
 // validated canonical affine G1 points.
 std::vector<UnitG1Affine> g1_batch_from_mont_jacobian_checked(
     const std::vector<UnitMontJacobian>& points);
+
+// Validate Montgomery Jacobian window sums (canonical < p limbs, canonical
+// infinity representation, and Jacobian curve equation Y^2 == X^3 + 4 Z^6),
+// combine MSB-to-LSB via Horner doubling by `window_bits` in [1, 16], and
+// validate the resulting affine point for curve + prime-order subgroup.
+UnitG1Affine g1_combine_mont_jacobian_windows_checked(
+    const UnitMontJacobian* windows,
+    std::size_t count,
+    unsigned window_bits);
+
 void g1_to_mont_jacobian(const UnitG1Affine& point,
                          std::uint32_t x[12],
                          std::uint32_t y[12],

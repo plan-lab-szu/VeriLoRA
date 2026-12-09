@@ -30,7 +30,8 @@ struct UnitLayerRunResult {
     std::vector<std::uint8_t> statement_bytes;
     std::array<std::uint8_t, 32> statement_sha256{};
     std::vector<std::uint8_t> record_stream;
-    std::string transcript_digest;
+    std::string transcript_digest;  // Pre-summary digest (before summary.record_count)
+    std::array<std::uint8_t, 32> final_transcript_digest{};  // VLUEOF footer digest (after summary.record_count)
     std::uint32_t committed_tensors = 0;
     std::uint32_t processed_records = 0;
     double witness_s = 0.0;

@@ -2678,11 +2678,19 @@ UnitLayerRunResult unit_run_single_layer_schedule(
     const double replay_s =
         std::chrono::duration<double>(Clock::now() - t_rep0).count();
 
+    UnitTranscript final_fs = reg.transcript();
+    {
+        UnitByteWriter rc_w;
+        rc_w.write_u32(reg.next_seq());
+        final_fs.absorb("summary.record_count", rc_w.buf.data(), rc_w.buf.size());
+    }
+
     UnitLayerRunResult res;
     res.statement_bytes = std::move(stmt_bytes);
     res.statement_sha256 = stmt_hash;
     res.record_stream = std::move(record_stream);
     res.transcript_digest = reg.transcript().digest_hex();
+    res.final_transcript_digest = final_fs.state();
     res.committed_tensors = reg.next_tid();
     res.processed_records = reg.next_seq();
     res.witness_s = witness_s;
