@@ -2253,19 +2253,23 @@ PrecomputedLayerState precompute_single_layer(
     // Backward
     auto wdown_tr = quick_transpose_padded(wdown_phys, FF, D, D);
     auto ghidden = quick_rescale_quot(*compute_matmul_phys(dy, *wdown_tr, T, D, FF), T, FF, kUnitS1FixedPointQ);
+    wdown_tr.reset();
     auto gact = quick_rescale_quot(*quick_had(*ghidden, *up), T, FF, kUnitS1FixedPointQ);
     auto gup = quick_rescale_quot(*quick_had(*ghidden, *act), T, FF, kUnitS1FixedPointQ);
     auto silu_deriv = compute_lookup_mapping(*gate, ctx, T, FF, kTableSiluGrad).first;
     auto ggate = quick_rescale_quot(*quick_had(*gact, *silu_deriv), T, FF, kUnitS1FixedPointQ);
     auto wup_tr = quick_transpose_padded(wup_phys, D, FF, 16384U);
-    auto wgate_tr = quick_transpose_padded(wgate_phys, D, FF, 16384U);
     auto gn2_up = quick_rescale_quot(*compute_matmul_phys(*gup, *wup_tr, T, FF, D), T, D, kUnitS1FixedPointQ);
+    wup_tr.reset();
+    auto wgate_tr = quick_transpose_padded(wgate_phys, D, FF, 16384U);
     auto gn2_gate = quick_rescale_quot(*compute_matmul_phys(*ggate, *wgate_tr, T, FF, D), T, D, kUnitS1FixedPointQ);
+    wgate_tr.reset();
     auto gn2 = quick_add(*gn2_up, *gn2_gate);
     auto gr1_norm = quick_rms_bwd(*r1, gamma2, *gn2, *inv2, T);
     auto gr1 = quick_add(dy, *gr1_norm);
     auto wo_tr = quick_transpose_padded(wo, D, D, D);
     auto gcontext = quick_rescale_quot(*compute_matmul_phys(*gr1, *wo_tr, T, D, D), T, D, kUnitS1FixedPointQ);
+    wo_tr.reset();
 
     st.gv.reset(new FrTensor(T * D));
     st.gqr.reset(new FrTensor(T * D));
@@ -2344,11 +2348,14 @@ PrecomputedLayerState precompute_single_layer(
     st.lora_da = quick_rescale_quot(*compute_matmul_phys(*dl_tr, *n1, R, T, D), R, D, kUnitS1FixedPointQ);
 
     auto wq_tr = quick_transpose_padded(wq, D, D, D);
-    auto wk_tr = quick_transpose_padded(wk, D, D, D);
-    auto wv_tr = quick_transpose_padded(wv, D, D, D);
     auto gn1_q = quick_rescale_quot(*compute_matmul_phys(*gq, *wq_tr, T, D, D), T, D, kUnitS1FixedPointQ);
+    wq_tr.reset();
+    auto wk_tr = quick_transpose_padded(wk, D, D, D);
     auto gn1_k = quick_rescale_quot(*compute_matmul_phys(*gk, *wk_tr, T, D, D), T, D, kUnitS1FixedPointQ);
+    wk_tr.reset();
+    auto wv_tr = quick_transpose_padded(wv, D, D, D);
     auto gn1_v = quick_rescale_quot(*compute_matmul_phys(*st.gv, *wv_tr, T, D, D), T, D, kUnitS1FixedPointQ);
+    wv_tr.reset();
     auto gn1_lora = quick_rescale_quot(*compute_matmul_phys(*dl, lora_a, T, R, D), T, D, kUnitS1FixedPointQ);
     auto gn1 = quick_add(*quick_add(*gn1_q, *gn1_k), *quick_add(*gn1_v, *gn1_lora));
     auto gx_norm = quick_rms_bwd(x, gamma1, *gn1, *inv1, T);
@@ -2600,30 +2607,33 @@ UnitLayerRunResult unit_run_single_layer_schedule(
     std::unique_ptr<FrTensor> wo = real_weights
         ? load_q16_weight(cfg.weight_dir, layer_prefix + "self_attn.o_proj.weight-int.bin", D, D, true)
         : make_const_tensor(D * D, 1);
-    std::unique_ptr<FrTensor> wup_log = real_weights
-        ? load_q16_weight(cfg.weight_dir, layer_prefix + "mlp.up_proj.weight-int.bin", FF, D, true)
-        : make_const_tensor(D * FF, 1);
-    std::unique_ptr<FrTensor> wgate_log = real_weights
-        ? load_q16_weight(cfg.weight_dir, layer_prefix + "mlp.gate_proj.weight-int.bin", FF, D, true)
-        : make_const_tensor(D * FF, 1);
-    std::unique_ptr<FrTensor> wdown_log = real_weights
-        ? load_q16_weight(cfg.weight_dir, layer_prefix + "mlp.down_proj.weight-int.bin", D, FF, true)
-        : make_const_tensor(FF * D, 1);
+    // Zero-pad W_UP/W_GATE/W_DOWN once (Premise P1), releasing each unpadded
+    // source immediately to minimize peak GPU VRAM during setup.
+    std::unique_ptr<FrTensor> wup_phys;
+    {
+        std::unique_ptr<FrTensor> wup_log = real_weights
+            ? load_q16_weight(cfg.weight_dir, layer_prefix + "mlp.up_proj.weight-int.bin", FF, D, true)
+            : make_const_tensor(D * FF, 1);
+        wup_phys.reset(new FrTensor(unit_pad_2d_zero_gpu(*wup_log, D, FF, D, 16384U)));
+    }
+    std::unique_ptr<FrTensor> wgate_phys;
+    {
+        std::unique_ptr<FrTensor> wgate_log = real_weights
+            ? load_q16_weight(cfg.weight_dir, layer_prefix + "mlp.gate_proj.weight-int.bin", FF, D, true)
+            : make_const_tensor(D * FF, 1);
+        wgate_phys.reset(new FrTensor(unit_pad_2d_zero_gpu(*wgate_log, D, FF, D, 16384U)));
+    }
+    std::unique_ptr<FrTensor> wdown_phys;
+    {
+        std::unique_ptr<FrTensor> wdown_log = real_weights
+            ? load_q16_weight(cfg.weight_dir, layer_prefix + "mlp.down_proj.weight-int.bin", D, FF, true)
+            : make_const_tensor(FF * D, 1);
+        wdown_phys.reset(new FrTensor(unit_pad_2d_zero_gpu(*wdown_log, FF, D, 16384U, D)));
+    }
     std::unique_ptr<FrTensor> lora_a = make_const_tensor(R * D, 1);
     std::unique_ptr<FrTensor> lora_b = make_const_tensor(D * R, 1);
     std::unique_ptr<FrTensor> x = make_const_tensor(T * D, static_cast<int>(kUnitS1FixedPointQ));
     std::unique_ptr<FrTensor> dy = make_const_tensor(T * D, static_cast<int>(kUnitS1FixedPointQ));
-
-    // Zero-pad W_UP/W_GATE/W_DOWN once (Premise P1).
-    std::unique_ptr<FrTensor> wup_phys(new FrTensor(
-        unit_pad_2d_zero_gpu(*wup_log, D, FF, D, 16384U)));
-    std::unique_ptr<FrTensor> wgate_phys(new FrTensor(
-        unit_pad_2d_zero_gpu(*wgate_log, D, FF, D, 16384U)));
-    std::unique_ptr<FrTensor> wdown_phys(new FrTensor(
-        unit_pad_2d_zero_gpu(*wdown_log, FF, D, 16384U, D)));
-    wup_log.reset();
-    wgate_log.reset();
-    wdown_log.reset();
 
     PrecomputedLayerState pre = precompute_single_layer(
         B, ctx, *gamma1, *gamma2, *wq, *wk, *wv, *wo,
