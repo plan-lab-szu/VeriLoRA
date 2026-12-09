@@ -1543,13 +1543,18 @@ std::size_t test_targeted_field_tampers_gpu(const UnitProverContext& ctx,
         test_opening_lr_a(ssha, base_decls, f, open_b_off, 1U, "0x07 open_b");
     }
 
-    // (7b) 0x07 REC_MATMUL n == 1 (64x64 @ PUB_ONES_S -> 1x64, d_k=6)
+    // (7b) 0x07 REC_MATMUL n == 1 (64x64 @ PUB_ONES_S -> 1x64, d_k=6;
+    //      C is 1x64 d_c=6 [1216B], A is 64x64 d_c=6 [1216B], B is public sentinel)
     {
         auto p = make_fresh_prover();
         std::vector<std::uint8_t> f;
         unit_prove_matmul_record_gpu(
             p, 0U, 64U, 64U, 1U, view_direct(18U), view_public(kPubOnesS), view_direct(19U), f);
         const std::size_t rounds_off = 12U + 12U + 3U * 48U;
+        const std::size_t fc_off = rounds_off + 6U * 96U;
+        const std::size_t open_c_off = fc_off + 32U;
+        const std::size_t open_a_off = open_c_off + (64U + 192U * 6U);
+        require_true(open_a_off + (64U + 192U * 6U) == f.size(), "0x07 n==1 exact offsets");
         {
             auto b = f;
             add_fr_at(b, rounds_off, fr_one());
@@ -1557,9 +1562,21 @@ std::size_t test_targeted_field_tampers_gpu(const UnitProverContext& ctx,
         }
         {
             auto b = f;
-            add_fr_at(b, b.size() - 32U, fr_one());
-            expect_ipa_reject_digest_consistent(ssha, base_decls, b, "0x07 n==1 forged a_final");
+            add_fr_at(b, fc_off, fr_one());
+            expect_frame_err(ssha, base_decls, b, "ERR_SUMCHECK_TERMINAL", "0x07 n==1 bad final_claim", true);
         }
+        {
+            auto b = f;
+            add_fr_at(b, open_c_off, fr_one());
+            expect_frame_err(ssha, base_decls, b, "ERR_SUMCHECK_ROUND", "0x07 n==1 bad open_c.claim", true);
+        }
+        {
+            auto b = f;
+            add_fr_at(b, open_a_off, fr_one());
+            expect_frame_err(ssha, base_decls, b, "ERR_SUMCHECK_TERMINAL", "0x07 n==1 bad open_a.claim", true);
+        }
+        test_opening_lr_a(ssha, base_decls, f, open_c_off, 6U, "0x07 n==1 open_c");
+        test_opening_lr_a(ssha, base_decls, f, open_a_off, 6U, "0x07 n==1 open_a");
     }
 
     // (8) 0x08 REC_LOOKUP_RANGE (query_D=4, table_N=2, low=0, inv_r=1, K=2)
