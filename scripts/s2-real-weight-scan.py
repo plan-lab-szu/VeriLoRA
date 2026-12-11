@@ -231,15 +231,18 @@ def op_rms_inv_sqrt_batch(x_td: torch.Tensor, tracker: dict, tag: str) -> torch.
             max_den = den
         if den < min_den:
             min_den = den
-        assert 0 < den < (1 << 64), f"RMSNorm den overflow at {tag} t={t}: {den}"
+        if not (0 < den < (1 << 64)):
+            raise OverflowError(f"RMSNorm den overflow at {tag} t={t}: {den}")
         inv_f = (Q_F * Q_F * math.sqrt(float(D_MODEL))) / math.sqrt(float(den))
         rinv = max(1, c_llround_scalar(inv_f))
         while rinv > 1 and ((2 * rinv - 1) ** 2) * den > PUB_RMS_TARGET:
             rinv -= 1
         while ((2 * rinv + 1) ** 2) * den < PUB_RMS_TARGET:
             rinv += 1
-        assert rinv < (1 << 32), f"RMSNorm uinv overflow at {tag} t={t}: {rinv}"
-        assert ((2 * rinv - 1) ** 2) * den <= PUB_RMS_TARGET <= ((2 * rinv + 1) ** 2) * den
+        if not (rinv < (1 << 32)):
+            raise OverflowError(f"RMSNorm uinv overflow at {tag} t={t}: {rinv}")
+        if not (((2 * rinv - 1) ** 2) * den <= PUB_RMS_TARGET <= ((2 * rinv + 1) ** 2) * den):
+            raise RuntimeError(f"RMSNorm bracket violated at {tag} t={t}")
         invs[t] = rinv
         if rinv > max_uinv:
             max_uinv = rinv
@@ -288,7 +291,8 @@ def op_exp_2seg_q16(neg_sh: torch.Tensor, tables: Dict[str, torch.Tensor], max_d
         "s2_16k_overflows": s2_16k_ovf,
         "count": int(neg_sh.numel()),
     }
-    assert mn >= 0 and mx < 4096 * max_d1, f"EXP 2seg out of domain: [{mn}, {mx}] vs {4096 * max_d1}"
+    if not (mn >= 0 and mx < 4096 * max_d1):
+        raise ValueError(f"EXP 2seg out of domain: [{mn}, {mx}] vs {4096 * max_d1}")
     d0 = neg_sh & 4095
     d1 = neg_sh >> 12
     e0 = tables["exp_lo_4096"][d0]
@@ -305,7 +309,8 @@ def op_log_den_unique_mid(den_vec: torch.Tensor, tables: Dict[str, torch.Tensor]
     max_ulp = 0.0
     max_e = 0
     for d in den_cpu:
-        assert Q <= d < (1 << 32), f"CE log den out of range: {d}"
+        if not (Q <= d < (1 << 32)):
+            raise ValueError(f"CE log den out of range: {d}")
         e = int(d).bit_length() - 17
         shift = e + 1
         m = int(d) >> shift
@@ -425,7 +430,8 @@ def run_q16_full_model(
             "s2_128_overflows": int(((gate < -8388608) | (gate >= 8388608)).sum().item()),
             "count": int(gate.numel()),
         })
-        assert -8388608 <= g_min and g_max < 8388608, f"SiLU overflow at L{l}: [{g_min}, {g_max}]"
+        if not (-8388608 <= g_min and g_max < 8388608):
+            raise ValueError(f"SiLU overflow at L{l}: [{g_min}, {g_max}]")
         u_silu = gate + 8388608
         sq = u_silu >> 9
         sr = u_silu & 511
@@ -696,10 +702,14 @@ def compare_runs(cand: dict, ref: dict) -> dict:
         "dA_median_rel_l2": float(np.median([x["rel_l2"] for x in da_m])),
         "dA_min_cos": min(x["cos"] for x in da_m),
         "dA_worst_layer": int(np.argmax([x["rel_l2"] for x in da_m])),
+        "dA_per_layer_rel_l2": [x["rel_l2"] for x in da_m],
+        "dA_per_layer_cos": [x["cos"] for x in da_m],
         "dB_worst_rel_l2": max(x["rel_l2"] for x in db_m),
         "dB_median_rel_l2": float(np.median([x["rel_l2"] for x in db_m])),
         "dB_min_cos": min(x["cos"] for x in db_m),
         "dB_worst_layer": int(np.argmax([x["rel_l2"] for x in db_m])),
+        "dB_per_layer_rel_l2": [x["rel_l2"] for x in db_m],
+        "dB_per_layer_cos": [x["cos"] for x in db_m],
     }
 
 
@@ -730,9 +740,10 @@ def main():
         for chunk in iter(lambda: f_ck.read(1 << 20), b""):
             h_ckpt.update(chunk)
     actual_sha = h_ckpt.hexdigest()
-    assert actual_sha == EXPECTED_CKPT_SHA256, (
-        f"Checkpoint SHA-256 mismatch: expected {EXPECTED_CKPT_SHA256}, got {actual_sha}"
-    )
+    if actual_sha != EXPECTED_CKPT_SHA256:
+        raise RuntimeError(
+            f"Checkpoint SHA-256 mismatch: expected {EXPECTED_CKPT_SHA256}, got {actual_sha}"
+        )
     state = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     print(f"Verified SHA-256 and loaded checkpoint ({len(state)} tensors) in {time.time() - t0:.2f}s")
 
@@ -829,6 +840,7 @@ def main():
         cmp_q = s_rep["q16_vs_fp64_quantized_weights"]
         cmp_o = s_rep["q16_vs_fp64_original_weights"]
         cmp_20 = s_rep["q20p_vs_fp64_quantized_weights"]
+        cmp_20_o = s_rep["q20p_vs_fp64_original_weights"]
         cmp_bf = s_rep["bf16_vs_fp64_original_weights"]
         print(
             f"S={S} ({s_rep['elapsed_s']:.1f}s) | "
@@ -851,6 +863,10 @@ def main():
         print(
             f"  Q20P vs FP64(q-w):  loss_abs={cmp_20['loss_abs_err']:.2e} H[24]_rel={cmp_20['H']['H[24]']['rel_l2']:.2e} "
             f"worst_dA={cmp_20['dA_worst_rel_l2']:.2e}(cos={cmp_20['dA_min_cos']:.6f}) worst_dB={cmp_20['dB_worst_rel_l2']:.2e}(cos={cmp_20['dB_min_cos']:.6f})"
+        )
+        print(
+            f"  Q20P vs FP64(orig): loss_abs={cmp_20_o['loss_abs_err']:.2e} H[24]_rel={cmp_20_o['H']['H[24]']['rel_l2']:.2e} "
+            f"worst_dA={cmp_20_o['dA_worst_rel_l2']:.2e}(cos={cmp_20_o['dA_min_cos']:.6f}) worst_dB={cmp_20_o['dB_worst_rel_l2']:.2e}(cos={cmp_20_o['dB_min_cos']:.6f})"
         )
         print(
             f"  BF16 vs FP64(orig): loss_abs={cmp_bf['loss_abs_err']:.2e} H[24]_rel={cmp_bf['H']['H[24]']['rel_l2']:.2e} "
