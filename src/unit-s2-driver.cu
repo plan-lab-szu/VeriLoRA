@@ -4016,6 +4016,17 @@ UnitS2RunResult unit_run_s2_multilayer_proof(const UnitProverContext& ctx,
     // =========================================================================
     // PASS 2: Streaming Stage-by-Stage Proof Emission (VLUPRF\x01\x01)
     // =========================================================================
+    {
+        struct stat sa{};
+        struct stat sb{};
+        if (::stat(run_cfg.statement_path.c_str(), &sa) == 0 &&
+            ::stat(run_cfg.proof_path.c_str(), &sb) == 0 &&
+            sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino) {
+            throw UnitProofError(
+                "ERR_IO",
+                "refusing to overwrite statement file with --proof: " + run_cfg.proof_path);
+        }
+    }
     std::ofstream pf(run_cfg.proof_path, std::ios::binary | std::ios::trunc);
     if (!pf) {
         throw UnitProofError("ERR_IO", "failed to open v1.1 proof output: " + run_cfg.proof_path);

@@ -54,35 +54,6 @@ bool parse_u32_strict(const std::string& s, std::uint32_t& out) {
     return true;
 }
 
-std::string lexically_normalize_abs(const std::string& abs_path) {
-    std::vector<std::string> parts;
-    std::size_t i = 0U;
-    const std::size_t n = abs_path.size();
-    while (i < n) {
-        while (i < n && abs_path[i] == '/') ++i;
-        std::size_t j = i;
-        while (j < n && abs_path[j] != '/') ++j;
-        if (j > i) {
-            const std::string comp = abs_path.substr(i, j - i);
-            if (comp == ".") {
-                // skip
-            } else if (comp == "..") {
-                if (!parts.empty()) parts.pop_back();
-            } else {
-                parts.push_back(comp);
-            }
-        }
-        i = j;
-    }
-    if (parts.empty()) return "/";
-    std::string out;
-    for (const std::string& comp : parts) {
-        out.push_back('/');
-        out += comp;
-    }
-    return out;
-}
-
 std::string canonicalize_output_path(const std::string& path, int depth = 0) {
     if (path.empty() || depth > 16) return path;
     char resolved[PATH_MAX];
@@ -90,56 +61,68 @@ std::string canonicalize_output_path(const std::string& path, int depth = 0) {
         return std::string(resolved);
     }
 
-    // Handle dangling symlinks (lstat succeeds on link, realpath fails on target).
-    struct stat lst{};
-    if (::lstat(path.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) {
-        char link_buf[PATH_MAX];
-        const ssize_t n = ::readlink(path.c_str(), link_buf, sizeof(link_buf) - 1U);
-        if (n > 0) {
-            link_buf[n] = '\0';
-            std::string target(link_buf);
-            if (!target.empty() && target[0] != '/') {
-                const std::size_t slash = path.find_last_of('/');
-                const std::string parent =
-                    (slash == std::string::npos) ? "." : (slash == 0U ? "/" : path.substr(0U, slash));
-                target = parent + "/" + target;
-            }
-            return canonicalize_output_path(target, depth + 1);
-        }
-    }
-
-    // Make relative paths absolute against cwd, then lexically normalize `.`,
-    // `..`, and duplicate `/` before walking up to the deepest existing ancestor
-    // so non-existent multi-level parent paths (e.g. work/oracle/p vs work/./oracle/p)
-    // always canonicalize identically.
-    std::string abs_path = path;
-    if (abs_path[0] != '/') {
+    // Component-by-component POSIX resolution from left to right:
+    // resolves every existing symlink BEFORE any following `..` is applied,
+    // and resolves dangling symlinks recursively, while lexically normalizing
+    // `.`, `..`, and duplicate `/` in any non-existent trailing suffix.
+    std::string cur;
+    if (path[0] == '/') {
+        cur = "/";
+    } else {
         char cwd_buf[PATH_MAX];
         if (::getcwd(cwd_buf, sizeof(cwd_buf)) != nullptr) {
-            abs_path = std::string(cwd_buf) + "/" + abs_path;
-        }
-    }
-    const std::string norm = lexically_normalize_abs(abs_path);
-
-    // Walk up ancestors until realpath() succeeds on the deepest existing prefix.
-    std::vector<std::string> suffix;
-    std::string prefix = norm;
-    for (;;) {
-        if (::realpath(prefix.c_str(), resolved) != nullptr) {
-            std::string out(resolved);
-            for (std::size_t k = suffix.size(); k > 0U; --k) {
-                if (out != "/") out.push_back('/');
-                out += suffix[k - 1U];
+            if (::realpath(cwd_buf, resolved) != nullptr) {
+                cur = std::string(resolved);
+            } else {
+                cur = std::string(cwd_buf);
             }
-            return lexically_normalize_abs(out);
+        } else {
+            cur = "/";
         }
-        if (prefix == "/" || prefix.empty()) break;
-        const std::size_t slash = prefix.find_last_of('/');
-        if (slash == std::string::npos) break;
-        suffix.push_back(prefix.substr(slash + 1U));
-        prefix = (slash == 0U) ? "/" : prefix.substr(0U, slash);
     }
-    return norm;
+
+    std::size_t i = 0U;
+    const std::size_t n = path.size();
+    while (i < n) {
+        while (i < n && path[i] == '/') ++i;
+        std::size_t j = i;
+        while (j < n && path[j] != '/') ++j;
+        if (j == i) break;
+        const std::string comp = path.substr(i, j - i);
+        i = j;
+
+        if (comp == ".") {
+            continue;
+        }
+        if (comp == "..") {
+            if (cur != "/") {
+                const std::size_t slash = cur.find_last_of('/');
+                cur = (slash == std::string::npos || slash == 0U) ? "/" : cur.substr(0U, slash);
+            }
+            continue;
+        }
+        const std::string cand = (cur == "/") ? ("/" + comp) : (cur + "/" + comp);
+        if (::realpath(cand.c_str(), resolved) != nullptr) {
+            cur = std::string(resolved);
+            continue;
+        }
+        struct stat lst{};
+        if (::lstat(cand.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) {
+            char link_buf[PATH_MAX];
+            const ssize_t ln = ::readlink(cand.c_str(), link_buf, sizeof(link_buf) - 1U);
+            if (ln > 0) {
+                link_buf[ln] = '\0';
+                std::string target(link_buf);
+                if (target.empty() || target[0] != '/') {
+                    target = (cur == "/") ? ("/" + target) : (cur + "/" + target);
+                }
+                cur = canonicalize_output_path(target, depth + 1);
+                continue;
+            }
+        }
+        cur = cand;
+    }
+    return cur;
 }
 
 bool paths_refer_to_same_target(const std::string& a, const std::string& b) {

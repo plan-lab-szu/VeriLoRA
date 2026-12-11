@@ -663,6 +663,11 @@ def run_case(prover: str, verifier: str, name: str, cfg: dict, token_ids: List[i
             # Verify CLI output-path aliasing rejections (zero GPU work; fails before init),
             # including non-existent multi-level parent directory spellings (`./` and `..`).
             ne_dir = tmp / "not_yet_created" / "oracle"
+            sym_real = tmp / "sym_target_root" / "deep"
+            sym_real.mkdir(parents=True, exist_ok=True)
+            sym_link = tmp / "link_to_deep"
+            if not sym_link.exists() and not sym_link.is_symlink():
+                sym_link.symlink_to(sym_real)
             for alias_name, stmt_arg, proof_arg, extra in [
                 ("timing_aliases_stmt", str(stmt1), str(proof1), ["--timing-json", str(stmt1)]),
                 ("timing_aliases_proof", str(stmt1), str(proof1), ["--timing-json", str(proof1)]),
@@ -672,6 +677,14 @@ def run_case(prover: str, verifier: str, name: str, cfg: dict, token_ids: List[i
                 ("nonexistent_dotdot_alias",
                  str(ne_dir / "stmt.vlustm"), str(proof1),
                  ["--timing-json", f"{tmp}/not_yet_created/sub/../oracle/stmt.vlustm"]),
+                ("symlink_then_dotdot_stmt_proof",
+                 str(tmp / "sym_target_root" / "oracle_new" / "shared.bin"),
+                 f"{sym_link}/../oracle_new/shared.bin",
+                 []),
+                ("symlink_then_dotdot_timing",
+                 str(stmt1),
+                 str(tmp / "sym_target_root" / "oracle_new" / "p.vluprf"),
+                 ["--timing-json", f"{sym_link}/../oracle_new/p.vluprf"]),
                 ("oracle_collides_timing",
                  str(stmt1), str(proof1),
                  ["--dump-oracle-dir", str(tmp / "oc"),
