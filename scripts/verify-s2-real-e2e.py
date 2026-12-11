@@ -585,8 +585,8 @@ def main():
                     )
                 p2_dev_idx = allowed_gpus.index(args.parallel_gpu1)
                 if p2_dev_idx == oracle_dev_idx or (
-                    torch.cuda.get_device_properties(p2_dev_idx).uuid
-                    == torch.cuda.get_device_properties(oracle_dev_idx).uuid
+                    str(torch.cuda.get_device_properties(p2_dev_idx).uuid)
+                    == str(torch.cuda.get_device_properties(oracle_dev_idx).uuid)
                 ):
                     raise ValueError(
                         f"--parallel-gpu1 ({args.parallel_gpu1}) resolves to the same physical GPU as --gpu ({args.gpu})"
@@ -602,8 +602,8 @@ def main():
                     )
                 p2_dev_idx = int(args.parallel_gpu1)
                 if p2_dev_idx == oracle_dev_idx or (
-                    torch.cuda.get_device_properties(p2_dev_idx).uuid
-                    == torch.cuda.get_device_properties(oracle_dev_idx).uuid
+                    str(torch.cuda.get_device_properties(p2_dev_idx).uuid)
+                    == str(torch.cuda.get_device_properties(oracle_dev_idx).uuid)
                 ):
                     raise ValueError(
                         f"--parallel-gpu1 ({args.parallel_gpu1}) resolves to the same physical GPU as --gpu ({args.gpu})"
@@ -613,7 +613,21 @@ def main():
         primary_cvd = parent_cvd
         oracle_dev_idx = 0
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
+    # Create --out-dir exclusively so no file written by this script (tokens.txt,
+    # targets.txt, proofs, oracle dumps, or s2_gate_report.json) can ever alias or
+    # overwrite pre-existing read-only inputs in --model-dir or --weight-dir.
+    out_resolved = args.out_dir.resolve()
+    model_resolved = args.model_dir.resolve()
+    weight_resolved = args.weight_dir.resolve()
+    for label, ro_dir in (("--model-dir", model_resolved), ("--weight-dir", weight_resolved)):
+        if os.path.commonpath([str(out_resolved), str(ro_dir)]) == str(ro_dir):
+            raise ValueError(f"--out-dir ({args.out_dir}) must not be inside read-only {label} ({ro_dir})")
+    if args.out_dir.exists() or args.out_dir.is_symlink():
+        raise FileExistsError(
+            f"--out-dir ({args.out_dir}) already exists; pass a fresh non-existent directory path"
+        )
+    args.out_dir.parent.mkdir(parents=True, exist_ok=True)
+    os.mkdir(args.out_dir, 0o755)
 
     # Cryptographically bind weight_dir Q16 binaries directly to the SHA-256-verified checkpoint!
     print("Verifying checkpoint SHA-256 and byte-for-byte Q16 weight parity...", flush=True)
@@ -698,7 +712,7 @@ def main():
         if p2.returncode != 0 or "UNIT_PROVE_V11_ACCEPT" not in out2:
             raise RuntimeError(f"Run 2 failed rc={p2.returncode}\nSTDOUT:\n{out2}\nSTDERR:\n{err2}")
         print(out2.strip(), flush=True)
-    except Exception:
+    except BaseException:
         for proc in (p1, p2):
             if proc is not None and proc.poll() is None:
                 proc.terminate()
