@@ -168,8 +168,7 @@ UnitRecordVerifierSession::UnitRecordVerifierSession(
     std::uint32_t layer_start,
     const std::vector<UnitG1Affine>& G_col,
     const UnitG1Affine& U_ipa,
-    bool batch_ipa,
-    bool initial_decls_prevalidated)
+    bool batch_ipa)
     : statement_sha256_(statement_sha256),
       batch_size_(batch_size),
       layer_start_(layer_start),
@@ -177,6 +176,31 @@ UnitRecordVerifierSession::UnitRecordVerifierSession(
       G_col_(G_col),
       U_ipa_(U_ipa),
       batch_ipa_(batch_ipa) {
+    init_session(initial_decls, false);
+}
+
+UnitRecordVerifierSession::UnitRecordVerifierSession(
+    PrevalidatedStatementTag,
+    const std::array<std::uint8_t, 32>& statement_sha256,
+    const std::vector<UnitTensorDecl>& initial_decls,
+    std::uint32_t batch_size,
+    std::uint32_t layer_start,
+    const std::vector<UnitG1Affine>& G_col,
+    const UnitG1Affine& U_ipa,
+    bool batch_ipa)
+    : statement_sha256_(statement_sha256),
+      batch_size_(batch_size),
+      layer_start_(layer_start),
+      tables_(UnitPublicTables::get()),
+      G_col_(G_col),
+      U_ipa_(U_ipa),
+      batch_ipa_(batch_ipa) {
+    init_session(initial_decls, true);
+}
+
+void UnitRecordVerifierSession::init_session(
+    const std::vector<UnitTensorDecl>& initial_decls,
+    bool initial_decls_prevalidated) {
     g1_validate_or_throw(U_ipa_);
     if (U_ipa_.infinity) {
         throw UnitProofError("ERR_POINT_NOT_IN_SUBGROUP", "U_ipa cannot be infinity");
@@ -216,9 +240,9 @@ void UnitRecordVerifierSession::verify_ipa_registered(
         // `proof` was deserialized directly via `read_ipa_proof` ->
         // `unit_ipa_deserialize` -> `g1_from_bytes_aff96`, which strictly
         // validated every L/R point on curve and in the prime-order subgroup.
-        ipa_batch_.enqueue(fs_, prefix, view48.data(), view48.size(),
-                           false, tid, decl.row_commitments, p_col, p_row,
-                           proof, true);
+        ipa_batch_.enqueue_prevalidated(fs_, prefix, view48.data(), view48.size(),
+                                        false, tid, decl.row_commitments,
+                                        p_col, p_row, proof);
     } else {
         unit_ipa_verify(fs_, prefix, view48.data(), view48.size(),
                         decl.row_commitments, p_col, p_row, proof, G_col_, U_ipa_);
@@ -239,8 +263,9 @@ void UnitRecordVerifierSession::verify_ipa_inline(
     if (batch_ipa_) {
         // `proof` was deserialized directly via `read_ipa_proof` ->
         // `unit_ipa_deserialize` -> `g1_from_bytes_aff96`.
-        ipa_batch_.enqueue(fs_, prefix, tag_bytes, tag_len,
-                           true, inline_id, rows, p_col, p_row, proof, true);
+        ipa_batch_.enqueue_prevalidated(fs_, prefix, tag_bytes, tag_len,
+                                        true, inline_id, rows,
+                                        p_col, p_row, proof);
     } else {
         unit_ipa_verify(fs_, prefix, tag_bytes, tag_len,
                         rows, p_col, p_row, proof, G_col_, U_ipa_);
@@ -1549,22 +1574,22 @@ void UnitRecordVerifierSession::finalize_and_check(
     }
     if (batch_ipa_) {
         // Every point in registered_rows_ and inline_rows_ was already validated
-        // during UnitStatement/UnitTensorDecl/read_g1_batch deserialization.
-        ipa_batch_.verify_all(statement_sha256_, proof_sha256,
-                              expected_transcript_digest,
-                              registered_rows_, inline_rows_, G_col_, U_ipa_, true);
+        // during UnitStatement/UnitTensorDecl/read_g1_batch deserialization or
+        // in the public UnitRecordVerifierSession constructor.
+        ipa_batch_.verify_all_prevalidated(statement_sha256_, proof_sha256,
+                                           expected_transcript_digest,
+                                           registered_rows_, inline_rows_,
+                                           G_col_, U_ipa_);
     }
 }
 
-namespace {
-
-UnitVerifyResult verify_unit_proof_bytes_impl(
+UnitVerifyResult UnitRecordVerifierSession::verify_unit_proof_bytes_internal(
     const std::vector<std::uint8_t>& statement_bytes,
     const std::vector<std::uint8_t>& proof_bytes,
     const std::vector<UnitG1Affine>* G_col_opt,
     const UnitG1Affine* U_ipa_opt,
     bool batch_ipa,
-    Clock::time_point t0) {
+    std::int64_t t0_ns) {
     const UnitStatement stmt =
         UnitStatement::deserialize(statement_bytes.data(), statement_bytes.size());
     const std::array<std::uint8_t, 32> stmt_sha =
@@ -1626,8 +1651,9 @@ UnitVerifyResult verify_unit_proof_bytes_impl(
 
     // `stmt.boundaries` points were strictly validated during `UnitStatement::deserialize`.
     UnitRecordVerifierSession session(
+        PrevalidatedStatementTag{},
         stmt_sha, stmt.boundaries, stmt.batch_size, stmt.layer_start,
-        *G_col_use, *U_ipa_use, batch_ipa, true);
+        *G_col_use, *U_ipa_use, batch_ipa);
     UnitByteReader body_reader(
         proof_bytes.data() + body_start,
         static_cast<std::size_t>(hdr.body_byte_length));
@@ -1651,11 +1677,12 @@ UnitVerifyResult verify_unit_proof_bytes_impl(
     res.record_count = hdr.record_count;
     res.ipa_opening_count = session.ipa_opening_count();
     res.transcript_digest_hex = session.transcript().digest_hex();
-    res.verify_s = std::chrono::duration<double>(Clock::now() - t0).count();
+    const std::int64_t t1_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            Clock::now().time_since_epoch()).count();
+    res.verify_s = static_cast<double>(t1_ns - t0_ns) * 1e-9;
     return res;
 }
-
-}  // namespace
 
 UnitVerifyResult unit_verify_unit_proof_bytes(
     const std::vector<std::uint8_t>& statement_bytes,
@@ -1663,8 +1690,11 @@ UnitVerifyResult unit_verify_unit_proof_bytes(
     const std::vector<UnitG1Affine>& G_col,
     const UnitG1Affine& U_ipa,
     bool batch_ipa) {
-    return verify_unit_proof_bytes_impl(
-        statement_bytes, proof_bytes, &G_col, &U_ipa, batch_ipa, Clock::now());
+    const std::int64_t t0_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            Clock::now().time_since_epoch()).count();
+    return UnitRecordVerifierSession::verify_unit_proof_bytes_internal(
+        statement_bytes, proof_bytes, &G_col, &U_ipa, batch_ipa, t0_ns);
 }
 
 UnitVerifyResult unit_verify_unit_proof_files(
@@ -1673,30 +1703,37 @@ UnitVerifyResult unit_verify_unit_proof_files(
     const std::vector<UnitG1Affine>& G_col,
     const UnitG1Affine& U_ipa,
     bool batch_ipa) {
-    const auto t0 = Clock::now();
+    const std::int64_t t0_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            Clock::now().time_since_epoch()).count();
     const std::vector<std::uint8_t> stmt_bytes = unit_read_file_bytes(statement_path);
     const std::vector<std::uint8_t> proof_bytes = unit_read_file_bytes(proof_path);
-    return verify_unit_proof_bytes_impl(
-        stmt_bytes, proof_bytes, &G_col, &U_ipa, batch_ipa, t0);
+    return UnitRecordVerifierSession::verify_unit_proof_bytes_internal(
+        stmt_bytes, proof_bytes, &G_col, &U_ipa, batch_ipa, t0_ns);
 }
 
 UnitVerifyResult unit_verify_unit_proof_bytes_auto_suite(
     const std::vector<std::uint8_t>& statement_bytes,
     const std::vector<std::uint8_t>& proof_bytes,
     bool batch_ipa) {
-    return verify_unit_proof_bytes_impl(
-        statement_bytes, proof_bytes, nullptr, nullptr, batch_ipa, Clock::now());
+    const std::int64_t t0_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            Clock::now().time_since_epoch()).count();
+    return UnitRecordVerifierSession::verify_unit_proof_bytes_internal(
+        statement_bytes, proof_bytes, nullptr, nullptr, batch_ipa, t0_ns);
 }
 
 UnitVerifyResult unit_verify_unit_proof_files_auto_suite(
     const std::string& statement_path,
     const std::string& proof_path,
     bool batch_ipa) {
-    const auto t0 = Clock::now();
+    const std::int64_t t0_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            Clock::now().time_since_epoch()).count();
     const std::vector<std::uint8_t> stmt_bytes = unit_read_file_bytes(statement_path);
     const std::vector<std::uint8_t> proof_bytes = unit_read_file_bytes(proof_path);
-    return verify_unit_proof_bytes_impl(
-        stmt_bytes, proof_bytes, nullptr, nullptr, batch_ipa, t0);
+    return UnitRecordVerifierSession::verify_unit_proof_bytes_internal(
+        stmt_bytes, proof_bytes, nullptr, nullptr, batch_ipa, t0_ns);
 }
 
 }  // namespace verilora_unit

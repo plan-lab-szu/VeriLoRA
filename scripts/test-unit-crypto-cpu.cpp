@@ -957,8 +957,8 @@ void test_ipa_layouts_and_exhaustive_tamper() {
         require_reject_code([&]() { run_verify(badC, p_col, p_row, proof); },
                             "ERR_POINT_NOT_IN_SUBGROUP", "order-3 in C_rows[0]");
 
-        // Default UnitIpaBatchVerifier::enqueue (proof_points_prevalidated=false)
-        // MUST reject order-3 points in L[0] and R[0] eagerly on enqueue().
+        // Public UnitIpaBatchVerifier::enqueue ALWAYS validates L/R points eagerly
+        // and MUST reject order-3 points in L[0] and R[0].
         UnitIpaBatchVerifier bv;
         UnitTranscript tv_b = padded_base_fs;
         require_reject_code(
@@ -967,7 +967,7 @@ void test_ipa_layouts_and_exhaustive_tamper() {
                            reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size(),
                            false, 0, C_4x16, p_col, p_row, bad);
             },
-            "ERR_POINT_NOT_IN_SUBGROUP", "batch enqueue default rejects order-3 L[0]");
+            "ERR_POINT_NOT_IN_SUBGROUP", "batch enqueue rejects order-3 L[0]");
         UnitIpaProof badR = proof;
         badR.R[0] = order3;
         UnitTranscript tv_r = padded_base_fs;
@@ -977,7 +977,24 @@ void test_ipa_layouts_and_exhaustive_tamper() {
                            reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size(),
                            false, 0, C_4x16, p_col, p_row, badR);
             },
-            "ERR_POINT_NOT_IN_SUBGROUP", "batch enqueue default rejects order-3 R[0]");
+            "ERR_POINT_NOT_IN_SUBGROUP", "batch enqueue rejects order-3 R[0]");
+
+        // Public UnitIpaBatchVerifier::verify_all ALWAYS validates commitment rows
+        // and MUST reject an order-3 commitment row before entering the MSM.
+        UnitIpaBatchVerifier bv_ok;
+        UnitTranscript tv_ok = padded_base_fs;
+        bv_ok.enqueue(tv_ok, "ipa",
+                      reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size(),
+                      false, 0, C_4x16, p_col, p_row, proof);
+        const std::array<std::uint8_t, 32> zero32{};
+        const std::vector<std::vector<UnitG1Affine>> bad_reg = {badC};
+        const std::vector<std::vector<UnitG1Affine>> empty_inline;
+        require_reject_code(
+            [&]() {
+                bv_ok.verify_all(zero32, zero32, tv_ok.state(),
+                                 bad_reg, empty_inline, G, U);
+            },
+            "ERR_POINT_NOT_IN_SUBGROUP", "batch verify_all rejects order-3 C_rows[0]");
     }
 
     // Verify optimized unit_mle_weights matches naive product across d = 0, 1, 2, 5, 8.

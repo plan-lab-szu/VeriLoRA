@@ -497,12 +497,37 @@ void UnitIpaBatchVerifier::enqueue(UnitTranscript& fs,
                                    const std::vector<UnitG1Affine>& C_rows,
                                    const std::vector<UnitFr>& p_col,
                                    const std::vector<UnitFr>& p_row,
-                                   const UnitIpaProof& proof,
-                                   bool proof_points_prevalidated) {
-    // Points in C_rows are validated on wire deserialization (or checked in
-    // verify_all when trust_prevalidated_commits == false); proof.L/R are
-    // validated here unless the caller already validated them via
-    // unit_ipa_deserialize().
+                                   const UnitIpaProof& proof) {
+    enqueue_impl(fs, prefix, target_bytes, target_len, is_inline, commit_id,
+                 C_rows, p_col, p_row, proof, false);
+}
+
+void UnitIpaBatchVerifier::enqueue_prevalidated(
+    UnitTranscript& fs,
+    const std::string& prefix,
+    const std::uint8_t* target_bytes,
+    std::size_t target_len,
+    bool is_inline,
+    std::uint32_t commit_id,
+    const std::vector<UnitG1Affine>& C_rows,
+    const std::vector<UnitFr>& p_col,
+    const std::vector<UnitFr>& p_row,
+    const UnitIpaProof& proof) {
+    enqueue_impl(fs, prefix, target_bytes, target_len, is_inline, commit_id,
+                 C_rows, p_col, p_row, proof, true);
+}
+
+void UnitIpaBatchVerifier::enqueue_impl(UnitTranscript& fs,
+                                        const std::string& prefix,
+                                        const std::uint8_t* target_bytes,
+                                        std::size_t target_len,
+                                        bool is_inline,
+                                        std::uint32_t commit_id,
+                                        const std::vector<UnitG1Affine>& C_rows,
+                                        const std::vector<UnitFr>& p_col,
+                                        const std::vector<UnitFr>& p_row,
+                                        const UnitIpaProof& proof,
+                                        bool proof_points_prevalidated) {
     IpaReplayResult replay = validate_and_replay_ipa(
         fs, prefix, target_bytes, target_len, C_rows, p_col, p_row, proof,
         false, !proof_points_prevalidated);
@@ -522,6 +547,30 @@ void UnitIpaBatchVerifier::enqueue(UnitTranscript& fs,
 }
 
 void UnitIpaBatchVerifier::verify_all(
+    const std::array<std::uint8_t, 32>& statement_sha256,
+    const std::array<std::uint8_t, 32>& proof_sha256,
+    const std::array<std::uint8_t, 32>& final_transcript_digest,
+    const std::vector<std::vector<UnitG1Affine>>& registered_rows,
+    const std::vector<std::vector<UnitG1Affine>>& inline_rows,
+    const std::vector<UnitG1Affine>& G_col,
+    const UnitG1Affine& U_ipa) const {
+    verify_all_impl(statement_sha256, proof_sha256, final_transcript_digest,
+                    registered_rows, inline_rows, G_col, U_ipa, false);
+}
+
+void UnitIpaBatchVerifier::verify_all_prevalidated(
+    const std::array<std::uint8_t, 32>& statement_sha256,
+    const std::array<std::uint8_t, 32>& proof_sha256,
+    const std::array<std::uint8_t, 32>& final_transcript_digest,
+    const std::vector<std::vector<UnitG1Affine>>& registered_rows,
+    const std::vector<std::vector<UnitG1Affine>>& inline_rows,
+    const std::vector<UnitG1Affine>& G_col,
+    const UnitG1Affine& U_ipa) const {
+    verify_all_impl(statement_sha256, proof_sha256, final_transcript_digest,
+                    registered_rows, inline_rows, G_col, U_ipa, true);
+}
+
+void UnitIpaBatchVerifier::verify_all_impl(
     const std::array<std::uint8_t, 32>& statement_sha256,
     const std::array<std::uint8_t, 32>& proof_sha256,
     const std::array<std::uint8_t, 32>& final_transcript_digest,

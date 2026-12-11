@@ -969,10 +969,12 @@ DEVICE blstrs__fp__Fp blstrs__fp__Fp_mul_default(blstrs__fp__Fp a, blstrs__fp__F
 // `G1Affine_add_mixed`, and `G1Affine_double` do not inline 16 copies of the
 // 384-bit Montgomery multiplier (which previously inflated `G1Affine_add` to
 // ~31k SASS instructions / ~497 KB and thrashed SM instruction caches on sm_80).
-// On sm_120+ (`__CUDA_ARCH__ >= 1000`), continue using portable CIOS
-// (`blstrs__fp__Fp_mul_default`) because the NVIDIA inline-PTX carry-chain
-// path hit a CUDA 13 sm_120 PTXAS lowering fault under memcheck; on pre-sm_100
-// targets (e.g. sm_80), use `blstrs__fp__Fp_mul_nvidia` (512 SASS insns).
+// Dispatch follows the NVCC compile target (`ARCH` in Makefile):
+// - On `__CUDA_ARCH__ >= 1000` (native sm_100+ / sm_120+ builds), use portable
+//   CIOS (`blstrs__fp__Fp_mul_default`) because the NVIDIA inline-PTX carry-chain
+//   path hit a CUDA 13 sm_120 PTXAS lowering fault under memcheck.
+// - On pre-sm_100 compile targets (`__CUDA_ARCH__ < 1000`, e.g. sm_80), use
+//   `blstrs__fp__Fp_mul_nvidia` (512 SASS insns).
 // Both paths compute the exact same Montgomery product `(a * b * R^{-1}) mod p`
 // without changing any field or curve constants.
 #ifdef BLS12_381_CUH_CUDA

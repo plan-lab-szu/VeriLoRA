@@ -60,6 +60,14 @@ class ReusableDeviceBuf {
         }
     }
 
+    // Drop cached pointer without calling cudaFree (used ONLY when
+    // cudaPointerGetAttributes reports the pointer is no longer valid in the
+    // active CUDA context, e.g. after cudaDeviceReset()).
+    void detach_noexcept() noexcept {
+        ptr_ = nullptr;
+        cap_ = 0;
+    }
+
     T* get() const noexcept { return ptr_; }
 
  private:
@@ -87,10 +95,16 @@ struct IpaRoundGpuOut {
     Fr_t c_lr[2];
 };
 
+struct IpaClaimGpuOut {
+    Fr_t claim;
+    int noncanonical;
+};
+
 struct IpaWorkspace {
     std::mutex mu;
     int device = -1;
 
+    ReusableDeviceBuf<int> d_ctx_probe;
     ReusableDeviceBuf<Fr_t> d_w_row;
     ReusableDeviceBuf<Fr_t> d_a[2];
     ReusableDeviceBuf<Fr_t> d_b[2];
@@ -99,7 +113,7 @@ struct IpaWorkspace {
     ReusableDeviceBuf<Fr_t> d_sc_r;
     ReusableDeviceBuf<G1Jacobian_t> d_grp_win;
     ReusableDeviceBuf<IpaRoundGpuOut> d_round_out;
-    ReusableDeviceBuf<Fr_t> d_claim_out;
+    ReusableDeviceBuf<IpaClaimGpuOut> d_claim_out;
     ReusableDeviceBuf<Fr_t> d_partial_fr_l;
     ReusableDeviceBuf<Fr_t> d_partial_fr_r;
 
@@ -111,11 +125,25 @@ struct IpaWorkspace {
         check_ipa_cuda(cudaGetDevice(&cur), "workspace cudaGetDevice");
         if (device != cur) {
             release_all_noexcept();
+            (void)cudaGetLastError();
             device = cur;
+        } else if (d_ctx_probe.get() != nullptr) {
+            cudaPointerAttributes attr{};
+            const cudaError_t pst =
+                cudaPointerGetAttributes(&attr, d_ctx_probe.get());
+            if (pst != cudaSuccess || attr.type != cudaMemoryTypeDevice) {
+                (void)cudaGetLastError();
+                detach_all_noexcept();
+            } else if (attr.device != cur) {
+                release_all_noexcept();
+                (void)cudaGetLastError();
+            }
         }
+        d_ctx_probe.ensure(1U, "workspace d_ctx_probe cudaMalloc");
     }
 
     void release_all_noexcept() noexcept {
+        d_ctx_probe.release_noexcept();
         d_w_row.release_noexcept();
         d_a[0].release_noexcept();
         d_a[1].release_noexcept();
@@ -133,11 +161,43 @@ struct IpaWorkspace {
         d_commit_partial.release_noexcept();
         d_commit_rows.release_noexcept();
     }
+
+    void detach_all_noexcept() noexcept {
+        d_ctx_probe.detach_noexcept();
+        d_w_row.detach_noexcept();
+        d_a[0].detach_noexcept();
+        d_a[1].detach_noexcept();
+        d_b[0].detach_noexcept();
+        d_b[1].detach_noexcept();
+        d_s[0].detach_noexcept();
+        d_s[1].detach_noexcept();
+        d_sc_l.detach_noexcept();
+        d_sc_r.detach_noexcept();
+        d_grp_win.detach_noexcept();
+        d_round_out.detach_noexcept();
+        d_claim_out.detach_noexcept();
+        d_partial_fr_l.detach_noexcept();
+        d_partial_fr_r.detach_noexcept();
+        d_commit_partial.detach_noexcept();
+        d_commit_rows.detach_noexcept();
+    }
 };
 
 IpaWorkspace& get_ipa_workspace() {
     static IpaWorkspace ws;
     return ws;
+}
+
+__device__ inline bool dev_fr_is_canonical(const Fr_t& s) {
+    const uint kR[8] = {
+        0x00000001U, 0xffffffffU, 0xfffe5bfeU, 0x53bda402U,
+        0x09a1d805U, 0x3339d808U, 0x299d7d48U, 0x73eda753U
+    };
+    for (int limb = 7; limb >= 0; --limb) {
+        if (s.val[limb] < kR[limb]) return true;
+        if (s.val[limb] > kR[limb]) return false;
+    }
+    return false;
 }
 
 __device__ inline Fr_t dev_fr_mul_std(Fr_t a, Fr_t b) {
@@ -146,7 +206,8 @@ __device__ inline Fr_t dev_fr_mul_std(Fr_t a, Fr_t b) {
 
 __global__ void unit_ipa_eq_expand_kernel(IpaEqFactors factors,
                                           Fr_t* out,
-                                          uint bits) {
+                                          uint bits,
+                                          int* clear_flag) {
     __shared__ Fr_t s_f0_m[verilora_unit::kUnitMaxRowBits];
     __shared__ Fr_t s_f1_m[verilora_unit::kUnitMaxRowBits];
     if (threadIdx.x < bits) {
@@ -157,6 +218,9 @@ __global__ void unit_ipa_eq_expand_kernel(IpaEqFactors factors,
 
     const uint n = 1U << bits;
     const uint idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx == 0U && clear_flag != nullptr) {
+        *clear_flag = 0;
+    }
     if (idx >= n) return;
 
     // Standard-form 1 (blstrs__scalar__Scalar_ONE is in Montgomery form).
@@ -172,12 +236,17 @@ __global__ void unit_ipa_fold_rows_kernel(const Fr_t* mat,
                                           const Fr_t* w_row,
                                           Fr_t* a_out,
                                           uint rows,
-                                          uint cols) {
+                                          uint cols,
+                                          int* noncanonical_flag) {
     const uint c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= cols) return;
     Fr_t acc = {0, 0, 0, 0, 0, 0, 0, 0};
     for (uint r = 0; r < rows; ++r) {
-        const Fr_t prod = dev_fr_mul_std(w_row[r], mat[static_cast<std::size_t>(r) * cols + c]);
+        const Fr_t v = mat[static_cast<std::size_t>(r) * cols + c];
+        if (!dev_fr_is_canonical(v)) {
+            atomicExch(noncanonical_flag, 1);
+        }
+        const Fr_t prod = dev_fr_mul_std(w_row[r], v);
         acc = blstrs__scalar__Scalar_add(acc, prod);
     }
     a_out[c] = acc;
@@ -186,12 +255,17 @@ __global__ void unit_ipa_fold_rows_kernel(const Fr_t* mat,
 __global__ void unit_ipa_claim_dot_kernel(const Fr_t* a,
                                           const Fr_t* b,
                                           Fr_t* out,
-                                          uint n) {
+                                          uint n,
+                                          int* noncanonical_flag) {
     const uint tid = threadIdx.x;
     const uint stride = gridDim.x * kIpaFrReduceBlock;
     Fr_t acc = {0, 0, 0, 0, 0, 0, 0, 0};
     for (uint j = blockIdx.x * kIpaFrReduceBlock + tid; j < n; j += stride) {
-        acc = blstrs__scalar__Scalar_add(acc, dev_fr_mul_std(a[j], b[j]));
+        const Fr_t aj = a[j];
+        if (!dev_fr_is_canonical(aj)) {
+            atomicExch(noncanonical_flag, 1);
+        }
+        acc = blstrs__scalar__Scalar_add(acc, dev_fr_mul_std(aj, b[j]));
     }
     __shared__ Fr_t smem[kIpaFrReduceBlock];
     smem[tid] = acc;
@@ -731,42 +805,50 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
     ws.d_partial_fr_l.ensure(kIpaMaxFrReduceBlocks, "ipa d_partial_fr_l cudaMalloc");
     ws.d_partial_fr_r.ensure(kIpaMaxFrReduceBlocks, "ipa d_partial_fr_r cudaMalloc");
 
-    // Step 1: Build column weights b^(0) = eq(p_col, j) and row-folded a^(0) on GPU.
+    // Step 1: Build column weights b^(0) = eq(p_col, j) and row-folded a^(0) on GPU,
+    // clearing the per-call canonicality flag inside the initial eq_expand launch.
+    int* d_noncanon = &ws.d_claim_out.get()->noncanonical;
     unit_ipa_eq_expand_kernel<<<ipa_grid(cols), 256>>>(
-        col_factors, ws.d_b[0].get(), static_cast<uint>(d));
+        col_factors, ws.d_b[0].get(), static_cast<uint>(d), d_noncanon);
     check_ipa_cuda(cudaGetLastError(), "eq_expand p_col launch");
 
     const Fr_t* a_cur_ptr = tensor.gpu_data;
     if (rows > 1U) {
         unit_ipa_eq_expand_kernel<<<ipa_grid(rows), 256>>>(
-            row_factors, ws.d_w_row.get(), static_cast<uint>(r_bits));
+            row_factors, ws.d_w_row.get(), static_cast<uint>(r_bits), nullptr);
         check_ipa_cuda(cudaGetLastError(), "eq_expand p_row launch");
         unit_ipa_fold_rows_kernel<<<ipa_grid(cols), 256>>>(
-            tensor.gpu_data, ws.d_w_row.get(), ws.d_a[0].get(), rows, cols);
+            tensor.gpu_data, ws.d_w_row.get(), ws.d_a[0].get(), rows, cols, d_noncanon);
         check_ipa_cuda(cudaGetLastError(), "fold_rows launch");
         a_cur_ptr = ws.d_a[0].get();
     }
 
-    // Step 2: Compute claim = <a^(0), b^(0)> on GPU and read back 32 B.
+    // Step 2: Compute claim = <a^(0), b^(0)> on GPU while checking canonicality
+    // of every element in a^(0), then read back claim + canonicality flag in one D2H.
     const uint claim_blocks = std::min<uint>(
         kIpaMaxFrReduceBlocks, (cols + kIpaFrReduceBlock - 1U) / kIpaFrReduceBlock);
     if (claim_blocks == 1U) {
         unit_ipa_claim_dot_kernel<<<1U, kIpaFrReduceBlock>>>(
-            a_cur_ptr, ws.d_b[0].get(), ws.d_claim_out.get(), cols);
+            a_cur_ptr, ws.d_b[0].get(), &ws.d_claim_out.get()->claim, cols, d_noncanon);
         check_ipa_cuda(cudaGetLastError(), "claim_dot single launch");
     } else {
         unit_ipa_claim_dot_kernel<<<claim_blocks, kIpaFrReduceBlock>>>(
-            a_cur_ptr, ws.d_b[0].get(), ws.d_partial_fr_l.get(), cols);
+            a_cur_ptr, ws.d_b[0].get(), ws.d_partial_fr_l.get(), cols, d_noncanon);
         check_ipa_cuda(cudaGetLastError(), "claim_dot partial launch");
         unit_ipa_fr_reduce_final_kernel<<<1U, kIpaFrFinalBlock>>>(
-            ws.d_partial_fr_l.get(), ws.d_claim_out.get(), claim_blocks);
+            ws.d_partial_fr_l.get(), &ws.d_claim_out.get()->claim, claim_blocks);
         check_ipa_cuda(cudaGetLastError(), "claim_dot final launch");
     }
-    Fr_t claim_fr{};
+    IpaClaimGpuOut claim_host{};
     check_ipa_cuda(
-        cudaMemcpy(&claim_fr, ws.d_claim_out.get(), sizeof(Fr_t), cudaMemcpyDeviceToHost),
+        cudaMemcpy(&claim_host, ws.d_claim_out.get(), sizeof(IpaClaimGpuOut),
+                   cudaMemcpyDeviceToHost),
         "claim D2H");
-    const UnitFr claim = fr_to_unit_fr_checked(claim_fr);
+    if (claim_host.noncanonical != 0) {
+        throw UnitProofError("ERR_NONCANONICAL_FR",
+                             "non-canonical Fr scalar in GPU IPA witness");
+    }
+    const UnitFr claim = fr_to_unit_fr_checked(claim_host.claim);
 
     // Step 3: Exact VLUNIT v1.0 Section 7.3 transcript absorption & w challenge.
     fs.absorb(prefix + ".target", target_bytes, target_len);

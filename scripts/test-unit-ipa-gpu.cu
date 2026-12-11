@@ -530,9 +530,37 @@ void test_large_gpu_prover_cpu_verifier_and_tamper() {
                 (void)unit_ipa_deserialize(bad_wire.data(), bad_wire.size(), kRoundsFlat);
             },
             "ERR_RECORD_FRAMING", "wire trailing byte");
+        // Non-canonical raw Fr scalar (== r) in 1-row and multi-row GPU witness
+        // must be rejected by unit_ipa_prove_gpu with ERR_NONCANONICAL_FR.
+        const Fr_t fr_modulus = {
+            0x00000001U, 0xffffffffU, 0xfffe5bfeU, 0x53bda402U,
+            0x09a1d805U, 0x3339d808U, 0x299d7d48U, 0x73eda753U};
+        std::vector<Fr_t> noncanon_1x4(4U, Fr_t{1, 0, 0, 0, 0, 0, 0, 0});
+        noncanon_1x4[2] = fr_modulus;
+        FrTensor noncanon_1x4_gpu(4U, noncanon_1x4.data());
+        std::vector<Fr_t> noncanon_2x4(8U, Fr_t{1, 0, 0, 0, 0, 0, 0, 0});
+        noncanon_2x4[6] = fr_modulus;
+        FrTensor noncanon_2x4_gpu(8U, noncanon_2x4.data());
+        UnitTranscript nc_fs;
+        const std::vector<UnitFr> nc_pcol = nc_fs.challenge("nc.pc", 2U);
+        const std::vector<UnitFr> nc_prow = nc_fs.challenge("nc.pr", 1U);
+        require_unit_error(
+            [&]() {
+                UnitTranscript tfs = nc_fs;
+                (void)unit_ipa_prove_gpu(tfs, "nc1", nullptr, 0U, noncanon_1x4_gpu,
+                                         1U, 4U, nc_pcol, {}, G_gpu, U_ipa);
+            },
+            "ERR_NONCANONICAL_FR", "1-row GPU witness == r");
+        require_unit_error(
+            [&]() {
+                UnitTranscript tfs = nc_fs;
+                (void)unit_ipa_prove_gpu(tfs, "nc2", nullptr, 0U, noncanon_2x4_gpu,
+                                         2U, 4U, nc_pcol, nc_prow, G_gpu, U_ipa);
+            },
+            "ERR_NONCANONICAL_FR", "2-row GPU witness == r");
     }
 
-    std::cout << "GPU_IPA_TAMPER_REJECT_ALL cases=44\n";
+    std::cout << "GPU_IPA_TAMPER_REJECT_ALL cases=46\n";
 }
 
 void test_legacy_entry_point_g1_validation() {

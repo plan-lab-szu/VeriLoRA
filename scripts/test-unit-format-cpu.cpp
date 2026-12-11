@@ -769,8 +769,8 @@ void test_file_io_and_auto_suite_prechecks() {
         },
         "ERR_MAGIC_OR_VERSION", "auto-suite rejects bad VLUEOF magic");
 
-    // Default UnitRecordVerifierSession (initial_decls_prevalidated=false)
-    // MUST still reject non-subgroup points in caller-constructed initial_decls.
+    // Public UnitRecordVerifierSession ALWAYS validates caller-constructed
+    // initial_decls and MUST reject non-subgroup points.
     {
         const UnitG1Affine u_ipa = derive_safe_generator(
             kGeneratorSuiteSha256TaiCofactorV1, "hyrax-ipa-u", 0ULL);
@@ -786,7 +786,7 @@ void test_file_io_and_auto_suite_prechecks() {
                 (void)sess;
             },
             "ERR_POINT_NOT_IN_SUBGROUP",
-            "UnitRecordVerifierSession default rejects order-3 initial boundary point");
+            "UnitRecordVerifierSession rejects order-3 initial boundary point");
     }
     std::cout << "CPU_AUTO_SUITE_PRECHECKS_ACCEPT\n";
 }

@@ -129,15 +129,13 @@ struct UnitDeferredIpaCheck {
     std::vector<UnitG1Affine> R;
 };
 
+class UnitRecordVerifierSession;
+
 class UnitIpaBatchVerifier {
    public:
-    // Validate all points/scalars, replay the exact §7.3 transcript steps, and
-    // queue this opening for batched final MSM verification.
-    // When `proof_points_prevalidated` is false (default), every `proof.L[k]`
-    // and `proof.R[k]` point is validated via `g1_validate_or_throw` eagerly;
-    // callers that just deserialized `proof` via `unit_ipa_deserialize` (which
-    // already enforces canonical/on-curve/subgroup checks on every point) may
-    // pass `true` to skip redundant subgroup checks.
+    // Validate all proof points/scalars, replay the exact §7.3 transcript steps,
+    // and queue this opening for batched final MSM verification. Public callers
+    // ALWAYS validate every `proof.L[k]` and `proof.R[k]` point eagerly.
     void enqueue(UnitTranscript& fs,
                  const std::string& prefix,
                  const std::uint8_t* target_bytes,
@@ -147,8 +145,7 @@ class UnitIpaBatchVerifier {
                  const std::vector<UnitG1Affine>& C_rows,
                  const std::vector<UnitFr>& p_col,
                  const std::vector<UnitFr>& p_row,
-                 const UnitIpaProof& proof,
-                 bool proof_points_prevalidated = false);
+                 const UnitIpaProof& proof);
 
     std::size_t size() const noexcept { return checks_.size(); }
     void clear() noexcept { checks_.clear(); }
@@ -157,11 +154,8 @@ class UnitIpaBatchVerifier {
     // `registered_rows[tid]` holds row commitments for tensor `tid`;
     // `inline_rows[idx]` holds inline lookup inverse row commitments.
     // Caller MUST pass verifier-derived suite-1 `G_col` and `U_ipa`.
-    // When `trust_prevalidated_commits` is false (default), every referenced
-    // commitment point in `registered_rows`/`inline_rows` is validated via
-    // `g1_validate_or_throw` before entering the MSM; callers that already
-    // deserialized all rows through `UnitTensorDecl::deserialize` /
-    // `UnitByteReader::read_g1_batch` may pass `true` to skip redundant checks.
+    // Public callers ALWAYS validate every referenced commitment point in
+    // `registered_rows`/`inline_rows` via `g1_validate_or_throw` before MSM.
     void verify_all(
         const std::array<std::uint8_t, 32>& statement_sha256,
         const std::array<std::uint8_t, 32>& proof_sha256,
@@ -169,10 +163,58 @@ class UnitIpaBatchVerifier {
         const std::vector<std::vector<UnitG1Affine>>& registered_rows,
         const std::vector<std::vector<UnitG1Affine>>& inline_rows,
         const std::vector<UnitG1Affine>& G_col,
-        const UnitG1Affine& U_ipa,
-        bool trust_prevalidated_commits = false) const;
+        const UnitG1Affine& U_ipa) const;
 
    private:
+    friend class UnitRecordVerifierSession;
+
+    // Private fast paths accessible ONLY to `UnitRecordVerifierSession`, which
+    // strictly deserializes all proof L/R points via `unit_ipa_deserialize` and
+    // all commitment rows via `UnitStatement::deserialize` /
+    // `UnitTensorDecl::deserialize` / `UnitByteReader::read_g1_batch` (or
+    // validates caller-supplied initial decls in its public constructor).
+    void enqueue_prevalidated(UnitTranscript& fs,
+                              const std::string& prefix,
+                              const std::uint8_t* target_bytes,
+                              std::size_t target_len,
+                              bool is_inline,
+                              std::uint32_t commit_id,
+                              const std::vector<UnitG1Affine>& C_rows,
+                              const std::vector<UnitFr>& p_col,
+                              const std::vector<UnitFr>& p_row,
+                              const UnitIpaProof& proof);
+
+    void verify_all_prevalidated(
+        const std::array<std::uint8_t, 32>& statement_sha256,
+        const std::array<std::uint8_t, 32>& proof_sha256,
+        const std::array<std::uint8_t, 32>& final_transcript_digest,
+        const std::vector<std::vector<UnitG1Affine>>& registered_rows,
+        const std::vector<std::vector<UnitG1Affine>>& inline_rows,
+        const std::vector<UnitG1Affine>& G_col,
+        const UnitG1Affine& U_ipa) const;
+
+    void enqueue_impl(UnitTranscript& fs,
+                      const std::string& prefix,
+                      const std::uint8_t* target_bytes,
+                      std::size_t target_len,
+                      bool is_inline,
+                      std::uint32_t commit_id,
+                      const std::vector<UnitG1Affine>& C_rows,
+                      const std::vector<UnitFr>& p_col,
+                      const std::vector<UnitFr>& p_row,
+                      const UnitIpaProof& proof,
+                      bool proof_points_prevalidated);
+
+    void verify_all_impl(
+        const std::array<std::uint8_t, 32>& statement_sha256,
+        const std::array<std::uint8_t, 32>& proof_sha256,
+        const std::array<std::uint8_t, 32>& final_transcript_digest,
+        const std::vector<std::vector<UnitG1Affine>>& registered_rows,
+        const std::vector<std::vector<UnitG1Affine>>& inline_rows,
+        const std::vector<UnitG1Affine>& G_col,
+        const UnitG1Affine& U_ipa,
+        bool trust_prevalidated_commits) const;
+
     std::vector<UnitDeferredIpaCheck> checks_;
 };
 

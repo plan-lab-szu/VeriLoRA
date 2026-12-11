@@ -35,8 +35,7 @@ class UnitRecordVerifierSession {
         std::uint32_t layer_start,
         const std::vector<UnitG1Affine>& G_col,
         const UnitG1Affine& U_ipa,
-        bool batch_ipa = true,
-        bool initial_decls_prevalidated = false);
+        bool batch_ipa = true);
 
     // Verify one top-level RecordFrame from `reader`. If `expected_srec` is
     // non-null, strictly enforces exact schedule slot match (seq_idx, record_type,
@@ -59,6 +58,53 @@ class UnitRecordVerifierSession {
     std::size_t ipa_opening_count() const noexcept { return ipa_count_; }
 
    private:
+    struct PrevalidatedStatementTag {};
+
+    // Private constructor callable ONLY from `verify_unit_proof_bytes_internal`
+    // immediately after `UnitStatement::deserialize` strictly validated every
+    // boundary G1 commitment point on curve and in the prime-order subgroup.
+    UnitRecordVerifierSession(
+        PrevalidatedStatementTag,
+        const std::array<std::uint8_t, 32>& statement_sha256,
+        const std::vector<UnitTensorDecl>& initial_decls,
+        std::uint32_t batch_size,
+        std::uint32_t layer_start,
+        const std::vector<UnitG1Affine>& G_col,
+        const UnitG1Affine& U_ipa,
+        bool batch_ipa);
+
+    static UnitVerifyResult verify_unit_proof_bytes_internal(
+        const std::vector<std::uint8_t>& statement_bytes,
+        const std::vector<std::uint8_t>& proof_bytes,
+        const std::vector<UnitG1Affine>* G_col_opt,
+        const UnitG1Affine* U_ipa_opt,
+        bool batch_ipa,
+        std::int64_t t0_ns);
+
+    friend UnitVerifyResult unit_verify_unit_proof_bytes(
+        const std::vector<std::uint8_t>& statement_bytes,
+        const std::vector<std::uint8_t>& proof_bytes,
+        const std::vector<UnitG1Affine>& G_col,
+        const UnitG1Affine& U_ipa,
+        bool batch_ipa);
+    friend UnitVerifyResult unit_verify_unit_proof_files(
+        const std::string& statement_path,
+        const std::string& proof_path,
+        const std::vector<UnitG1Affine>& G_col,
+        const UnitG1Affine& U_ipa,
+        bool batch_ipa);
+    friend UnitVerifyResult unit_verify_unit_proof_bytes_auto_suite(
+        const std::vector<std::uint8_t>& statement_bytes,
+        const std::vector<std::uint8_t>& proof_bytes,
+        bool batch_ipa);
+    friend UnitVerifyResult unit_verify_unit_proof_files_auto_suite(
+        const std::string& statement_path,
+        const std::string& proof_path,
+        bool batch_ipa);
+
+    void init_session(const std::vector<UnitTensorDecl>& initial_decls,
+                      bool initial_decls_prevalidated);
+
     std::array<std::uint8_t, 32> statement_sha256_{};
     std::uint32_t batch_size_ = 1;
     std::uint32_t layer_start_ = 0;
