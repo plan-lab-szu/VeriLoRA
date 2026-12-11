@@ -299,6 +299,14 @@ int run_v11_cli(int argc, char** argv) {
     if (paths_refer_to_same_target(rcfg.statement_path, rcfg.proof_path)) {
         throw UnitProofError("ERR_IO", "--statement and --proof must resolve to distinct files");
     }
+    if (!rcfg.timing_json_path.empty()) {
+        if (paths_refer_to_same_target(rcfg.timing_json_path, rcfg.statement_path) ||
+            paths_refer_to_same_target(rcfg.timing_json_path, rcfg.proof_path)) {
+            throw UnitProofError(
+                "ERR_IO",
+                "--timing-json must resolve to a file distinct from --statement and --proof");
+        }
+    }
     if (rcfg.weight_dir.empty() && has_digest) {
         throw UnitProofError("ERR_STATEMENT_SCHEMA",
                              "--model-digest cannot be set without --weight-dir");
@@ -332,6 +340,44 @@ int run_v11_cli(int argc, char** argv) {
     rcfg.cfg.attn_scale_q = UnitS2Config::expected_attn_scale_q(rcfg.cfg.head_dim);
     rcfg.cfg.rope_theta_num = kUnitS2RopeThetaNum;
     rcfg.cfg.validate_bounds();
+
+    if (!rcfg.dump_oracle_dir.empty()) {
+        auto check_not_oracle_collision = [&](const std::string& out_path, const char* flag_name) {
+            if (out_path.empty()) return;
+            if (paths_refer_to_same_target(out_path, rcfg.dump_oracle_dir)) {
+                throw UnitProofError(
+                    "ERR_IO",
+                    std::string(flag_name) + " must not alias --dump-oracle-dir");
+            }
+            const std::string base = (rcfg.dump_oracle_dir.back() == '/')
+                                         ? rcfg.dump_oracle_dir
+                                         : (rcfg.dump_oracle_dir + "/");
+            if (paths_refer_to_same_target(out_path, base + "oracle_meta.json")) {
+                throw UnitProofError(
+                    "ERR_IO",
+                    std::string(flag_name) + " collides with --dump-oracle-dir output");
+            }
+            for (std::uint32_t l = 0; l <= rcfg.cfg.num_layers; ++l) {
+                if (paths_refer_to_same_target(out_path, base + "H_" + std::to_string(l) + ".i64") ||
+                    paths_refer_to_same_target(out_path, base + "GH_" + std::to_string(l) + ".i64")) {
+                    throw UnitProofError(
+                        "ERR_IO",
+                        std::string(flag_name) + " collides with --dump-oracle-dir output");
+                }
+            }
+            for (std::uint32_t l = 0; l < rcfg.cfg.num_layers; ++l) {
+                if (paths_refer_to_same_target(out_path, base + "dA_" + std::to_string(l) + ".i64") ||
+                    paths_refer_to_same_target(out_path, base + "dB_" + std::to_string(l) + ".i64")) {
+                    throw UnitProofError(
+                        "ERR_IO",
+                        std::string(flag_name) + " collides with --dump-oracle-dir output");
+                }
+            }
+        };
+        check_not_oracle_collision(rcfg.statement_path, "--statement");
+        check_not_oracle_collision(rcfg.proof_path, "--proof");
+        check_not_oracle_collision(rcfg.timing_json_path, "--timing-json");
+    }
 
     const std::uint32_t T = rcfg.cfg.total_tokens();
     if (!has_tokens) {

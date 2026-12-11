@@ -3,11 +3,13 @@
 #include "unit-transcript.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace verilora_unit;
@@ -1180,6 +1182,81 @@ void test_mont_jacobian_window_combiner() {
                 g1_combine_ipa_lr_checked(wl.data(), bad_wr.data(), 86U, 3U, utbl, c_l, c_r, a, b);
             },
             "ERR_POINT_NOT_ON_CURVE", "fused combiner rejects off-curve R window");
+
+        // Reject count < 85 (which would truncate high bits of 255-bit Fr),
+        // non-canonical scalar == r, and malformed infinity in g1_build_ipa_uprime_table.
+        require_reject_code(
+            [&]() {
+                UnitG1Affine a{}, b{};
+                g1_combine_ipa_lr_checked(wl.data(), wr.data(), 84U, 3U, utbl, c_l, c_r, a, b);
+            },
+            "ERR_BOUNDS", "fused combiner rejects count < 85");
+
+        UnitFr exact_r{};
+        exact_r.limbs = {0x00000001U, 0xffffffffU, 0xfffe5bfeU, 0x53bda402U,
+                         0x09a1d805U, 0x3339d808U, 0x299d7d48U, 0x73eda753U};
+        require_reject_code(
+            [&]() {
+                UnitG1Affine a{}, b{};
+                g1_combine_ipa_lr_checked(wl.data(), wr.data(), 85U, 3U, utbl, exact_r, c_r, a, b);
+            },
+            "ERR_NONCANONICAL_FR", "fused combiner rejects scalar == r");
+
+        UnitG1Affine bad_inf = g1_infinity();
+        bad_inf.x.limbs[0] = 1U;
+        require_reject_code(
+            [&]() { (void)g1_build_ipa_uprime_table(bad_inf); },
+            "ERR_POINT_NOT_ON_CURVE", "g1_build_ipa_uprime_table rejects malformed infinity");
+
+        // Reject scalar == r in g1_msm across small (n=8), c=8 (n=256), and c=10 (n=1024) paths.
+        for (std::size_t n_bad : {8UL, 256UL, 1024UL}) {
+            std::vector<UnitG1Affine> bpts(n_bad, G[0]);
+            std::vector<UnitFr> bscs(n_bad, fr_one());
+            bscs[n_bad / 2] = exact_r;
+            require_reject_code(
+                [&]() { (void)g1_msm(bpts, bscs); },
+                "ERR_NONCANONICAL_FR", "g1_msm rejects exact modulus r at n=" + std::to_string(n_bad));
+        }
+
+        // Concurrent multi-thread stress test on DualCombineHelper (4 threads x 8 rounds):
+        // every thread uses distinct scalars and verifies exact match with reference.
+        {
+            const std::size_t kThreads = 4U;
+            std::vector<UnitFr> th_cl(kThreads), th_cr(kThreads);
+            std::vector<UnitG1Affine> exp_l(kThreads), exp_r(kThreads);
+            for (std::size_t t = 0; t < kThreads; ++t) {
+                th_cl[t] = fs.challenge_one("mt.cl." + std::to_string(t));
+                th_cr[t] = fs.challenge_one("mt.cr." + std::to_string(t));
+                exp_l[t] = g1_add(
+                    g1_combine_mont_jacobian_windows_checked(wl.data(), 85U, 3U),
+                    g1_mul(u_prime, th_cl[t]));
+                exp_r[t] = g1_add(
+                    g1_combine_mont_jacobian_windows_checked(wr.data(), 85U, 3U),
+                    g1_mul(u_prime, th_cr[t]));
+            }
+            std::atomic<int> failures(0);
+            std::vector<std::thread> workers;
+            for (std::size_t t = 0; t < kThreads; ++t) {
+                workers.emplace_back([&, t]() {
+                    try {
+                        for (int iter = 0; iter < 8; ++iter) {
+                            UnitG1Affine got_l{}, got_r{};
+                            g1_combine_ipa_lr_checked(
+                                wl.data(), wr.data(), 85U, 3U, utbl,
+                                th_cl[t], th_cr[t], got_l, got_r);
+                            if (!(got_l == exp_l[t]) || !(got_r == exp_r[t])) {
+                                failures.fetch_add(1);
+                            }
+                        }
+                    } catch (...) {
+                        failures.fetch_add(1);
+                    }
+                });
+            }
+            for (std::thread& w : workers) w.join();
+            require_true(failures.load() == 0,
+                         "concurrent g1_combine_ipa_lr_checked matches reference across all threads");
+        }
     }
 
     std::cout << "CPU_WINDOW_COMBINER_ACCEPT\n";

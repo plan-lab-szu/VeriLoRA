@@ -144,6 +144,32 @@ void test_v11_statement_and_bounds() {
         require_reject_code([&]() { bad.validate_bounds(); }, "ERR_BOUNDS", "4*T*Vp > 2^26");
     }
     {
+        // D*D > 2^26 (e.g. D=16384 -> W_Q/K/V/O = 2^28) must be rejected in header precheck.
+        UnitS2Config bad{};
+        bad.num_layers = 1U;
+        bad.batch_size = 1U;
+        bad.seq_len = 2U;
+        bad.hidden_dim = 16384U;
+        bad.ffn_dim = 2U;
+        bad.num_heads = 64U;
+        bad.head_dim = 256U;
+        bad.lora_rank = 2U;
+        bad.vocab_size = 2U;
+        bad.rms_eps_den_raw = UnitS2Config::default_rms_eps_den_raw(bad.hidden_dim);
+        bad.attn_scale_q = UnitS2Config::expected_attn_scale_q(bad.head_dim);
+        require_reject_code([&]() { bad.validate_bounds(); }, "ERR_BOUNDS", "D*D > 2^26");
+    }
+    {
+        // numeric_spec_version=1 pins eps=1e-5 => rms_eps_den_raw must match formula exactly.
+        UnitS2Config bad = cfg;
+        bad.rms_eps_den_raw += 1ULL;
+        require_reject_code([&]() { bad.validate_bounds(); },
+                            "ERR_STATEMENT_SCHEMA", "rms_eps_den_raw mismatch (+1)");
+        bad.rms_eps_den_raw = 0ULL;
+        require_reject_code([&]() { bad.validate_bounds(); },
+                            "ERR_STATEMENT_SCHEMA", "rms_eps_den_raw == 0");
+    }
+    {
         UnitStatementV11 bad = st;
         bad.token_ids[0] = cfg.vocab_size;  // Out of vocab bounds!
         require_reject_code([&]() { bad.validate(false); },

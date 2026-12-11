@@ -1118,7 +1118,10 @@ JacMont combine_windows_with_uprime_jac(const UnitMontJacobian* windows,
         throw UnitProofError("ERR_BOUNDS",
                              "g1_combine_ipa_lr_checked requires window_bits == 3");
     }
-    if (count == 0U) return jac_inf();
+    if (count < 85U) {
+        throw UnitProofError("ERR_BOUNDS",
+                             "g1_combine_ipa_lr_checked requires count >= 85 (255-bit Fr)");
+    }
     if (!windows) {
         throw UnitProofError("ERR_BOUNDS",
                              "g1_combine_ipa_lr_checked null windows pointer");
@@ -1203,6 +1206,9 @@ class DualCombineHelper {
                   const U256& c_r,
                   JacMont& acc_l_out,
                   JacMont& acc_r_out) {
+        // Serialize concurrent callers across the full handoff + wait cycle so
+        // no second caller can overwrite job slots or consume another's result.
+        std::lock_guard<std::mutex> call_lk(call_mu_);
         std::unique_lock<std::mutex> lk(mu_);
         if (!started_ && !spawn_failed_) {
             try {
@@ -1278,6 +1284,7 @@ class DualCombineHelper {
         }
     }
 
+    std::mutex call_mu_;
     std::mutex mu_;
     std::condition_variable cv_start_;
     std::condition_variable cv_done_;
@@ -1299,9 +1306,9 @@ class DualCombineHelper {
 }  // namespace
 
 UnitIpaUPrimeTable g1_build_ipa_uprime_table(const UnitG1Affine& u_prime) {
+    g1_validate_or_throw(u_prime);
     UnitIpaUPrimeTable tbl{};
     if (u_prime.infinity) return tbl;
-    g1_validate_or_throw(u_prime);
     const JacMont base = affine_to_jac(u_prime);
     JacMont pts[7];
     pts[0] = base;
@@ -1340,6 +1347,10 @@ void g1_combine_ipa_lr_checked(const UnitMontJacobian* win_l,
                                const UnitFr& c_r,
                                UnitG1Affine& L_out,
                                UnitG1Affine& R_out) {
+    if (!fr_is_canonical(c_l) || !fr_is_canonical(c_r)) {
+        throw UnitProofError("ERR_NONCANONICAL_FR",
+                             "non-canonical Fr scalar in g1_combine_ipa_lr_checked");
+    }
     static DualCombineHelper helper;
     JacMont acc_l{}, acc_r{};
     helper.run_pair(win_l, win_r, count, window_bits, uprime_tbl,
@@ -1419,6 +1430,12 @@ UnitG1Affine g1_msm_range(const UnitG1Affine* points,
                           const UnitFr* scalars,
                           std::size_t n) {
     if (n == 0) return g1_infinity();
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!fr_is_canonical(scalars[i])) {
+            throw UnitProofError("ERR_NONCANONICAL_FR",
+                                 "non-canonical Fr scalar in g1_msm");
+        }
+    }
     if (n <= 16) {
         JacMont acc = jac_inf();
         for (std::size_t i = 0; i < n; ++i) {
@@ -1532,6 +1549,10 @@ UnitG1Affine g1_msm(const std::vector<UnitG1Affine>& points,
 
     auto prep_chunk = [&](std::size_t begin, std::size_t end) {
         for (std::size_t i = begin; i < end; ++i) {
+            if (!fr_is_canonical(scalars[i])) {
+                throw UnitProofError("ERR_NONCANONICAL_FR",
+                                     "non-canonical Fr scalar in g1_msm");
+            }
             if (points[i].infinity) continue;
             const U256 sc = fr_to_u256(scalars[i]);
             if (limbs_is_zero(sc)) continue;

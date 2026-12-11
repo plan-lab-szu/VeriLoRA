@@ -18,7 +18,6 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
-import resource
 import shutil
 import struct
 import subprocess
@@ -370,18 +369,19 @@ def run_targeted_24l_tamper(verifier: str, stmt_path: Path, proof_path: Path, wo
         pf.seek(cur)
         for _ in range(rec_count - 1):
             fh = pf.read(12)
+            assert len(fh) == 12
             rt, _, _, pl = struct.unpack("<HHII", fh)
             if rt == 0x0B and lb_flip_off is None:
                 lb_flip_off = cur + 12 + 8
             elif rt == 0x0A and pl >= 16:
                 head12 = pf.read(12)
+                assert len(head12) == 12
                 scale_s = struct.unpack_from("<I", head12, 8)[0]
                 if scale_s == 1048576:
                     rs2_flip_off = cur + 12 + (pl // 2)
-                pf.seek(cur + 12 + pl)
-            else:
-                pf.seek(cur + 12 + pl)
             cur += 12 + pl
+            pf.seek(cur)
+        assert cur == 56 + body_len
         assert lb_flip_off is not None and rs2_flip_off is not None
 
     cases = []
@@ -452,10 +452,22 @@ def main():
     ap.add_argument("--verifier", default="build/verilora-verify-unit")
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--seq-len", type=int, default=64)
-    ap.add_argument("--gpu0", type=int, default=0)
-    ap.add_argument("--gpu1", type=int, default=1)
+    ap.add_argument("--gpu", type=int, default=0,
+                    help="Primary GPU index (default: single-GPU sequential mode)")
+    ap.add_argument("--parallel-gpu1", type=int, default=None,
+                    help="Optional distinct 2nd GPU for parallel Run 2 determinism (opt-in only)")
     ap.add_argument("--skip-second-run", action="store_true")
     args = ap.parse_args()
+
+    # Enforce formal Stage S2 gate requirement: S >= 64 (power of 2, <= 512).
+    if args.seq_len < 64 or args.seq_len > 512 or (args.seq_len & (args.seq_len - 1)) != 0:
+        raise ValueError(
+            f"Stage S2 gate requires --seq-len in {{64, 128, 256, 512}}, got {args.seq_len}"
+        )
+    if args.parallel_gpu1 is not None and args.parallel_gpu1 == args.gpu:
+        raise ValueError(
+            f"--parallel-gpu1 ({args.parallel_gpu1}) must differ from --gpu ({args.gpu})"
+        )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     manifest = json.loads((args.weight_dir / "manifest.json").read_text())
@@ -502,26 +514,26 @@ def main():
     ]
 
     env0 = dict(os.environ)
-    env0["CUDA_VISIBLE_DEVICES"] = str(args.gpu0)
+    env0["CUDA_VISIBLE_DEVICES"] = str(args.gpu)
     cmd1 = base_cmd + [
         "--statement", str(stmt1),
         "--proof", str(proof1),
         "--timing-json", str(timing1),
         "--dump-oracle-dir", str(oracle_dir),
     ]
-    print(f"Launching 24-layer Run 1 on GPU {args.gpu0}...", flush=True)
+    cmd2 = base_cmd + [
+        "--statement", str(stmt2),
+        "--proof", str(proof2),
+        "--timing-json", str(timing2),
+    ]
+    print(f"Launching 24-layer Run 1 on GPU {args.gpu}...", flush=True)
     p1 = subprocess.Popen(cmd1, env=env0, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
     p2 = None
-    if not args.skip_second_run:
+    if not args.skip_second_run and args.parallel_gpu1 is not None:
         env1 = dict(os.environ)
-        env1["CUDA_VISIBLE_DEVICES"] = str(args.gpu1)
-        cmd2 = base_cmd + [
-            "--statement", str(stmt2),
-            "--proof", str(proof2),
-            "--timing-json", str(timing2),
-        ]
-        print(f"Launching 24-layer Run 2 (determinism) in parallel on GPU {args.gpu1}...", flush=True)
+        env1["CUDA_VISIBLE_DEVICES"] = str(args.parallel_gpu1)
+        print(f"Launching 24-layer Run 2 (determinism) in parallel on GPU {args.parallel_gpu1}...", flush=True)
         p2 = subprocess.Popen(cmd2, env=env1, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
     out1, err1 = p1.communicate()
@@ -530,7 +542,10 @@ def main():
     print(out1.strip(), flush=True)
 
     det_ok = False
-    if p2 is not None:
+    if not args.skip_second_run:
+        if p2 is None:
+            print(f"Launching 24-layer Run 2 (determinism) sequentially on GPU {args.gpu}...", flush=True)
+            p2 = subprocess.Popen(cmd2, env=env0, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         out2, err2 = p2.communicate()
         if p2.returncode != 0 or "UNIT_PROVE_V11_ACCEPT" not in out2:
             raise RuntimeError(f"Run 2 failed rc={p2.returncode}\nSTDOUT:\n{out2}\nSTDERR:\n{err2}")
@@ -547,8 +562,8 @@ def main():
         s1_sha = sha256_file(stmt1)
         p1_sha = sha256_file(proof1)
 
-    # Tier-1 0-diff exact int64 oracle check on GPU 0
-    device = torch.device(f"cuda:{args.gpu0}" if torch.cuda.is_available() else "cpu")
+    # Tier-1 0-diff exact int64 oracle check on primary GPU
+    device = torch.device(f"cuda:{args.gpu}" if torch.cuda.is_available() else "cpu")
     print("Running independent 24-layer exact int64 oracle parity check...", flush=True)
     oracle = run_exact_24l_int64_oracle(args.weight_dir, token_ids, targets, S, device)
     ometa = json.loads((oracle_dir / "oracle_meta.json").read_text())
@@ -586,27 +601,29 @@ def main():
         flush=True,
     )
 
-    # Pure-CPU zero-CUDA verification + peak RSS
+    # Pure-CPU zero-CUDA verification + exact child peak RSS via os.wait4 (no external binary)
     env_cpu = dict(os.environ)
     env_cpu["CUDA_VISIBLE_DEVICES"] = ""
     print("Running pure-CPU zero-CUDA verilora-verify-unit on 24-layer proof...", flush=True)
     t_v0 = time.time()
-    gnu_time = shutil.which("/usr/bin/time")
-    if gnu_time:
-        vcmd = [gnu_time, "-f", "MAX_RSS_KB=%M", args.verifier, str(stmt1), str(proof1)]
-    else:
-        vcmd = [args.verifier, str(stmt1), str(proof1)]
-    vproc = subprocess.run(vcmd, env=env_cpu, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    v_out_path = args.out_dir / "verify_cpu.stdout"
+    v_err_path = args.out_dir / "verify_cpu.stderr"
+    with v_out_path.open("w+") as f_out, v_err_path.open("w+") as f_err:
+        vp = subprocess.Popen(
+            [args.verifier, str(stmt1), str(proof1)],
+            env=env_cpu, stdout=f_out, stderr=f_err
+        )
+        _, wait_status, ru = os.wait4(vp.pid, 0)
+        vp.returncode = os.waitstatus_to_exitcode(wait_status)
+        f_out.seek(0)
+        f_err.seek(0)
+        v_stdout = f_out.read()
+        v_stderr = f_err.read()
     v_wall = time.time() - t_v0
-    if vproc.returncode != 0 or "UNIT_PROOF_ACCEPT" not in vproc.stdout:
-        raise RuntimeError(f"24L CPU verify FAILED rc={vproc.returncode}\nSTDOUT:\n{vproc.stdout}\nSTDERR:\n{vproc.stderr}")
-    max_rss_kb = 0
-    for line in vproc.stderr.splitlines():
-        if line.startswith("MAX_RSS_KB="):
-            max_rss_kb = int(line.split("=", 1)[1].strip())
-    if max_rss_kb == 0:
-        max_rss_kb = int(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
-    print(f"{vproc.stdout.strip()} wall_s={v_wall:.2f} max_rss_mb={max_rss_kb / 1024.0:.2f}", flush=True)
+    if vp.returncode != 0 or "UNIT_PROOF_ACCEPT" not in v_stdout:
+        raise RuntimeError(f"24L CPU verify FAILED rc={vp.returncode}\nSTDOUT:\n{v_stdout}\nSTDERR:\n{v_stderr}")
+    max_rss_kb = int(ru.ru_maxrss)
+    print(f"{v_stdout.strip()} wall_s={v_wall:.2f} max_rss_mb={max_rss_kb / 1024.0:.2f}", flush=True)
 
     # Targeted tamper checks on the real 24-layer proof
     print("Running targeted tamper suite on real 24-layer statement & proof...", flush=True)
@@ -635,7 +652,7 @@ def main():
             "dB_worst_rel_l2": tier2["dB_worst_rel_l2"],
             "dB_min_cos": tier2["dB_min_cos"],
         },
-        "verify_cpu_accept_line": vproc.stdout.strip(),
+        "verify_cpu_accept_line": v_stdout.strip(),
         "verify_cpu_wall_s": v_wall,
         "verify_cpu_max_rss_mb": max_rss_kb / 1024.0,
         "tamper_cases_rejected": n_tamper,

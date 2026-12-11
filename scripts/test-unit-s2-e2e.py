@@ -660,6 +660,21 @@ def run_case(prover: str, verifier: str, name: str, cfg: dict, token_ids: List[i
             print(f"S2_SYNTH_MODE_ACCEPT case={name}", flush=True)
 
         if run_tamper:
+            # Verify CLI output-path aliasing rejections (zero GPU work; fails before init).
+            for alias_name, extra in [
+                ("timing_aliases_stmt", ["--timing-json", str(stmt1)]),
+                ("timing_aliases_proof", ["--timing-json", str(proof1)]),
+                ("oracle_collides_timing", ["--dump-oracle-dir", str(tmp / "oc"),
+                                            "--timing-json", str(tmp / "oc" / "oracle_meta.json")]),
+            ]:
+                bad_cmd = [
+                    prover, "--v11",
+                    "--num-layers", str(cfg["L"]), "--batch-size", str(cfg["B"]), "--seq-len", str(cfg["S"]),
+                    "--hidden-dim", str(cfg["D"]), "--ffn-dim", str(cfg["FF"]), "--num-heads", str(cfg["H"]),
+                    "--head-dim", str(cfg["HD"]), "--lora-rank", str(cfg["R"]), "--vocab-size", str(cfg["V"]),
+                    "--statement", str(stmt1), "--proof", str(proof1),
+                ] + extra
+                run_cmd(bad_cmd, expect_rc=2, label=f"cli_alias:{alias_name}")
             n_cases = run_tamper_suite(verifier, stmt1.read_bytes(), proof1.read_bytes(), tmp)
             print(f"S2_TAMPER_SUITE_ACCEPT case={name} cases={n_cases}", flush=True)
 

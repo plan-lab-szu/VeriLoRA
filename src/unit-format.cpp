@@ -721,8 +721,9 @@ void UnitS2Config::validate_bounds() const {
         FF_p > kUnitMaxPhysRows) {
         throw UnitProofError("ERR_BOUNDS", "v1.1 physical row count exceeds 65536");
     }
-    // Joint element product limits covering 4-limb rescale & 2-limb radix16 (Section 1.1).
-    if (V_p * D > kUnitMaxPhysElems ||
+    // Joint element product limits covering square weight matrices, 4-limb rescale & 2-limb radix16 (Section 1.1).
+    if (D * D > kUnitMaxPhysElems ||
+        V_p * D > kUnitMaxPhysElems ||
         4ULL * T * V_p > kUnitMaxPhysElems ||
         D * FF_p > kUnitMaxPhysElems ||
         4ULL * T * FF_p > kUnitMaxPhysElems ||
@@ -740,8 +741,9 @@ void UnitS2Config::validate_bounds() const {
         throw UnitProofError("ERR_UNSUPPORTED_SCOPE",
                              "v1.1 numeric spec / fixed-point / RoPE parameters unsupported");
     }
-    if (rms_eps_den_raw == 0ULL) {
-        throw UnitProofError("ERR_STATEMENT_SCHEMA", "v1.1 rms_eps_den_raw must be > 0");
+    if (rms_eps_den_raw != default_rms_eps_den_raw(hidden_dim)) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "v1.1 rms_eps_den_raw != llround(hidden_dim * Q^2 * 1e-5)");
     }
     if (attn_scale_q != expected_attn_scale_q(head_dim)) {
         throw UnitProofError("ERR_STATEMENT_SCHEMA",

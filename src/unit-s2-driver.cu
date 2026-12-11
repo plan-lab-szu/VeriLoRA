@@ -3521,7 +3521,8 @@ void prove_s2_head_ce_stage(S2StreamingProverBackend& backend,
                             const std::vector<std::uint32_t>& targets,
                             const uint* d_targets,
                             const UnitS2Config& cfg,
-                            std::vector<std::uint8_t>& stage_buf) {
+                            std::vector<std::uint8_t>& stage_buf,
+                            std::size_t& peak_gpu_alloc_bytes) {
     S2StageExecutor ex(backend, stg, stage_buf);
 
     const uint T = cfg.total_tokens();
@@ -3542,8 +3543,10 @@ void prove_s2_head_ce_stage(S2StreamingProverBackend& backend,
 
     // 2. Output head: logits = hf @ W_LM_HEAD^T / Q
     auto w_lm_t = gpu_transpose_padded(backend.witness(w_lm), V, D, D);
+    update_peak_gpu(peak_gpu_alloc_bytes);
     const std::uint32_t logits = ex.prove_matmul_rescaled_new(
         backend.witness(hf), *w_lm_t, T, D, V, Q);
+    update_peak_gpu(peak_gpu_alloc_bytes);
     w_lm_t.reset();
     backend.release_local_witness(hf);
 
@@ -3885,6 +3888,7 @@ UnitS2RunResult unit_run_s2_multilayer_proof(const UnitProverContext& ctx,
         auto rms_f = compute_rms_norm_fwd_witness(*h_L, *w_gf, cfg, false);
         auto w_lm_t = gpu_transpose_padded(*w_lm, V, D, D);
         auto logits_raw = gpu_matmul_phys(*rms_f.out, *w_lm_t, T, D, V);
+        update_peak_gpu(res.peak_gpu_alloc_bytes);
         w_lm_t.reset();
         auto logits = gpu_rescale_centered_only(*logits_raw, T, V, cfg.fixed_point_q);
         logits_raw.reset();
@@ -4098,7 +4102,8 @@ UnitS2RunResult unit_run_s2_multilayer_proof(const UnitProverContext& ctx,
 
         std::vector<std::uint8_t> stage_buf;
         stage_buf.reserve(8U * 1024U * 1024U);
-        prove_s2_head_ce_stage(backend, head, run_cfg.targets, d_targets, cfg, stage_buf);
+        prove_s2_head_ce_stage(backend, head, run_cfg.targets, d_targets, cfg, stage_buf,
+                               res.peak_gpu_alloc_bytes);
         flush_stage_bytes(stage_buf);
         update_peak_gpu(res.peak_gpu_alloc_bytes);
         backend.clear_stage();
