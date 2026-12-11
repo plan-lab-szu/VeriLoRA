@@ -75,9 +75,9 @@ class ReusableDeviceBuf {
     std::size_t cap_ = 0;
 };
 
-constexpr uint kIpaPippWinBits = 3U;
-constexpr uint kIpaPippBuckets = (1U << kIpaPippWinBits) - 1U;  // 7
-constexpr uint kIpaPippWindows = 85U;  // 85 * 3 = 255 bits (r < 2^255)
+constexpr uint kIpaPippWinBits = 4U;
+constexpr uint kIpaPippBuckets = 8U;   // Signed 4-bit Booth digits in [-8, +8] -> buckets 1..8
+constexpr uint kIpaPippWindows = 64U;  // 64 * 4 = 256 bits (canonical Fr < 2^255 => carry_64 == 0)
 constexpr uint kIpaPippBlock = 32U;
 constexpr uint kIpaReduceBlock = 128U;
 constexpr uint kIpaFrReduceBlock = 256U;
@@ -101,6 +101,7 @@ struct IpaClaimGpuOut {
 };
 
 struct IpaWorkspace {
+    ~IpaWorkspace() noexcept { release_pinned_noexcept(); }
     std::mutex mu;
     int device = -1;
 
@@ -119,6 +120,37 @@ struct IpaWorkspace {
 
     ReusableDeviceBuf<G1Jacobian_t> d_commit_partial;
     ReusableDeviceBuf<G1Jacobian_t> d_commit_rows;
+
+    IpaRoundGpuOut* h_round_pinned = nullptr;
+    IpaClaimGpuOut* h_claim_pinned = nullptr;
+
+    void ensure_pinned_host() noexcept {
+        if (!h_round_pinned) {
+            if (cudaHostAlloc(reinterpret_cast<void**>(&h_round_pinned),
+                              sizeof(IpaRoundGpuOut), cudaHostAllocDefault) != cudaSuccess) {
+                (void)cudaGetLastError();
+                h_round_pinned = nullptr;
+            }
+        }
+        if (!h_claim_pinned) {
+            if (cudaHostAlloc(reinterpret_cast<void**>(&h_claim_pinned),
+                              sizeof(IpaClaimGpuOut), cudaHostAllocDefault) != cudaSuccess) {
+                (void)cudaGetLastError();
+                h_claim_pinned = nullptr;
+            }
+        }
+    }
+
+    void release_pinned_noexcept() noexcept {
+        if (h_round_pinned) {
+            (void)cudaFreeHost(h_round_pinned);
+            h_round_pinned = nullptr;
+        }
+        if (h_claim_pinned) {
+            (void)cudaFreeHost(h_claim_pinned);
+            h_claim_pinned = nullptr;
+        }
+    }
 
     void bind_current_device() {
         int cur = 0;
@@ -160,6 +192,7 @@ struct IpaWorkspace {
         d_partial_fr_r.release_noexcept();
         d_commit_partial.release_noexcept();
         d_commit_rows.release_noexcept();
+        release_pinned_noexcept();
     }
 
     void detach_all_noexcept() noexcept {
@@ -180,6 +213,8 @@ struct IpaWorkspace {
         d_partial_fr_r.detach_noexcept();
         d_commit_partial.detach_noexcept();
         d_commit_rows.detach_noexcept();
+        h_round_pinned = nullptr;
+        h_claim_pinned = nullptr;
     }
 };
 
@@ -385,10 +420,40 @@ __global__ void unit_ipa_expand_scalars_kernel(const Fr_t* a,
     sc_r[idx] = blstrs__scalar__Scalar_mul(sm_mont, a[nh + i]);
 }
 
-__global__ void unit_ipa_pippenger_w3_smem_lr_kernel(const G1Jacobian_t* g_col,
+__device__ inline Fp_t dev_fp_neg_canonical(const Fp_t& y) {
+    const uint kP[12] = {
+        0xffffaaabU, 0xb9feffffU, 0xb153ffffU, 0x1eabfffeU,
+        0xf6b0f624U, 0x6730d2a0U, 0xf38512bfU, 0x64774b84U,
+        0x434bacd7U, 0x4b1ba7b6U, 0x397fe69aU, 0x1a0111eaU
+    };
+    uint acc = 0U;
+    for (int i = 0; i < 12; ++i) acc |= y.val[i];
+    if (acc == 0U) return y;
+    Fp_t out{};
+    std::int64_t borrow = 0;
+    for (int i = 0; i < 12; ++i) {
+        const std::int64_t diff =
+            static_cast<std::int64_t>(kP[i]) -
+            static_cast<std::int64_t>(y.val[i]) - borrow;
+        if (diff < 0) {
+            out.val[i] = static_cast<uint>(diff + (1LL << 32));
+            borrow = 1;
+        } else {
+            out.val[i] = static_cast<uint>(diff);
+            borrow = 0;
+        }
+    }
+    return out;
+}
+
+// Signed 4-bit non-propagating Booth Pippenger kernel (64 windows x 8 buckets).
+// For canonical 0 <= s < r < 2^255: carry_in(w) = bit(4*w - 1), digit in [-8, +8].
+// When num_groups == 1, writes directly into `out_buf` (which is d_round_out->win_out)
+// and skips the separate window reduction kernel launch completely.
+__global__ void unit_ipa_pippenger_w4_smem_lr_kernel(const G1Jacobian_t* g_col,
                                                      const Fr_t* sc_l,
                                                      const Fr_t* sc_r,
-                                                     G1Jacobian_t* grp_win,
+                                                     G1Jacobian_t* out_buf,
                                                      uint half_w,
                                                      uint nh_shift,
                                                      uint num_groups) {
@@ -402,8 +467,7 @@ __global__ void unit_ipa_pippenger_w3_smem_lr_kernel(const G1Jacobian_t* g_col,
     const uint win = rem - grp * kIpaPippWindows;
     const uint tid = threadIdx.x;
 
-    // 32 * 7 * 144 B = 32,256 B per block; each thread exclusively owns its
-    // own row smem_bkt[tid][0..6], so no cross-thread synchronization is needed.
+    // 32 * 8 * 144 B = 36,864 B per block (fits default 48 KB shared memory).
     __shared__ G1Jacobian_t smem_bkt[kIpaPippBlock][kIpaPippBuckets];
     for (uint b = 0U; b < kIpaPippBuckets; ++b) {
         smem_bkt[tid][b] = blstrs__g1__G1Affine_ZERO;
@@ -417,31 +481,36 @@ __global__ void unit_ipa_pippenger_w3_smem_lr_kernel(const G1Jacobian_t* g_col,
         static_cast<std::uint64_t>(num_groups));
 
     const Fr_t* sc = (is_r == 0U) ? sc_l : sc_r;
-    const uint bit_off = win * kIpaPippWinBits;
+    const uint bit_off = win << 2;
     const uint limb = bit_off >> 5;
     const uint shift = bit_off & 31U;
+    const uint prev_bit = (win > 0U) ? (bit_off - 1U) : 0U;
+    const uint prev_limb = prev_bit >> 5;
+    const uint prev_shift = prev_bit & 31U;
     const uint nh = 1U << nh_shift;
     const uint nh_mask = nh - 1U;
     const Fp_t fp_one = blstrs__fp__Fp_ONE;
 
     for (uint idx = start; idx < end; ++idx) {
         const Fr_t sv = sc[idx];
-        uint bits = sv.val[limb] >> shift;
-        if (shift > 29U && limb < 7U) {
-            bits |= sv.val[limb + 1U] << (32U - shift);
-        }
-        const uint digit = bits & 7U;
-        if (digit == 0U) continue;
+        const uint u_k = (sv.val[limb] >> shift) & 15U;
+        const uint carry_in =
+            (win > 0U) ? ((sv.val[prev_limb] >> prev_shift) & 1U) : 0U;
+        const int raw = static_cast<int>(u_k + carry_in);
+        const int digit = (u_k >= 8U) ? (raw - 16) : raw;
+        if (digit == 0) continue;
         const uint m = idx >> nh_shift;
         const uint i = idx & nh_mask;
         const uint g_idx = (((m << 1) | (is_r ^ 1U)) << nh_shift) | i;
         const G1Jacobian_t g = g_col[g_idx];
-        const uint bi = digit - 1U;
+        const uint bi = static_cast<uint>((digit > 0) ? (digit - 1) : (-digit - 1));
         if (blstrs__fp__Fp_eq(g.z, fp_one)) {
-            const G1Affine_t ga{g.x, g.y};
+            const G1Affine_t ga{g.x, (digit > 0) ? g.y : dev_fp_neg_canonical(g.y)};
             smem_bkt[tid][bi] = blstrs__g1__G1Affine_add_mixed(smem_bkt[tid][bi], ga);
         } else {
-            smem_bkt[tid][bi] = blstrs__g1__G1Affine_add(smem_bkt[tid][bi], g);
+            const G1Jacobian_t gp =
+                (digit > 0) ? g : G1Jacobian_t{g.x, dev_fp_neg_canonical(g.y), g.z};
+            smem_bkt[tid][bi] = blstrs__g1__G1Affine_add(smem_bkt[tid][bi], gp);
         }
     }
 
@@ -455,7 +524,7 @@ __global__ void unit_ipa_pippenger_w3_smem_lr_kernel(const G1Jacobian_t* g_col,
         static_cast<std::size_t>(is_r * kIpaPippWindows + win) *
             static_cast<std::size_t>(num_groups) +
         static_cast<std::size_t>(grp);
-    grp_win[out_idx] = win_sum;
+    out_buf[out_idx] = win_sum;
 }
 
 __global__ void unit_ipa_reduce_w3_windows_kernel(const G1Jacobian_t* grp_win,
@@ -609,11 +678,14 @@ __device__ inline G1Jacobian_t dev_g1_mul_subgroup_fast(const G1Jacobian_t& p,
             negate = true;
         }
     }
+    const bool is_aff = blstrs__fp__Fp_eq(p.z, blstrs__fp__Fp_ONE);
+    const G1Affine_t p_aff{p.x, p.y};
     G1Jacobian_t acc = p;
     for (int bit = msb - 1; bit >= 0; --bit) {
         acc = blstrs__g1__G1Affine_double(acc);
         if ((s.val[bit >> 5] >> (bit & 31)) & 1U) {
-            acc = blstrs__g1__G1Affine_add(acc, p);
+            acc = is_aff ? blstrs__g1__G1Affine_add_mixed(acc, p_aff)
+                         : blstrs__g1__G1Affine_add(acc, p);
         }
     }
     return negate ? dev_g1_neg_canonical(acc) : acc;
@@ -777,13 +849,14 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
 
     const uint half_w = cols >> 1;
     const uint num_groups =
-        std::min<uint>(512U, std::max<uint>(1U, (half_w + 15U) / 16U));
+        std::min<uint>(256U, std::max<uint>(1U, (half_w + 63U) / 64U));
     const uint pipp_threads = 2U * num_groups * kIpaPippWindows;
     const uint pipp_grid = (pipp_threads + kIpaPippBlock - 1U) / kIpaPippBlock;
 
     IpaWorkspace& ws = get_ipa_workspace();
     std::lock_guard<std::mutex> lock(ws.mu);
     ws.bind_current_device();
+    ws.ensure_pinned_host();
 
     if (rows > 1U) {
         ws.d_w_row.ensure(rows, "ipa d_w_row cudaMalloc");
@@ -839,11 +912,13 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
             ws.d_partial_fr_l.get(), &ws.d_claim_out.get()->claim, claim_blocks);
         check_ipa_cuda(cudaGetLastError(), "claim_dot final launch");
     }
-    IpaClaimGpuOut claim_host{};
+    IpaClaimGpuOut claim_stack{};
+    IpaClaimGpuOut* claim_dst = ws.h_claim_pinned ? ws.h_claim_pinned : &claim_stack;
     check_ipa_cuda(
-        cudaMemcpy(&claim_host, ws.d_claim_out.get(), sizeof(IpaClaimGpuOut),
+        cudaMemcpy(claim_dst, ws.d_claim_out.get(), sizeof(IpaClaimGpuOut),
                    cudaMemcpyDeviceToHost),
         "claim D2H");
+    const IpaClaimGpuOut claim_host = *claim_dst;
     if (claim_host.noncanonical != 0) {
         throw UnitProofError("ERR_NONCANONICAL_FR",
                              "non-canonical Fr scalar in GPU IPA witness");
@@ -873,7 +948,8 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
 
     int cur_ab = 0;
     int cur_s = 0;
-    IpaRoundGpuOut round_host{};
+    IpaRoundGpuOut round_stack{};
+    IpaRoundGpuOut* round_dst = ws.h_round_pinned ? ws.h_round_pinned : &round_stack;
     std::vector<verilora_unit::UnitMontJacobian> win_l(kIpaPippWindows);
     std::vector<verilora_unit::UnitMontJacobian> win_r(kIpaPippWindows);
 
@@ -888,14 +964,18 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
             a_cur_ptr, s_cur_ptr, ws.d_sc_l.get(), ws.d_sc_r.get(), half_w, nh_shift);
         check_ipa_cuda(cudaGetLastError(), "expand_scalars launch");
 
-        unit_ipa_pippenger_w3_smem_lr_kernel<<<pipp_grid, kIpaPippBlock>>>(
-            G_col.gpu_data, ws.d_sc_l.get(), ws.d_sc_r.get(), ws.d_grp_win.get(),
+        G1Jacobian_t* pipp_out =
+            (num_groups == 1U) ? ws.d_round_out.get()->win_out : ws.d_grp_win.get();
+        unit_ipa_pippenger_w4_smem_lr_kernel<<<pipp_grid, kIpaPippBlock>>>(
+            G_col.gpu_data, ws.d_sc_l.get(), ws.d_sc_r.get(), pipp_out,
             half_w, nh_shift, num_groups);
-        check_ipa_cuda(cudaGetLastError(), "pippenger_w3_smem_lr launch");
+        check_ipa_cuda(cudaGetLastError(), "pippenger_w4_smem_lr launch");
 
-        unit_ipa_reduce_w3_windows_kernel<<<2U * kIpaPippWindows, kIpaReduceBlock>>>(
-            ws.d_grp_win.get(), ws.d_round_out.get()->win_out, num_groups);
-        check_ipa_cuda(cudaGetLastError(), "reduce_w3_windows launch");
+        if (num_groups > 1U) {
+            unit_ipa_reduce_w3_windows_kernel<<<2U * kIpaPippWindows, kIpaReduceBlock>>>(
+                ws.d_grp_win.get(), ws.d_round_out.get()->win_out, num_groups);
+            check_ipa_cuda(cudaGetLastError(), "reduce_w4_windows launch");
+        }
 
         const uint lr_blocks = std::min<uint>(
             kIpaMaxFrReduceBlocks, (nh + kIpaFrReduceBlock - 1U) / kIpaFrReduceBlock);
@@ -918,9 +998,10 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
         }
 
         check_ipa_cuda(
-            cudaMemcpy(&round_host, ws.d_round_out.get(), sizeof(IpaRoundGpuOut),
+            cudaMemcpy(round_dst, ws.d_round_out.get(), sizeof(IpaRoundGpuOut),
                        cudaMemcpyDeviceToHost),
             "ipa round output D2H");
+        const IpaRoundGpuOut& round_host = *round_dst;
 
         for (uint win = 0U; win < kIpaPippWindows; ++win) {
             const G1Jacobian_t& wl = round_host.win_out[win];

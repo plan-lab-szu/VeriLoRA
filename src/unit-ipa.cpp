@@ -256,16 +256,11 @@ UnitIpaProof unit_ipa_deserialize(const std::uint8_t* data,
     std::size_t off = 0;
     out.claim = fr_from_bytes_le32(data + off);
     off += 32;
-    out.L.resize(d);
-    for (std::size_t k = 0; k < d; ++k) {
-        out.L[k] = g1_from_bytes_aff96(data + off);
-        off += 96;
-    }
-    out.R.resize(d);
-    for (std::size_t k = 0; k < d; ++k) {
-        out.R[k] = g1_from_bytes_aff96(data + off);
-        off += 96;
-    }
+    const std::vector<UnitG1Affine> lr_pts =
+        g1_batch_from_bytes_aff96(data + off, 2U * d);
+    off += 192U * d;
+    out.L.assign(lr_pts.begin(), lr_pts.begin() + static_cast<std::ptrdiff_t>(d));
+    out.R.assign(lr_pts.begin() + static_cast<std::ptrdiff_t>(d), lr_pts.end());
     out.a_final = fr_from_bytes_le32(data + off);
     return out;
 }

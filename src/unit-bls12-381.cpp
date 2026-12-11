@@ -3,10 +3,13 @@
 #include "sha256.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <system_error>
 #include <thread>
@@ -512,11 +515,179 @@ inline JacMont jac_mul_u64(const JacMont& base, u64 scalar) noexcept {
     if (jac_is_inf(base) || scalar == 0) return jac_inf();
     JacMont acc = jac_inf();
     for (int bit = 63; bit >= 0; --bit) {
-        acc = jac_double(acc);
+        if (!jac_is_inf(acc)) acc = jac_double(acc);
         if ((scalar >> bit) & 1ULL) acc = jac_add(acc, base);
     }
     return acc;
 }
+
+inline JacMont jac_mul_u64_affine(const U384& bx, const U384& by, u64 scalar) noexcept {
+    if (scalar == 0) return jac_inf();
+    JacMont acc = jac_inf();
+    for (int bit = 63; bit >= 0; --bit) {
+        if (!jac_is_inf(acc)) acc = jac_double(acc);
+        if ((scalar >> bit) & 1ULL) acc = jac_add_mixed(acc, bx, by);
+    }
+    return acc;
+}
+
+// Persistent caller-serialized CPU worker pool used by leaf batch primitives
+// (affine G1 deserialization, Montgomery Jacobian batch conversion, IPA L/R
+// window combination, Pippenger MSM, and safe generator derivation).
+// Zero per-call OS thread creation; deterministic exception ordering; no nested
+// parallel_for calls permitted.
+class PersistentCpuPool {
+   public:
+    static PersistentCpuPool& instance() {
+        static PersistentCpuPool pool;
+        return pool;
+    }
+
+    std::size_t max_parallelism() noexcept {
+        std::lock_guard<std::mutex> call_lk(call_mu_);
+        ensure_started_locked();
+        return slots_.size() + 1U;
+    }
+
+    void parallel_for(std::size_t num_tasks,
+                      const std::function<void(std::size_t)>& fn) {
+        if (num_tasks == 0U) return;
+        if (num_tasks == 1U) {
+            fn(0U);
+            return;
+        }
+        std::lock_guard<std::mutex> call_lk(call_mu_);
+        ensure_started_locked();
+        const std::size_t active = std::min(num_tasks, slots_.size() + 1U);
+        if (active <= 1U) {
+            for (std::size_t i = 0; i < num_tasks; ++i) fn(i);
+            return;
+        }
+
+        const std::size_t helper_count = active - 1U;
+        std::vector<std::exception_ptr> errs(active);
+        task_fn_ = &fn;
+        task_count_ = num_tasks;
+        active_threads_ = active;
+        errs_ = &errs;
+        remaining_.store(helper_count, std::memory_order_release);
+
+        // Wake ONLY the exact `helper_count` workers needed (zero thundering herd).
+        for (std::size_t w = 0; w < helper_count; ++w) {
+            WorkerSlot& s = *slots_[w];
+            {
+                std::lock_guard<std::mutex> slk(s.mu);
+                s.has_job = true;
+            }
+            s.cv.notify_one();
+        }
+
+        // Calling thread executes stride lane 0.
+        try {
+            for (std::size_t i = 0; i < num_tasks; i += active) {
+                fn(i);
+            }
+        } catch (...) {
+            errs[0] = std::current_exception();
+        }
+
+        if (remaining_.load(std::memory_order_acquire) != 0U) {
+            std::unique_lock<std::mutex> dlk(done_mu_);
+            done_cv_.wait(dlk, [this]() {
+                return remaining_.load(std::memory_order_acquire) == 0U;
+            });
+        }
+        task_fn_ = nullptr;
+        errs_ = nullptr;
+
+        for (std::exception_ptr& err : errs) {
+            if (err) std::rethrow_exception(err);
+        }
+    }
+
+   private:
+    struct WorkerSlot {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool has_job = false;
+        bool stop = false;
+        std::thread th;
+    };
+
+    PersistentCpuPool() = default;
+    ~PersistentCpuPool() noexcept {
+        for (auto& sp : slots_) {
+            {
+                std::lock_guard<std::mutex> slk(sp->mu);
+                sp->stop = true;
+            }
+            sp->cv.notify_one();
+        }
+        for (auto& sp : slots_) {
+            if (sp->th.joinable()) sp->th.join();
+        }
+    }
+
+    void ensure_started_locked() noexcept {
+        if (started_) return;
+        started_ = true;
+        const unsigned hw = std::thread::hardware_concurrency();
+        const std::size_t desired_total =
+            (hw <= 1U) ? 1U : std::min<std::size_t>(hw, 24U);
+        const std::size_t desired_helpers = desired_total - 1U;
+        slots_.reserve(desired_helpers);
+        for (std::size_t w = 0; w < desired_helpers; ++w) {
+            const std::size_t lane = w + 1U;
+            std::unique_ptr<WorkerSlot> slot(new WorkerSlot());
+            WorkerSlot* raw = slot.get();
+            try {
+                raw->th = std::thread([this, raw, lane]() { worker_loop(raw, lane); });
+                slots_.push_back(std::move(slot));
+            } catch (const std::system_error&) {
+                break;
+            }
+        }
+    }
+
+    void worker_loop(WorkerSlot* slot, std::size_t lane) noexcept {
+        std::unique_lock<std::mutex> slk(slot->mu);
+        for (;;) {
+            slot->cv.wait(slk, [slot]() { return slot->stop || slot->has_job; });
+            if (slot->stop) return;
+            slot->has_job = false;
+            slk.unlock();
+
+            const std::function<void(std::size_t)>* fn = task_fn_;
+            const std::size_t n = task_count_;
+            const std::size_t active = active_threads_;
+            std::vector<std::exception_ptr>* errs = errs_;
+            try {
+                for (std::size_t i = lane; i < n; i += active) {
+                    (*fn)(i);
+                }
+            } catch (...) {
+                (*errs)[lane] = std::current_exception();
+            }
+
+            if (remaining_.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
+                std::lock_guard<std::mutex> dlk(done_mu_);
+                done_cv_.notify_one();
+            }
+            slk.lock();
+        }
+    }
+
+    std::mutex call_mu_;
+    std::mutex done_mu_;
+    std::condition_variable done_cv_;
+    std::vector<std::unique_ptr<WorkerSlot>> slots_;
+    bool started_ = false;
+    const std::function<void(std::size_t)>* task_fn_ = nullptr;
+    std::size_t task_count_ = 0U;
+    std::size_t active_threads_ = 0U;
+    std::vector<std::exception_ptr>* errs_ = nullptr;
+    std::atomic<std::size_t> remaining_{0U};
+};
 
 inline JacMont jac_mul_u128(const JacMont& base, const std::array<u64, 2>& scalar) noexcept {
     if (jac_is_inf(base) || (scalar[0] == 0 && scalar[1] == 0)) return jac_inf();
@@ -845,17 +1016,25 @@ bool g1_is_on_curve(const UnitG1Affine& point) noexcept {
     return lhs == rhs;
 }
 
-bool g1_is_in_subgroup(const UnitG1Affine& point) noexcept {
-    if (point.infinity) return fp_is_zero(point.x) && fp_is_zero(point.y);
-    if (!g1_is_on_curve(point)) return false;
+inline bool g1_mont_is_in_subgroup_on_curve(const U384& xm, const U384& ym) noexcept {
     // Endomorphism prime-order subgroup check (VLUNIT v1.0 Section 2.2):
-    // [-x0^2] P == (beta_endo * x, y) using full-curve mul by |x0| twice + neg.
-    const JacMont p_jac = affine_to_jac(point);
-    const JacMont q1 = jac_mul_u64(p_jac, kAbsX0);
+    // [-x0^2] P == (beta_endo * x, y) using mixed-affine mul for q1 = [|x0|]P.
+    const JacMont q1 = jac_mul_u64_affine(xm, ym, kAbsX0);
     const JacMont q2 = jac_mul_u64(q1, kAbsX0);
     const JacMont neg_x0_sq_p = jac_neg(q2);
-    const JacMont psi_p{fp_mont_mul(p_jac.x, kFpBetaEndoMont), p_jac.y, kFpR};
+    const JacMont psi_p{fp_mont_mul(xm, kFpBetaEndoMont), ym, kFpR};
     return jac_equal(neg_x0_sq_p, psi_p);
+}
+
+bool g1_is_in_subgroup(const UnitG1Affine& point) noexcept {
+    if (point.infinity) return fp_is_zero(point.x) && fp_is_zero(point.y);
+    if (!fp_is_canonical(point.x) || !fp_is_canonical(point.y)) return false;
+    const U384 xm = fp_to_mont(fp_to_u384(point.x));
+    const U384 ym = fp_to_mont(fp_to_u384(point.y));
+    const U384 lhs = fp_mont_sqr(ym);
+    const U384 rhs = fp_mont_add(fp_mont_mul(fp_mont_sqr(xm), xm), kFpFourMont);
+    if (lhs != rhs) return false;
+    return g1_mont_is_in_subgroup_on_curve(xm, ym);
 }
 
 void g1_validate_or_throw(const UnitG1Affine& point) {
@@ -870,11 +1049,16 @@ void g1_validate_or_throw(const UnitG1Affine& point) {
         }
         return;
     }
-    if (!g1_is_on_curve(point)) {
+    // Single-pass Montgomery conversion + curve equation + prime-order subgroup check.
+    const U384 xm = fp_to_mont(fp_to_u384(point.x));
+    const U384 ym = fp_to_mont(fp_to_u384(point.y));
+    const U384 lhs = fp_mont_sqr(ym);
+    const U384 rhs = fp_mont_add(fp_mont_mul(fp_mont_sqr(xm), xm), kFpFourMont);
+    if (lhs != rhs) {
         throw UnitProofError("ERR_POINT_NOT_ON_CURVE",
                              "G1 point does not satisfy y^2 = x^3 + 4");
     }
-    if (!g1_is_in_subgroup(point)) {
+    if (!g1_mont_is_in_subgroup_on_curve(xm, ym)) {
         throw UnitProofError("ERR_POINT_NOT_IN_SUBGROUP",
                              "G1 point failed prime-order subgroup check");
     }
@@ -908,50 +1092,21 @@ std::vector<UnitG1Affine> g1_batch_from_bytes_aff96(const std::uint8_t* bytes,
     if (!bytes) {
         throw UnitProofError("ERR_BOUNDS", "null G1 affine batch pointer");
     }
-    const unsigned hw = std::thread::hardware_concurrency();
-    const std::size_t max_threads = hw == 0 ? 1 : std::min<std::size_t>(hw, 32);
-    const std::size_t threads =
-        (count < 128) ? 1 : std::max<std::size_t>(1, std::min(max_threads, count / 64));
-    if (threads <= 1) {
+    if (count < 4U) {
         for (std::size_t i = 0; i < count; ++i) {
             out[i] = g1_from_bytes_aff96(bytes + i * 96U);
         }
         return out;
     }
-
-    std::vector<std::exception_ptr> errors(threads);
-    {
-        struct AffBatchJoiner {
-            std::vector<std::thread> ths;
-            ~AffBatchJoiner() noexcept {
-                for (std::thread& th : ths) {
-                    if (th.joinable()) th.join();
-                }
-            }
-        } pool;
-        pool.ths.reserve(threads);
-        for (std::size_t t = 0; t < threads; ++t) {
-            const std::size_t begin = (count * t) / threads;
-            const std::size_t end = (count * (t + 1)) / threads;
-            auto task = [&, t, begin, end]() {
-                try {
-                    for (std::size_t i = begin; i < end; ++i) {
-                        out[i] = g1_from_bytes_aff96(bytes + i * 96U);
-                    }
-                } catch (...) {
-                    errors[t] = std::current_exception();
-                }
-            };
-            try {
-                pool.ths.emplace_back(task);
-            } catch (const std::system_error&) {
-                task();
-            }
+    PersistentCpuPool& pool = PersistentCpuPool::instance();
+    const std::size_t chunks = std::min(pool.max_parallelism(), count);
+    pool.parallel_for(chunks, [&](std::size_t t) {
+        const std::size_t begin = (count * t) / chunks;
+        const std::size_t end = (count * (t + 1U)) / chunks;
+        for (std::size_t i = begin; i < end; ++i) {
+            out[i] = g1_from_bytes_aff96(bytes + i * 96U);
         }
-    }
-    for (std::exception_ptr& err : errors) {
-        if (err) std::rethrow_exception(err);
-    }
+    });
     return out;
 }
 
@@ -987,58 +1142,102 @@ UnitG1Affine g1_from_mont_jacobian_checked(const std::uint32_t x[12],
     return affine;
 }
 
+namespace {
+
+void convert_mont_jacobian_chunk_checked(const UnitMontJacobian* points,
+                                         UnitG1Affine* out,
+                                         std::size_t begin,
+                                         std::size_t end) {
+    const std::size_t len = end - begin;
+    if (len == 0U) return;
+    // Montgomery batch Z-inversion across all finite points in [begin, end):
+    // 1 fp_mont_inv per chunk instead of 1 per point, while preserving exact
+    // canonicality, unique Z==0 infinity representation, on-curve, and prime-order
+    // subgroup checks for every element.
+    std::vector<std::size_t> fin_idx;
+    std::vector<U384> fin_x, fin_y, fin_z, prefix;
+    fin_idx.reserve(len);
+    fin_x.reserve(len);
+    fin_y.reserve(len);
+    fin_z.reserve(len);
+    prefix.reserve(len);
+    U384 prod = kFpR;
+    for (std::size_t i = begin; i < end; ++i) {
+        UnitFp xm{}, ym{}, zm{};
+        for (std::size_t l = 0; l < 12; ++l) {
+            xm.limbs[l] = points[i].x[l];
+            ym.limbs[l] = points[i].y[l];
+            zm.limbs[l] = points[i].z[l];
+        }
+        if (!fp_is_canonical(xm) || !fp_is_canonical(ym) || !fp_is_canonical(zm)) {
+            throw UnitProofError("ERR_NONCANONICAL_FP",
+                                 "non-canonical base field element");
+        }
+        const U384 xu = fp_to_u384(xm);
+        const U384 yu = fp_to_u384(ym);
+        const U384 zu = fp_to_u384(zm);
+        if (limbs_is_zero(zu)) {
+            if (limbs_is_zero(xu) && yu == kFpR) {
+                out[i] = g1_infinity();
+            } else {
+                throw UnitProofError("ERR_POINT_NOT_ON_CURVE",
+                                     "non-canonical Jacobian infinity representation");
+            }
+        } else {
+            fin_idx.push_back(i);
+            fin_x.push_back(xu);
+            fin_y.push_back(yu);
+            fin_z.push_back(zu);
+            prod = fp_mont_mul(prod, zu);
+            prefix.push_back(prod);
+        }
+    }
+    const std::size_t n_fin = fin_idx.size();
+    if (n_fin == 0U) return;
+    U384 inv_acc = fp_mont_inv(prod);
+    for (std::size_t k = n_fin; k > 0U; --k) {
+        const std::size_t j = k - 1U;
+        const U384 z_inv = (j > 0U) ? fp_mont_mul(prefix[j - 1U], inv_acc) : inv_acc;
+        inv_acc = fp_mont_mul(inv_acc, fin_z[j]);
+        const U384 z_inv2 = fp_mont_sqr(z_inv);
+        const U384 z_inv3 = fp_mont_mul(z_inv2, z_inv);
+        const U384 ax_m = fp_mont_mul(fin_x[j], z_inv2);
+        const U384 ay_m = fp_mont_mul(fin_y[j], z_inv3);
+        const U384 lhs = fp_mont_sqr(ay_m);
+        const U384 rhs = fp_mont_add(fp_mont_mul(fp_mont_sqr(ax_m), ax_m), kFpFourMont);
+        if (lhs != rhs) {
+            throw UnitProofError("ERR_POINT_NOT_ON_CURVE",
+                                 "G1 point does not satisfy y^2 = x^3 + 4");
+        }
+        if (!g1_mont_is_in_subgroup_on_curve(ax_m, ay_m)) {
+            throw UnitProofError("ERR_POINT_NOT_IN_SUBGROUP",
+                                 "G1 point failed prime-order subgroup check");
+        }
+        out[fin_idx[j]] = UnitG1Affine{
+            u384_to_fp(fp_from_mont(ax_m)),
+            u384_to_fp(fp_from_mont(ay_m)),
+            false};
+    }
+}
+
+}  // namespace
+
 std::vector<UnitG1Affine> g1_batch_from_mont_jacobian_checked(
     const std::vector<UnitMontJacobian>& points) {
     const std::size_t count = points.size();
     std::vector<UnitG1Affine> out(count);
     if (count == 0) return out;
-    const unsigned hw = std::thread::hardware_concurrency();
-    const std::size_t max_threads = hw == 0 ? 1 : std::min<std::size_t>(hw, 32);
-    const std::size_t threads =
-        (count < 128) ? 1 : std::max<std::size_t>(1, std::min(max_threads, count / 64));
-    if (threads <= 1) {
-        for (std::size_t i = 0; i < count; ++i) {
-            out[i] = g1_from_mont_jacobian_checked(
-                points[i].x.data(), points[i].y.data(), points[i].z.data());
-        }
+    if (count < 4U) {
+        convert_mont_jacobian_chunk_checked(points.data(), out.data(), 0U, count);
         return out;
     }
-
-    std::vector<std::exception_ptr> errors(threads);
-    {
-        struct BatchJoiner {
-            std::vector<std::thread> ths;
-            ~BatchJoiner() noexcept {
-                for (std::thread& th : ths) {
-                    if (th.joinable()) th.join();
-                }
-            }
-        } pool;
-        pool.ths.reserve(threads);
-        for (std::size_t t = 0; t < threads; ++t) {
-            const std::size_t begin = (count * t) / threads;
-            const std::size_t end = (count * (t + 1)) / threads;
-            auto task = [&, t, begin, end]() {
-                try {
-                    for (std::size_t i = begin; i < end; ++i) {
-                        out[i] = g1_from_mont_jacobian_checked(
-                            points[i].x.data(), points[i].y.data(),
-                            points[i].z.data());
-                    }
-                } catch (...) {
-                    errors[t] = std::current_exception();
-                }
-            };
-            try {
-                pool.ths.emplace_back(task);
-            } catch (const std::system_error&) {
-                task();
-            }
-        }
-    }
-    for (std::exception_ptr& err : errors) {
-        if (err) std::rethrow_exception(err);
-    }
+    PersistentCpuPool& pool = PersistentCpuPool::instance();
+    const std::size_t chunks = std::min(pool.max_parallelism(), count);
+    pool.parallel_for(chunks, [&](std::size_t t) {
+        const std::size_t begin = (count * t) / chunks;
+        const std::size_t end = (count * (t + 1U)) / chunks;
+        convert_mont_jacobian_chunk_checked(points.data(), out.data(), begin, end);
+    });
     return out;
 }
 
@@ -1114,13 +1313,14 @@ JacMont combine_windows_with_uprime_jac(const UnitMontJacobian* windows,
                                         unsigned window_bits,
                                         const UnitIpaUPrimeTable& tbl,
                                         const U256& scalar_u256) {
-    if (window_bits != 3U) {
+    if (window_bits != 3U && window_bits != 4U) {
         throw UnitProofError("ERR_BOUNDS",
-                             "g1_combine_ipa_lr_checked requires window_bits == 3");
+                             "g1_combine_ipa_lr_checked requires window_bits in {3, 4}");
     }
-    if (count < 85U) {
+    const std::size_t min_windows = (window_bits == 3U) ? 85U : 64U;
+    if (count < min_windows) {
         throw UnitProofError("ERR_BOUNDS",
-                             "g1_combine_ipa_lr_checked requires count >= 85 (255-bit Fr)");
+                             "g1_combine_ipa_lr_checked window count insufficient for 255-bit Fr");
     }
     if (!windows) {
         throw UnitProofError("ERR_BOUNDS",
@@ -1134,6 +1334,9 @@ JacMont combine_windows_with_uprime_jac(const UnitMontJacobian* windows,
             acc = jac_double(acc);
             acc = jac_double(acc);
             acc = jac_double(acc);
+            if (window_bits == 4U) {
+                acc = jac_double(acc);
+            }
         }
         const std::size_t idx = w - 1U;
         const UnitMontJacobian& cur_in = windows[idx];
@@ -1172,136 +1375,40 @@ JacMont combine_windows_with_uprime_jac(const UnitMontJacobian* windows,
             acc = jac_add(acc, JacMont{xu, yu, zu});
         }
         if (use_uprime) {
-            const unsigned bit_off = static_cast<unsigned>(idx * 3U);
-            if (bit_off < 256U) {
-                const unsigned width = std::min<unsigned>(3U, 256U - bit_off);
-                const std::uint32_t digit = extract_window(scalar_u256, bit_off, width);
-                if (digit != 0U) {
-                    acc = jac_add_mixed(acc, tbl.x_mont[digit - 1U], tbl.y_mont[digit - 1U]);
+            if (window_bits == 3U) {
+                const unsigned bit_off = static_cast<unsigned>(idx * 3U);
+                if (bit_off < 256U) {
+                    const unsigned width = std::min<unsigned>(3U, 256U - bit_off);
+                    const std::uint32_t digit = extract_window(scalar_u256, bit_off, width);
+                    if (digit != 0U) {
+                        acc = jac_add_mixed(acc, tbl.x_mont[digit - 1U], tbl.y_mont[digit - 1U]);
+                    }
+                }
+            } else if (idx < 64U) {
+                // Non-propagating signed 4-bit Booth digit in [-8, +8]:
+                // carry_in = bit(4*idx - 1), valid for every canonical 0 <= s < r < 2^255.
+                const unsigned bit_off = static_cast<unsigned>(idx * 4U);
+                const int u_k = static_cast<int>(extract_window(scalar_u256, bit_off, 4U));
+                const int carry_in = (idx == 0U)
+                                         ? 0
+                                         : static_cast<int>(
+                                               extract_window(scalar_u256, bit_off - 1U, 1U));
+                const int raw = u_k + carry_in;
+                const int digit = (u_k >= 8) ? (raw - 16) : raw;
+                if (digit > 0) {
+                    acc = jac_add_mixed(
+                        acc, tbl.x_mont[static_cast<std::size_t>(digit - 1)],
+                        tbl.y_mont[static_cast<std::size_t>(digit - 1)]);
+                } else if (digit < 0) {
+                    acc = jac_add_mixed(
+                        acc, tbl.x_mont[static_cast<std::size_t>(-digit - 1)],
+                        tbl.neg_y_mont[static_cast<std::size_t>(-digit - 1)]);
                 }
             }
         }
     }
     return acc;
 }
-
-class DualCombineHelper {
-   public:
-    DualCombineHelper() = default;
-    ~DualCombineHelper() noexcept {
-        std::unique_lock<std::mutex> lk(mu_);
-        if (!started_) return;
-        stop_ = true;
-        lk.unlock();
-        cv_start_.notify_one();
-        if (th_.joinable()) th_.join();
-    }
-
-    void run_pair(const UnitMontJacobian* win_l,
-                  const UnitMontJacobian* win_r,
-                  std::size_t count,
-                  unsigned window_bits,
-                  const UnitIpaUPrimeTable& tbl,
-                  const U256& c_l,
-                  const U256& c_r,
-                  JacMont& acc_l_out,
-                  JacMont& acc_r_out) {
-        // Serialize concurrent callers across the full handoff + wait cycle so
-        // no second caller can overwrite job slots or consume another's result.
-        std::lock_guard<std::mutex> call_lk(call_mu_);
-        std::unique_lock<std::mutex> lk(mu_);
-        if (!started_ && !spawn_failed_) {
-            try {
-                th_ = std::thread([this]() { worker_loop(); });
-                started_ = true;
-            } catch (const std::system_error&) {
-                spawn_failed_ = true;
-            }
-        }
-        if (!started_) {
-            lk.unlock();
-            acc_l_out = combine_windows_with_uprime_jac(win_l, count, window_bits, tbl, c_l);
-            acc_r_out = combine_windows_with_uprime_jac(win_r, count, window_bits, tbl, c_r);
-            return;
-        }
-        job_win_ = win_r;
-        job_count_ = count;
-        job_wbits_ = window_bits;
-        job_tbl_ = &tbl;
-        job_sc_ = c_r;
-        job_err_ = nullptr;
-        job_done_ = false;
-        job_ready_ = true;
-        lk.unlock();
-        cv_start_.notify_one();
-
-        std::exception_ptr err_l;
-        try {
-            acc_l_out = combine_windows_with_uprime_jac(win_l, count, window_bits, tbl, c_l);
-        } catch (...) {
-            err_l = std::current_exception();
-        }
-
-        lk.lock();
-        cv_done_.wait(lk, [this]() { return job_done_; });
-        acc_r_out = job_res_;
-        std::exception_ptr err_r = job_err_;
-        lk.unlock();
-
-        if (err_l) std::rethrow_exception(err_l);
-        if (err_r) std::rethrow_exception(err_r);
-    }
-
-   private:
-    void worker_loop() {
-        std::unique_lock<std::mutex> lk(mu_);
-        for (;;) {
-            cv_start_.wait(lk, [this]() { return stop_ || job_ready_; });
-            if (stop_) return;
-            job_ready_ = false;
-            const UnitMontJacobian* w = job_win_;
-            const std::size_t cnt = job_count_;
-            const unsigned wb = job_wbits_;
-            const UnitIpaUPrimeTable* tbl = job_tbl_;
-            const U256 sc = job_sc_;
-            lk.unlock();
-
-            JacMont res{};
-            std::exception_ptr err;
-            try {
-                res = combine_windows_with_uprime_jac(w, cnt, wb, *tbl, sc);
-            } catch (...) {
-                err = std::current_exception();
-            }
-
-            lk.lock();
-            job_res_ = res;
-            job_err_ = err;
-            job_done_ = true;
-            lk.unlock();
-            cv_done_.notify_one();
-            lk.lock();
-        }
-    }
-
-    std::mutex call_mu_;
-    std::mutex mu_;
-    std::condition_variable cv_start_;
-    std::condition_variable cv_done_;
-    std::thread th_;
-    bool started_ = false;
-    bool spawn_failed_ = false;
-    bool stop_ = false;
-    bool job_ready_ = false;
-    bool job_done_ = false;
-    const UnitMontJacobian* job_win_ = nullptr;
-    std::size_t job_count_ = 0;
-    unsigned job_wbits_ = 0;
-    const UnitIpaUPrimeTable* job_tbl_ = nullptr;
-    U256 job_sc_{};
-    JacMont job_res_{};
-    std::exception_ptr job_err_{};
-};
 
 }  // namespace
 
@@ -1310,29 +1417,31 @@ UnitIpaUPrimeTable g1_build_ipa_uprime_table(const UnitG1Affine& u_prime) {
     UnitIpaUPrimeTable tbl{};
     if (u_prime.infinity) return tbl;
     const JacMont base = affine_to_jac(u_prime);
-    JacMont pts[7];
+    JacMont pts[8];
     pts[0] = base;
     pts[1] = jac_double(base);
-    for (int i = 2; i < 7; ++i) {
+    for (int i = 2; i < 8; ++i) {
         pts[i] = jac_add_mixed(pts[i - 1], base.x, base.y);
     }
-    // Batch invert Z coordinates of pts[1..6] with 1 fp_mont_inv!
+    // Batch invert Z coordinates of pts[1..7] with 1 fp_mont_inv!
     tbl.x_mont[0] = base.x;
     tbl.y_mont[0] = base.y;
-    U384 prefix[6];
+    tbl.neg_y_mont[0] = fp_mont_neg(base.y);
+    U384 prefix[7];
     U384 prod = kFpR;
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 7; ++i) {
         prod = fp_mont_mul(prod, pts[i + 1].z);
         prefix[i] = prod;
     }
     U384 inv_acc = fp_mont_inv(prod);
-    for (int i = 5; i >= 0; --i) {
+    for (int i = 6; i >= 0; --i) {
         const U384 z_inv = (i > 0) ? fp_mont_mul(prefix[i - 1], inv_acc) : inv_acc;
         inv_acc = fp_mont_mul(inv_acc, pts[i + 1].z);
         const U384 z_inv2 = fp_mont_sqr(z_inv);
         const U384 z_inv3 = fp_mont_mul(z_inv2, z_inv);
         tbl.x_mont[i + 1] = fp_mont_mul(pts[i + 1].x, z_inv2);
         tbl.y_mont[i + 1] = fp_mont_mul(pts[i + 1].y, z_inv3);
+        tbl.neg_y_mont[i + 1] = fp_mont_neg(tbl.y_mont[i + 1]);
     }
     tbl.valid = true;
     return tbl;
@@ -1351,10 +1460,17 @@ void g1_combine_ipa_lr_checked(const UnitMontJacobian* win_l,
         throw UnitProofError("ERR_NONCANONICAL_FR",
                              "non-canonical Fr scalar in g1_combine_ipa_lr_checked");
     }
-    static DualCombineHelper helper;
+    const U256 cl_u = fr_to_u256(c_l);
+    const U256 cr_u = fr_to_u256(c_r);
     JacMont acc_l{}, acc_r{};
-    helper.run_pair(win_l, win_r, count, window_bits, uprime_tbl,
-                    fr_to_u256(c_l), fr_to_u256(c_r), acc_l, acc_r);
+    PersistentCpuPool& pool = PersistentCpuPool::instance();
+    pool.parallel_for(2U, [&](std::size_t side) {
+        if (side == 0U) {
+            acc_l = combine_windows_with_uprime_jac(win_l, count, window_bits, uprime_tbl, cl_u);
+        } else {
+            acc_r = combine_windows_with_uprime_jac(win_r, count, window_bits, uprime_tbl, cr_u);
+        }
+    });
 
     const bool l_inf = jac_is_inf(acc_l);
     const bool r_inf = jac_is_inf(acc_r);
@@ -1379,8 +1495,10 @@ void g1_combine_ipa_lr_checked(const UnitMontJacobian* win_l,
         L_out = jac_to_affine(acc_l);
         R_out = jac_to_affine(acc_r);
     }
-    g1_validate_or_throw(L_out);
-    g1_validate_or_throw(R_out);
+    // Validate L_out and R_out prime-order subgroup membership in parallel.
+    pool.parallel_for(2U, [&](std::size_t side) {
+        g1_validate_or_throw(side == 0U ? L_out : R_out);
+    });
 }
 
 void g1_to_mont_jacobian(const UnitG1Affine& point,
@@ -1501,19 +1619,10 @@ UnitG1Affine g1_msm_range(const UnitG1Affine* points,
 std::size_t worker_count_for(std::size_t work_items, std::size_t min_per_worker) {
     if (work_items < min_per_worker * 2) return 1;
     const unsigned hw = std::thread::hardware_concurrency();
-    const std::size_t max_threads = hw == 0 ? 1 : std::min<std::size_t>(hw, 32);
+    const std::size_t max_threads = hw == 0 ? 1 : std::min<std::size_t>(hw, 24);
     const std::size_t needed = work_items / min_per_worker;
     return std::max<std::size_t>(1, std::min(max_threads, needed));
 }
-
-struct ThreadPoolJoiner {
-    std::vector<std::thread> threads;
-    ~ThreadPoolJoiner() noexcept {
-        for (std::thread& th : threads) {
-            if (th.joinable()) th.join();
-        }
-    }
-};
 
 }  // namespace
 
@@ -1583,38 +1692,21 @@ UnitG1Affine g1_msm(const std::vector<UnitG1Affine>& points,
         }
     };
 
+    PersistentCpuPool& pool = PersistentCpuPool::instance();
     if (prep_threads <= 1) {
         prep_chunk(0, n);
     } else {
-        std::vector<std::exception_ptr> errs(prep_threads);
-        {
-            ThreadPoolJoiner pool;
-            pool.threads.reserve(prep_threads);
-            for (std::size_t t = 0; t < prep_threads; ++t) {
-                const std::size_t b = (n * t) / prep_threads;
-                const std::size_t e = (n * (t + 1)) / prep_threads;
-                auto fn = [&, t, b, e]() {
-                    try {
-                        prep_chunk(b, e);
-                    } catch (...) {
-                        errs[t] = std::current_exception();
-                    }
-                };
-                try {
-                    pool.threads.emplace_back(fn);
-                } catch (const std::system_error&) {
-                    fn();
-                }
-            }
-        }
-        for (std::exception_ptr& err : errs) {
-            if (err) std::rethrow_exception(err);
-        }
+        const std::size_t chunks = std::min(pool.max_parallelism(), prep_threads);
+        pool.parallel_for(chunks, [&](std::size_t t) {
+            const std::size_t b = (n * t) / chunks;
+            const std::size_t e = (n * (t + 1U)) / chunks;
+            prep_chunk(b, e);
+        });
     }
 
     std::vector<JacMont> win_sums(num_windows, jac_inf());
     const std::size_t win_threads =
-        std::max<std::size_t>(1, std::min<std::size_t>(max_threads, num_windows));
+        std::max<std::size_t>(1, std::min<std::size_t>(pool.max_parallelism(), num_windows));
     auto run_windows = [&](unsigned w_begin, unsigned w_end) {
         std::vector<JacMont> buckets(half);
         for (unsigned w = w_begin; w < w_end; ++w) {
@@ -1647,30 +1739,11 @@ UnitG1Affine g1_msm(const std::vector<UnitG1Affine>& points,
     if (win_threads <= 1) {
         run_windows(0, num_windows);
     } else {
-        std::vector<std::exception_ptr> errs(win_threads);
-        {
-            ThreadPoolJoiner pool;
-            pool.threads.reserve(win_threads);
-            for (std::size_t t = 0; t < win_threads; ++t) {
-                const unsigned wb = static_cast<unsigned>((num_windows * t) / win_threads);
-                const unsigned we = static_cast<unsigned>((num_windows * (t + 1)) / win_threads);
-                auto fn = [&, t, wb, we]() {
-                    try {
-                        run_windows(wb, we);
-                    } catch (...) {
-                        errs[t] = std::current_exception();
-                    }
-                };
-                try {
-                    pool.threads.emplace_back(fn);
-                } catch (const std::system_error&) {
-                    fn();
-                }
-            }
-        }
-        for (std::exception_ptr& err : errs) {
-            if (err) std::rethrow_exception(err);
-        }
+        pool.parallel_for(win_threads, [&](std::size_t t) {
+            const unsigned wb = static_cast<unsigned>((num_windows * t) / win_threads);
+            const unsigned we = static_cast<unsigned>((num_windows * (t + 1U)) / win_threads);
+            run_windows(wb, we);
+        });
     }
 
     JacMont total = jac_inf();
@@ -1777,34 +1850,17 @@ std::vector<UnitG1Affine> derive_safe_generators_range(
         return out;
     }
 
-    std::vector<std::exception_ptr> errors(threads);
-    {
-        ThreadPoolJoiner pool;
-        pool.threads.reserve(threads);
-        for (std::size_t t = 0; t < threads; ++t) {
-            const std::size_t begin = (count * t) / threads;
-            const std::size_t end = (count * (t + 1)) / threads;
-            auto task = [&, t, begin, end]() {
-                try {
-                    for (std::size_t i = begin; i < end; ++i) {
-                        out[i] = derive_safe_generator(
-                            suite_id, family_tag,
-                            start_index + static_cast<std::uint64_t>(i));
-                    }
-                } catch (...) {
-                    errors[t] = std::current_exception();
-                }
-            };
-            try {
-                pool.threads.emplace_back(task);
-            } catch (const std::system_error&) {
-                task();
-            }
+    PersistentCpuPool& pool = PersistentCpuPool::instance();
+    const std::size_t chunks = std::min(pool.max_parallelism(), threads);
+    pool.parallel_for(chunks, [&](std::size_t t) {
+        const std::size_t begin = (count * t) / chunks;
+        const std::size_t end = (count * (t + 1U)) / chunks;
+        for (std::size_t i = begin; i < end; ++i) {
+            out[i] = derive_safe_generator(
+                suite_id, family_tag,
+                start_index + static_cast<std::uint64_t>(i));
         }
-    }
-    for (std::exception_ptr& err : errors) {
-        if (err) std::rethrow_exception(err);
-    }
+    });
     return out;
 }
 

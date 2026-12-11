@@ -1257,6 +1257,85 @@ void test_mont_jacobian_window_combiner() {
             require_true(failures.load() == 0,
                          "concurrent g1_combine_ipa_lr_checked matches reference across all threads");
         }
+
+        // Verify signed 4-bit Booth window combiner (window_bits == 4, count == 64)
+        // across multiple random scalars + edge scalars (0, 1, r-1) and reject count < 64.
+        {
+            std::vector<UnitMontJacobian> wl4(64U, inf_win);
+            std::vector<UnitMontJacobian> wr4(64U, inf_win);
+            for (std::size_t i = 0; i < pts.size(); ++i) {
+                wl4[i] = wins[i];
+                wr4[58U + i] = wins[i];
+            }
+            const UnitFr r_minus_1 = fr_neg(fr_one());
+            const std::vector<std::pair<UnitFr, UnitFr>> scalar_pairs = {
+                {c_l, c_r},
+                {fr_zero(), r_minus_1},
+                {r_minus_1, fr_one()},
+                {fr_from_u64(0x8888888888888888ULL), fr_from_u64(0x7fffffff80000001ULL)},
+            };
+            for (const auto& sp : scalar_pairs) {
+                UnitG1Affine L4{}, R4{};
+                g1_combine_ipa_lr_checked(wl4.data(), wr4.data(), 64U, 4U, utbl,
+                                          sp.first, sp.second, L4, R4);
+                const UnitG1Affine L4_exp = g1_add(
+                    g1_combine_mont_jacobian_windows_checked(wl4.data(), 64U, 4U),
+                    g1_mul(u_prime, sp.first));
+                const UnitG1Affine R4_exp = g1_add(
+                    g1_combine_mont_jacobian_windows_checked(wr4.data(), 64U, 4U),
+                    g1_mul(u_prime, sp.second));
+                require_true(L4 == L4_exp && R4 == R4_exp,
+                             "signed 4-bit Booth fused combiner matches reference");
+            }
+            require_reject_code(
+                [&]() {
+                    UnitG1Affine a{}, b{};
+                    g1_combine_ipa_lr_checked(wl4.data(), wr4.data(), 63U, 4U, utbl, c_l, c_r, a, b);
+                },
+                "ERR_BOUNDS", "w=4 fused combiner rejects count < 64");
+        }
+
+        // Verify Montgomery batch Z-inversion path in g1_batch_from_mont_jacobian_checked
+        // across small & large batches mixing finite points and canonical infinities,
+        // plus rejection of malformed infinity, off-curve, and non-subgroup elements.
+        for (std::size_t bn : {1UL, 4UL, 19UL, 130UL}) {
+            std::vector<UnitMontJacobian> batch(bn, inf_win);
+            std::vector<UnitG1Affine> expected_b(bn, g1_infinity());
+            for (std::size_t i = 0; i < bn; ++i) {
+                if (i % 3 != 1) {
+                    const UnitG1Affine p = g1_mul(G[i % G.size()], fr_from_u64(i + 2ULL));
+                    expected_b[i] = p;
+                    // Test non-trivial Jacobian Z != 1: (X*s^2, Y*s^3, Z*s) in Montgomery form.
+                    UnitFp s_fp{};
+                    s_fp.limbs[0] = static_cast<std::uint32_t>(i + 3U);
+                    const UnitFp s2 = fp_mul(s_fp, s_fp);
+                    const UnitFp s3 = fp_mul(s2, s_fp);
+                    const UnitFp xs = fp_mul(p.x, s2);
+                    const UnitFp ys = fp_mul(p.y, s3);
+                    fp_to_mont_limbs(xs, batch[i].x.data());
+                    fp_to_mont_limbs(ys, batch[i].y.data());
+                    fp_to_mont_limbs(s_fp, batch[i].z.data());
+                }
+            }
+            const std::vector<UnitG1Affine> got_b = g1_batch_from_mont_jacobian_checked(batch);
+            require_true(got_b == expected_b,
+                         "g1_batch_from_mont_jacobian_checked parity at n=" + std::to_string(bn));
+        }
+        {
+            std::vector<UnitMontJacobian> bad_b(16U, inf_win);
+            g1_to_mont_jacobian(G[0], bad_b[5].x.data(), bad_b[5].y.data(), bad_b[5].z.data());
+            bad_b[5].y[0] ^= 1U;
+            require_reject_code(
+                [&]() { (void)g1_batch_from_mont_jacobian_checked(bad_b); },
+                "ERR_POINT_NOT_ON_CURVE", "batch mont jacobian rejects off-curve");
+            UnitFp two_fp{};
+            two_fp.limbs[0] = 2U;
+            const UnitG1Affine order3{fp_zero(), two_fp, false};
+            g1_to_mont_jacobian(order3, bad_b[5].x.data(), bad_b[5].y.data(), bad_b[5].z.data());
+            require_reject_code(
+                [&]() { (void)g1_batch_from_mont_jacobian_checked(bad_b); },
+                "ERR_POINT_NOT_IN_SUBGROUP", "batch mont jacobian rejects non-subgroup");
+        }
     }
 
     std::cout << "CPU_WINDOW_COMBINER_ACCEPT\n";
