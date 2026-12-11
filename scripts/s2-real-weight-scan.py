@@ -611,6 +611,7 @@ def run_torch_ref(
     S: int,
     dtype: torch.dtype,
     device: torch.device,
+    all_layers: bool = False,
 ):
     T = S
     cos_f, sin_f, _, _ = build_rope(S, device)
@@ -664,7 +665,7 @@ def run_torch_ref(
         up = n2 @ lw["wup"].to(dtype=dtype, device=device)
         gate = n2 @ lw["wgate"].to(dtype=dtype, device=device)
         h = r1 + ((F.silu(gate) * up) @ lw["wdown"].to(dtype=dtype, device=device))
-        if l + 1 in (1, 12, NUM_LAYERS):
+        if all_layers or (l + 1 in (1, 12, NUM_LAYERS)):
             H_snapshots[l + 1] = h.detach().to(torch.float64).cpu().numpy()
 
     hf = rms_norm(h, weights_f["norm_f"].to(dtype=dtype, device=device))

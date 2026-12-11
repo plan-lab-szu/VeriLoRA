@@ -3691,7 +3691,9 @@ void write_i64_dump_file(const std::string& path, const std::vector<Fr_t>& frs) 
         ofs.write(reinterpret_cast<const char*>(out.data()),
                   static_cast<std::streamsize>(out.size() * sizeof(std::int64_t)));
     }
-    if (!ofs) throw UnitProofError("ERR_IO", "failed flushing oracle dump: " + path);
+    ofs.flush();
+    ofs.close();
+    if (!ofs) throw UnitProofError("ERR_IO", "failed flushing/closing oracle dump: " + path);
 }
 
 void write_timing_json(const std::string& path,
@@ -3750,7 +3752,9 @@ void write_timing_json(const std::string& path,
         ofs << res.layer_prove_s[i];
     }
     ofs << "]\n}\n";
-    if (!ofs) throw UnitProofError("ERR_IO", "failed flushing timing JSON: " + path);
+    ofs.flush();
+    ofs.close();
+    if (!ofs) throw UnitProofError("ERR_IO", "failed flushing/closing timing JSON: " + path);
 }
 
 }  // namespace
@@ -3991,6 +3995,9 @@ UnitS2RunResult unit_run_s2_multilayer_proof(const UnitProverContext& ctx,
             mf << run_cfg.targets[i];
         }
         mf << "]\n}\n";
+        mf.flush();
+        mf.close();
+        if (!mf) throw UnitProofError("ERR_IO", "failed flushing/closing oracle_meta.json");
     }
 
     // Serialize VLUSTM\x01\x01 statement & compute statement_sha256.

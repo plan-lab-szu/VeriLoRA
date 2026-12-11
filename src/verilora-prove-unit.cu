@@ -17,6 +17,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -238,6 +239,8 @@ int run_v11_cli(int argc, char** argv) {
 
     bool has_stmt = false, has_proof = false, has_digest = false, has_rev = false;
     bool has_tokens = false, has_targets = false;
+    std::string tokens_file_path;
+    std::string targets_file_path;
 
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -286,7 +289,8 @@ int run_v11_cli(int argc, char** argv) {
             has_tokens = true;
         } else if (arg == "--tokens-file") {
             if (has_tokens) throw UnitProofError("ERR_IO", "duplicate --tokens/--tokens-file");
-            rcfg.token_ids = read_u32_list_file(require_val(arg));
+            tokens_file_path = require_val(arg);
+            rcfg.token_ids = read_u32_list_file(tokens_file_path);
             has_tokens = true;
         } else if (arg == "--targets") {
             if (has_targets) throw UnitProofError("ERR_IO", "duplicate --targets/--targets-file");
@@ -294,7 +298,8 @@ int run_v11_cli(int argc, char** argv) {
             has_targets = true;
         } else if (arg == "--targets-file") {
             if (has_targets) throw UnitProofError("ERR_IO", "duplicate --targets/--targets-file");
-            rcfg.targets = read_u32_list_file(require_val(arg));
+            targets_file_path = require_val(arg);
+            rcfg.targets = read_u32_list_file(targets_file_path);
             has_targets = true;
         } else if (arg == "--weight-dir") {
             rcfg.weight_dir = require_val(arg);
@@ -367,6 +372,14 @@ int run_v11_cli(int argc, char** argv) {
     rcfg.cfg.rope_theta_num = kUnitS2RopeThetaNum;
     rcfg.cfg.validate_bounds();
 
+    // Protect all read-only input files (--weight-dir contents, --tokens-file,
+    // --targets-file) and sibling outputs against overwrite via path or inode aliasing.
+    std::vector<std::pair<std::string, std::string>> output_targets;
+    output_targets.push_back({"--statement", rcfg.statement_path});
+    output_targets.push_back({"--proof", rcfg.proof_path});
+    if (!rcfg.timing_json_path.empty()) {
+        output_targets.push_back({"--timing-json", rcfg.timing_json_path});
+    }
     if (!rcfg.dump_oracle_dir.empty()) {
         auto check_not_oracle_collision = [&](const std::string& out_path, const char* flag_name) {
             if (out_path.empty()) return;
@@ -403,6 +416,71 @@ int run_v11_cli(int argc, char** argv) {
         check_not_oracle_collision(rcfg.statement_path, "--statement");
         check_not_oracle_collision(rcfg.proof_path, "--proof");
         check_not_oracle_collision(rcfg.timing_json_path, "--timing-json");
+
+        const std::string obase = (rcfg.dump_oracle_dir.back() == '/')
+                                      ? rcfg.dump_oracle_dir
+                                      : (rcfg.dump_oracle_dir + "/");
+        output_targets.push_back({"--dump-oracle-dir", obase + "oracle_meta.json"});
+        for (std::uint32_t l = 0; l <= rcfg.cfg.num_layers; ++l) {
+            output_targets.push_back({"--dump-oracle-dir", obase + "H_" + std::to_string(l) + ".i64"});
+            output_targets.push_back({"--dump-oracle-dir", obase + "GH_" + std::to_string(l) + ".i64"});
+        }
+        for (std::uint32_t l = 0; l < rcfg.cfg.num_layers; ++l) {
+            output_targets.push_back({"--dump-oracle-dir", obase + "dA_" + std::to_string(l) + ".i64"});
+            output_targets.push_back({"--dump-oracle-dir", obase + "dB_" + std::to_string(l) + ".i64"});
+        }
+    }
+
+    auto check_no_input_collision = [&](const std::string& input_path, const char* input_label) {
+        if (input_path.empty()) return;
+        for (const auto& kv : output_targets) {
+            if (paths_refer_to_same_target(kv.second, input_path)) {
+                throw UnitProofError(
+                    "ERR_IO",
+                    kv.first + " collides with read-only input " + std::string(input_label));
+            }
+        }
+    };
+    check_no_input_collision(tokens_file_path, "--tokens-file");
+    check_no_input_collision(targets_file_path, "--targets-file");
+    if (!rcfg.weight_dir.empty()) {
+        const std::string wdir_canon = canonicalize_output_path(rcfg.weight_dir);
+        const std::string wdir_prefix = (wdir_canon == "/") ? "/" : (wdir_canon + "/");
+        for (const auto& kv : output_targets) {
+            const std::string out_canon = canonicalize_output_path(kv.second);
+            if (out_canon == wdir_canon ||
+                (out_canon.size() >= wdir_prefix.size() &&
+                 out_canon.compare(0U, wdir_prefix.size(), wdir_prefix) == 0)) {
+                throw UnitProofError(
+                    "ERR_IO",
+                    kv.first + " must not write inside --weight-dir");
+            }
+        }
+        const std::string wbase = (rcfg.weight_dir.back() == '/')
+                                      ? rcfg.weight_dir
+                                      : (rcfg.weight_dir + "/");
+        check_no_input_collision(wbase + "embed_tokens.weight-int.bin", "--weight-dir");
+        check_no_input_collision(wbase + "model.norm.weight-int.bin", "--weight-dir");
+        check_no_input_collision(wbase + "lm_head.weight-int.bin", "--weight-dir");
+        static const char* kLayerWeightSuffixes[] = {
+            "input_layernorm.weight-int.bin",
+            "post_attention_layernorm.weight-int.bin",
+            "self_attn.q_proj.weight-int.bin",
+            "self_attn.k_proj.weight-int.bin",
+            "self_attn.v_proj.weight-int.bin",
+            "self_attn.o_proj.weight-int.bin",
+            "mlp.up_proj.weight-int.bin",
+            "mlp.gate_proj.weight-int.bin",
+            "mlp.down_proj.weight-int.bin",
+            "lora_a-int.bin",
+            "lora_b-int.bin",
+        };
+        for (std::uint32_t l = 0; l < rcfg.cfg.num_layers; ++l) {
+            const std::string lp = wbase + "layer-" + std::to_string(l) + "-";
+            for (const char* suf : kLayerWeightSuffixes) {
+                check_no_input_collision(lp + suf, "--weight-dir");
+            }
+        }
     }
 
     const std::uint32_t T = rcfg.cfg.total_tokens();

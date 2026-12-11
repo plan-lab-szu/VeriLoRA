@@ -668,27 +668,38 @@ def run_case(prover: str, verifier: str, name: str, cfg: dict, token_ids: List[i
             sym_link = tmp / "link_to_deep"
             if not sym_link.exists() and not sym_link.is_symlink():
                 sym_link.symlink_to(sym_real)
-            for alias_name, stmt_arg, proof_arg, extra in [
-                ("timing_aliases_stmt", str(stmt1), str(proof1), ["--timing-json", str(stmt1)]),
-                ("timing_aliases_proof", str(stmt1), str(proof1), ["--timing-json", str(proof1)]),
+            hardlink_weight = tmp / "hl_embed.bin"
+            if not hardlink_weight.exists():
+                os.link(wdir / "embed_tokens.weight-int.bin", hardlink_weight)
+            for alias_name, stmt_arg, proof_arg, extra, expect_substr in [
+                ("timing_aliases_stmt", str(stmt1), str(proof1), ["--timing-json", str(stmt1)], "distinct"),
+                ("timing_aliases_proof", str(stmt1), str(proof1), ["--timing-json", str(proof1)], "distinct"),
                 ("nonexistent_dot_alias",
                  str(stmt1), str(ne_dir / "proof.vluprf"),
-                 ["--timing-json", f"{tmp}/not_yet_created/./oracle/proof.vluprf"]),
+                 ["--timing-json", f"{tmp}/not_yet_created/./oracle/proof.vluprf"], "distinct"),
                 ("nonexistent_dotdot_alias",
                  str(ne_dir / "stmt.vlustm"), str(proof1),
-                 ["--timing-json", f"{tmp}/not_yet_created/sub/../oracle/stmt.vlustm"]),
+                 ["--timing-json", f"{tmp}/not_yet_created/sub/../oracle/stmt.vlustm"], "distinct"),
                 ("symlink_then_dotdot_stmt_proof",
                  str(tmp / "sym_target_root" / "oracle_new" / "shared.bin"),
                  f"{sym_link}/../oracle_new/shared.bin",
-                 []),
+                 [], "distinct"),
                 ("symlink_then_dotdot_timing",
                  str(stmt1),
                  str(tmp / "sym_target_root" / "oracle_new" / "p.vluprf"),
-                 ["--timing-json", f"{sym_link}/../oracle_new/p.vluprf"]),
+                 ["--timing-json", f"{sym_link}/../oracle_new/p.vluprf"], "distinct"),
                 ("oracle_collides_timing",
                  str(stmt1), str(proof1),
                  ["--dump-oracle-dir", str(tmp / "oc"),
-                  "--timing-json", f"{tmp}/./oc/oracle_meta.json"]),
+                  "--timing-json", f"{tmp}/./oc/oracle_meta.json"], "collides"),
+                ("timing_collides_weight_dir",
+                 str(stmt1), str(proof1),
+                 ["--weight-dir", str(wdir), "--model-digest", "11" * 32,
+                  "--timing-json", str(wdir / "embed_tokens.weight-int.bin")], "weight-dir"),
+                ("timing_collides_weight_hardlink",
+                 str(stmt1), str(proof1),
+                 ["--weight-dir", str(wdir), "--model-digest", "11" * 32,
+                  "--timing-json", str(hardlink_weight)], "weight-dir"),
             ]:
                 bad_cmd = [
                     prover, "--v11",
@@ -697,7 +708,11 @@ def run_case(prover: str, verifier: str, name: str, cfg: dict, token_ids: List[i
                     "--head-dim", str(cfg["HD"]), "--lora-rank", str(cfg["R"]), "--vocab-size", str(cfg["V"]),
                     "--statement", stmt_arg, "--proof", proof_arg,
                 ] + extra
-                run_cmd(bad_cmd, expect_rc=2, label=f"cli_alias:{alias_name}")
+                proc = run_cmd(bad_cmd, expect_rc=2, label=f"cli_alias:{alias_name}")
+                if "ERR_IO" not in proc.stderr or expect_substr not in proc.stderr:
+                    raise RuntimeError(
+                        f"[cli_alias:{alias_name}] expected ERR_IO + '{expect_substr}', got: {proc.stderr}"
+                    )
             n_cases = run_tamper_suite(verifier, stmt1.read_bytes(), proof1.read_bytes(), tmp)
             print(f"S2_TAMPER_SUITE_ACCEPT case={name} cases={n_cases}", flush=True)
 

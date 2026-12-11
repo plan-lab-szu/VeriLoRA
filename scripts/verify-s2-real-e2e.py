@@ -120,7 +120,9 @@ def run_exact_24l_int64_oracle(
         neg_sh_full = (row_max - scores_s).masked_fill(~causal_lower[None, :, :], 0)
         d0 = neg_sh_full & 4095
         d1 = neg_sh_full >> 12
-        exp_all = scan.centered_div_t(tables["exp_lo_4096"][d0] * tables["exp_hi_16384"][d1], Q)
+        if int(d1.max().item()) >= 4096:
+            raise RuntimeError(f"Attention exp_hi_4096 domain overflow at layer {l}: max_d1={int(d1.max().item())}")
+        exp_all = scan.centered_div_t(tables["exp_lo_4096"][d0] * tables["exp_hi_4096"][d1], Q)
         exp_all = exp_all.masked_fill(~causal_lower[None, :, :], 0)
         den = exp_all.sum(dim=-1, keepdim=True)
         prob = torch.div(exp_all * Q + (den >> 1), den, rounding_mode="floor")
@@ -355,15 +357,18 @@ def run_tier2_fp64_check(
             torch.from_numpy(a_q.astype(np.float64) / scan.Q_F),
             torch.from_numpy(b_q.astype(np.float64) / scan.Q_F),
         ))
-    ref_fp64 = scan.run_torch_ref(weights_f_orig, lora_f, token_ids, targets, S, torch.float64, device)
+    ref_fp64 = scan.run_torch_ref(
+        weights_f_orig, lora_f, token_ids, targets, S, torch.float64, device, all_layers=True
+    )
 
     cand = {
-        "H": {k: cpp_dump["H"][k].astype(np.float64) / scan.Q_F for k in (0, 1, 12, scan.NUM_LAYERS)},
+        "H": {k: cpp_dump["H"][k].astype(np.float64) / scan.Q_F for k in range(scan.NUM_LAYERS + 1)},
         "loss": float(cpp_dump["loss_mean_q"]) / scan.Q_F,
         "dA": [x.astype(np.float64) / scan.Q_F for x in cpp_dump["dA"]],
         "dB": [x.astype(np.float64) / scan.Q_F for x in cpp_dump["dB"]],
     }
     cmp_res = scan.compare_runs(cand, ref_fp64)
+    cmp_res["H_max_rel_l2"] = max(v["rel_l2"] for v in cmp_res["H"].values())
 
     # Assert docs/NUMERIC_SPEC.md Section 5.2 Tier-2 thresholds:
     # S=64 gate baseline uses median <= 3e-2; S in {128, 256, 512} matches Section 5.1
@@ -512,20 +517,45 @@ def main():
             f"Stage S2 gate requires --seq-len in {{64, 128, 256, 512}}, got {args.seq_len}"
         )
 
-    # Resolve GPU visibility without ever escaping an inherited CUDA_VISIBLE_DEVICES mask.
+    # Resolve GPU visibility strictly per NVIDIA CUDA_VISIBLE_DEVICES semantics:
+    # CUDA stops enumerating at the first empty/negative/invalid token, so only
+    # the valid prefix bounded by torch.cuda.device_count() is visible to this process.
+    def parse_cuda_visible_prefix(raw_cvd: str) -> list:
+        valid = []
+        for tok_s in raw_cvd.split(","):
+            s = tok_s.strip()
+            if not s:
+                break
+            if s.isdigit():
+                valid.append(s)
+            elif s.startswith("GPU-") or s.startswith("MIG-"):
+                valid.append(s)
+            else:
+                break
+        return valid
+
     parent_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    n_visible_runtime = torch.cuda.device_count() if torch.cuda.is_available() else 0
     if parent_cvd is not None:
-        allowed_gpus = [x.strip() for x in parent_cvd.split(",") if x.strip()]
+        parsed = parse_cuda_visible_prefix(parent_cvd)
+        # Never expose more devices than CUDA actually enumerated in this process.
+        allowed_gpus = parsed[:n_visible_runtime]
     else:
         allowed_gpus = None
 
     if args.gpu is not None:
-        if allowed_gpus is not None and args.gpu not in allowed_gpus:
-            raise ValueError(
-                f"--gpu={args.gpu} is outside inherited CUDA_VISIBLE_DEVICES={parent_cvd}"
-            )
+        if allowed_gpus is not None:
+            if args.gpu not in allowed_gpus:
+                raise ValueError(
+                    f"--gpu={args.gpu} is outside inherited visible CUDA_VISIBLE_DEVICES={parent_cvd} "
+                    f"(visible prefix={allowed_gpus})"
+                )
+            oracle_dev_idx = allowed_gpus.index(args.gpu)
+        else:
+            if not args.gpu.isdigit() or int(args.gpu) >= n_visible_runtime:
+                raise ValueError(f"--gpu={args.gpu} out of range for {n_visible_runtime} visible GPUs")
+            oracle_dev_idx = int(args.gpu)
         primary_cvd = args.gpu
-        oracle_dev_idx = allowed_gpus.index(args.gpu) if allowed_gpus is not None else int(args.gpu)
     else:
         primary_cvd = parent_cvd
         oracle_dev_idx = 0
@@ -537,9 +567,15 @@ def main():
             raise ValueError(
                 f"--parallel-gpu1 ({args.parallel_gpu1}) must differ from --gpu ({args.gpu})"
             )
-        if allowed_gpus is not None and args.parallel_gpu1 not in allowed_gpus:
+        if allowed_gpus is not None:
+            if args.parallel_gpu1 not in allowed_gpus:
+                raise ValueError(
+                    f"--parallel-gpu1={args.parallel_gpu1} is outside inherited visible CUDA_VISIBLE_DEVICES={parent_cvd} "
+                    f"(visible prefix={allowed_gpus})"
+                )
+        elif not args.parallel_gpu1.isdigit() or int(args.parallel_gpu1) >= n_visible_runtime:
             raise ValueError(
-                f"--parallel-gpu1={args.parallel_gpu1} is outside inherited CUDA_VISIBLE_DEVICES={parent_cvd}"
+                f"--parallel-gpu1={args.parallel_gpu1} out of range for {n_visible_runtime} visible GPUs"
             )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -743,6 +779,8 @@ def main():
             "loss_abs_err": tier2["loss_abs_err"],
             "loss_rel_err": tier2["loss_rel_err"],
             "H24_rel_l2": tier2["H"]["H[24]"]["rel_l2"],
+            "H_max_rel_l2_all25": tier2["H_max_rel_l2"],
+            "H_per_layer_rel_l2": {k: v["rel_l2"] for k, v in tier2["H"].items()},
             "dA_median_rel_l2": tier2["dA_median_rel_l2"],
             "dA_worst_rel_l2": tier2["dA_worst_rel_l2"],
             "dA_min_cos": tier2["dA_min_cos"],
