@@ -860,6 +860,8 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
         throw UnitProofError("ERR_DEGENERATE_CHALLENGE", "IPA challenge w is zero");
     }
     const UnitG1Affine u_prime = verilora_unit::g1_mul(U_ipa, w);
+    const verilora_unit::UnitIpaUPrimeTable uprime_tbl =
+        verilora_unit::g1_build_ipa_uprime_table(u_prime);
 
     // Step 4: GPU-resident unfolded Bulletproofs IPA rounds using on-chip
     // window-3 GPU Pippenger + single-transfer CPU checked window combination
@@ -932,17 +934,11 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
                 win_r[win].z[limb] = wr.z.val[limb];
             }
         }
-        const UnitG1Affine gL_sum =
-            verilora_unit::g1_combine_mont_jacobian_windows_checked(
-                win_l.data(), kIpaPippWindows, kIpaPippWinBits);
-        const UnitG1Affine gR_sum =
-            verilora_unit::g1_combine_mont_jacobian_windows_checked(
-                win_r.data(), kIpaPippWindows, kIpaPippWinBits);
         const UnitFr cL = fr_to_unit_fr_checked(round_host.c_lr[0]);
         const UnitFr cR = fr_to_unit_fr_checked(round_host.c_lr[1]);
-
-        proof.L[k] = verilora_unit::g1_add(gL_sum, verilora_unit::g1_mul(u_prime, cL));
-        proof.R[k] = verilora_unit::g1_add(gR_sum, verilora_unit::g1_mul(u_prime, cR));
+        verilora_unit::g1_combine_ipa_lr_checked(
+            win_l.data(), win_r.data(), kIpaPippWindows, kIpaPippWinBits,
+            uprime_tbl, cL, cR, proof.L[k], proof.R[k]);
 
         fs.absorb_g1_pair_aff96(prefix + ".ipa.LR." + std::to_string(k),
                                 proof.L[k], proof.R[k]);

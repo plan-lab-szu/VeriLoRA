@@ -694,6 +694,39 @@ void test_msm_differential() {
         require_true(fast == expected, "parallel chunked MSM matches aggregated reference");
     }
 
+    // Also exercise window-parallel signed Pippenger path (n >= 256 and n >= 1024).
+    for (std::size_t n : {300UL, 1100UL}) {
+        std::vector<UnitG1Affine> pts(n);
+        for (std::size_t i = 0; i < n; ++i) pts[i] = G[i % G.size()];
+        std::vector<UnitFr> scalars = fs.challenge("msm.signed." + std::to_string(n), n);
+        scalars[0] = fr_zero();
+        pts[1] = g1_infinity();
+        const UnitG1Affine fast = g1_msm(pts, scalars);
+        // Group scalars by unique G[k] (96 points) and verify exact sum via naive g1_mul.
+        std::vector<UnitFr> grouped(G.size(), fr_zero());
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!pts[i].infinity) {
+                grouped[i % G.size()] = fr_add(grouped[i % G.size()], scalars[i]);
+            }
+        }
+        UnitG1Affine expected = g1_infinity();
+        for (std::size_t k = 0; k < G.size(); ++k) {
+            expected = g1_add(expected, g1_mul(G[k], grouped[k]));
+        }
+        require_true(fast == expected,
+                     "signed Pippenger MSM parity for n=" + std::to_string(n));
+    }
+
+    // Reject non-canonical scalar (>= r) in signed Pippenger g1_msm.
+    {
+        std::vector<UnitG1Affine> pts(300U, G[0]);
+        std::vector<UnitFr> bad_sc(300U, fr_one());
+        bad_sc[7].limbs.fill(0xffffffffU);
+        require_reject_code(
+            [&]() { (void)g1_msm(pts, bad_sc); },
+            "ERR_NONCANONICAL_FR", "signed Pippenger non-canonical scalar");
+    }
+
     std::cout << "CPU_MSM_DIFF_ACCEPT\n";
 }
 
@@ -1104,6 +1137,49 @@ void test_mont_jacobian_window_combiner() {
         require_reject_code(
             [&]() { (void)g1_combine_mont_jacobian_windows_checked(&bad_sub, 1, 3); },
             "ERR_POINT_NOT_IN_SUBGROUP", "order-3 non-subgroup window");
+    }
+
+    // Verify fused Shamir L/R combiner (`g1_build_ipa_uprime_table` + `g1_combine_ipa_lr_checked`)
+    // against reference `g1_combine_mont_jacobian_windows_checked + g1_mul(u_prime, c)` over 86 windows,
+    // including infinity edge cases and tamper rejections on both L and R.
+    {
+        UnitTranscript fs;
+        const UnitFr w_sc = fs.challenge_one("lr.w");
+        const UnitFr c_l = fs.challenge_one("lr.cl");
+        const UnitFr c_r = fs.challenge_one("lr.cr");
+        const UnitG1Affine u_prime = g1_mul(G[4], w_sc);
+        const UnitIpaUPrimeTable utbl = g1_build_ipa_uprime_table(u_prime);
+        std::vector<UnitMontJacobian> wl(86U, inf_win);
+        std::vector<UnitMontJacobian> wr(86U, inf_win);
+        for (std::size_t i = 0; i < pts.size(); ++i) {
+            wl[i] = wins[i];
+            wr[80U + i] = wins[i];
+        }
+        UnitG1Affine L_got{}, R_got{};
+        g1_combine_ipa_lr_checked(wl.data(), wr.data(), 86U, 3U, utbl, c_l, c_r, L_got, R_got);
+        const UnitG1Affine L_exp = g1_add(
+            g1_combine_mont_jacobian_windows_checked(wl.data(), 86U, 3U), g1_mul(u_prime, c_l));
+        const UnitG1Affine R_exp = g1_add(
+            g1_combine_mont_jacobian_windows_checked(wr.data(), 86U, 3U), g1_mul(u_prime, c_r));
+        require_true(L_got == L_exp && R_got == R_exp,
+                     "fused Shamir L/R combiner matches reference");
+
+        // All-infinity with zero scalars yields (inf, inf).
+        std::vector<UnitMontJacobian> inf86(86U, inf_win);
+        UnitG1Affine Li{}, Ri{};
+        g1_combine_ipa_lr_checked(inf86.data(), inf86.data(), 86U, 3U, utbl,
+                                  fr_zero(), fr_zero(), Li, Ri);
+        require_true(Li.infinity && Ri.infinity, "fused combiner all-inf == (inf, inf)");
+
+        // Tamper on right-side window must propagate exception from worker thread.
+        std::vector<UnitMontJacobian> bad_wr = wr;
+        bad_wr[80U].y[0] ^= 1U;
+        require_reject_code(
+            [&]() {
+                UnitG1Affine a{}, b{};
+                g1_combine_ipa_lr_checked(wl.data(), bad_wr.data(), 86U, 3U, utbl, c_l, c_r, a, b);
+            },
+            "ERR_POINT_NOT_ON_CURVE", "fused combiner rejects off-curve R window");
     }
 
     std::cout << "CPU_WINDOW_COMBINER_ACCEPT\n";

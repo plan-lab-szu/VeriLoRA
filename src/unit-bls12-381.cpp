@@ -3,9 +3,11 @@
 #include "sha256.hpp"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <mutex>
 #include <system_error>
 #include <thread>
 
@@ -300,16 +302,99 @@ inline U384 fp_mont_mul(const U384& a, const U384& b) noexcept {
     return mont_mul(a, b, kFpMod, kFpInv64);
 }
 
+// Specialized 6-limb BLS12-381 Fp Montgomery squaring (21 + 36 = 57 muls vs 72 in mont_mul).
 inline U384 fp_mont_sqr(const U384& a) noexcept {
-    return mont_mul(a, a, kFpMod, kFpInv64);
+    u64 r[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+    // 1. Off-diagonal products a[i] * a[j] for 0 <= i < j < 6 (15 muls).
+    for (std::size_t i = 0; i < 5; ++i) {
+        u64 carry = 0;
+        const u128 ai = static_cast<u128>(a[i]);
+        for (std::size_t j = i + 1; j < 6; ++j) {
+            const u128 prod = ai * a[j] + r[i + j] + carry;
+            r[i + j] = static_cast<u64>(prod);
+            carry = static_cast<u64>(prod >> 64);
+        }
+        r[i + 6] = carry;
+    }
+
+    // 2. Double off-diagonal terms.
+    r[11] = r[10] >> 63;
+    for (std::size_t k = 10; k >= 2; --k) {
+        r[k] = (r[k] << 1) | (r[k - 1] >> 63);
+    }
+    r[1] <<= 1;
+
+    // 3. Add diagonal squares a[i]^2 (6 muls).
+    {
+        u64 carry = 0;
+        for (std::size_t i = 0; i < 6; ++i) {
+            const u128 sq = static_cast<u128>(a[i]) * a[i] + r[2 * i] + carry;
+            r[2 * i] = static_cast<u64>(sq);
+            const u128 hi = static_cast<u128>(r[2 * i + 1]) + static_cast<u64>(sq >> 64);
+            r[2 * i + 1] = static_cast<u64>(hi);
+            carry = static_cast<u64>(hi >> 64);
+        }
+    }
+
+    // 4. Montgomery reduction mod kFpMod (36 muls).
+    u64 carry2 = 0;
+    for (std::size_t i = 0; i < 6; ++i) {
+        const u64 m = r[i] * kFpInv64;
+        const u128 m0 = static_cast<u128>(m) * kFpMod[0] + r[i];
+        u64 carry = static_cast<u64>(m0 >> 64);
+        for (std::size_t j = 1; j < 6; ++j) {
+            const u128 prod = static_cast<u128>(m) * kFpMod[j] + r[i + j] + carry;
+            r[i + j] = static_cast<u64>(prod);
+            carry = static_cast<u64>(prod >> 64);
+        }
+        const u128 s = static_cast<u128>(r[i + 6]) + carry + carry2;
+        r[i + 6] = static_cast<u64>(s);
+        carry2 = static_cast<u64>(s >> 64);
+    }
+
+    U384 res{{r[6], r[7], r[8], r[9], r[10], r[11]}};
+    if (carry2 || limbs_gte(res, kFpMod)) {
+        u64 borrow = 0;
+        res = limbs_sub_raw(res, kFpMod, borrow);
+    }
+    return res;
 }
 
 inline U384 fp_mont_double(const U384& a) noexcept {
     return field_add(a, a, kFpMod);
 }
 
+// 4-bit fixed-window Fermat inversion a^(p-2) mod p (uses fast fp_mont_sqr + ~95 muls).
 inline U384 fp_mont_inv(const U384& a) noexcept {
-    return mont_pow(a, kFpExpPMinus2, kFpR, kFpMod, kFpInv64);
+    if (limbs_is_zero(a)) return a;
+    U384 tbl[16];
+    tbl[0] = kFpR;
+    tbl[1] = a;
+    for (int i = 2; i < 16; ++i) {
+        tbl[i] = (i & 1) ? fp_mont_mul(tbl[i - 1], a) : fp_mont_sqr(tbl[i >> 1]);
+    }
+    U384 acc = kFpR;
+    bool started = false;
+    for (int limb = 5; limb >= 0; --limb) {
+        const u64 w = kFpExpPMinus2[limb];
+        for (int shift = 60; shift >= 0; shift -= 4) {
+            const unsigned nib = static_cast<unsigned>((w >> shift) & 0xFULL);
+            if (!started) {
+                if (nib != 0U) {
+                    acc = tbl[nib];
+                    started = true;
+                }
+            } else {
+                acc = fp_mont_sqr(acc);
+                acc = fp_mont_sqr(acc);
+                acc = fp_mont_sqr(acc);
+                acc = fp_mont_sqr(acc);
+                if (nib != 0U) acc = fp_mont_mul(acc, tbl[nib]);
+            }
+        }
+    }
+    return acc;
 }
 
 // Internal Montgomery-coordinate Jacobian G1 point (for fast curve arithmetic).
@@ -445,10 +530,32 @@ inline JacMont jac_mul_u128(const JacMont& base, const std::array<u64, 2>& scala
 
 inline JacMont jac_mul_fr(const JacMont& base, const U256& scalar) noexcept {
     if (jac_is_inf(base) || limbs_is_zero(scalar)) return jac_inf();
+    // 4-bit windowed scalar multiplication (at most 64 additions vs 128).
+    JacMont tbl[16];
+    tbl[0] = jac_inf();
+    tbl[1] = base;
+    for (int i = 2; i < 16; ++i) {
+        tbl[i] = (i & 1) ? jac_add(tbl[i - 1], base) : jac_double(tbl[i >> 1]);
+    }
     JacMont acc = jac_inf();
-    for (int bit = 255; bit >= 0; --bit) {
-        acc = jac_double(acc);
-        if ((scalar[bit / 64] >> (bit % 64)) & 1ULL) acc = jac_add(acc, base);
+    bool started = false;
+    for (int limb = 3; limb >= 0; --limb) {
+        const u64 w = scalar[limb];
+        for (int shift = 60; shift >= 0; shift -= 4) {
+            const unsigned nib = static_cast<unsigned>((w >> shift) & 0xFULL);
+            if (!started) {
+                if (nib != 0U) {
+                    acc = tbl[nib];
+                    started = true;
+                }
+            } else {
+                acc = jac_double(acc);
+                acc = jac_double(acc);
+                acc = jac_double(acc);
+                acc = jac_double(acc);
+                if (nib != 0U) acc = jac_add(acc, tbl[nib]);
+            }
+        }
     }
     return acc;
 }
@@ -1000,6 +1107,271 @@ UnitG1Affine g1_combine_mont_jacobian_windows_checked(
     return affine;
 }
 
+namespace {
+
+JacMont combine_windows_with_uprime_jac(const UnitMontJacobian* windows,
+                                        std::size_t count,
+                                        unsigned window_bits,
+                                        const UnitIpaUPrimeTable& tbl,
+                                        const U256& scalar_u256) {
+    if (window_bits != 3U) {
+        throw UnitProofError("ERR_BOUNDS",
+                             "g1_combine_ipa_lr_checked requires window_bits == 3");
+    }
+    if (count == 0U) return jac_inf();
+    if (!windows) {
+        throw UnitProofError("ERR_BOUNDS",
+                             "g1_combine_ipa_lr_checked null windows pointer");
+    }
+    const U384 four_m = kFpFourMont;
+    const bool use_uprime = tbl.valid && !limbs_is_zero(scalar_u256);
+    JacMont acc = jac_inf();
+    for (std::size_t w = count; w > 0U; --w) {
+        if (w < count && !jac_is_inf(acc)) {
+            acc = jac_double(acc);
+            acc = jac_double(acc);
+            acc = jac_double(acc);
+        }
+        const std::size_t idx = w - 1U;
+        const UnitMontJacobian& cur_in = windows[idx];
+        UnitFp xm{}, ym{}, zm{};
+        for (std::size_t i = 0; i < 12; ++i) {
+            xm.limbs[i] = cur_in.x[i];
+            ym.limbs[i] = cur_in.y[i];
+            zm.limbs[i] = cur_in.z[i];
+        }
+        if (!fp_is_canonical(xm) || !fp_is_canonical(ym) || !fp_is_canonical(zm)) {
+            throw UnitProofError("ERR_NONCANONICAL_FP",
+                                 "non-canonical base field element");
+        }
+        const U384 xu = fp_to_u384(xm);
+        const U384 yu = fp_to_u384(ym);
+        const U384 zu = fp_to_u384(zm);
+        if (limbs_is_zero(zu)) {
+            if (!(limbs_is_zero(xu) && yu == kFpR)) {
+                throw UnitProofError(
+                    "ERR_POINT_NOT_ON_CURVE",
+                    "non-canonical Jacobian infinity representation");
+            }
+        } else {
+            const U384 lhs = fp_mont_sqr(yu);
+            const U384 x2 = fp_mont_sqr(xu);
+            const U384 x3 = fp_mont_mul(x2, xu);
+            const U384 z2 = fp_mont_sqr(zu);
+            const U384 z4 = fp_mont_sqr(z2);
+            const U384 z6 = fp_mont_mul(z4, z2);
+            const U384 rhs = fp_mont_add(x3, fp_mont_mul(four_m, z6));
+            if (lhs != rhs) {
+                throw UnitProofError(
+                    "ERR_POINT_NOT_ON_CURVE",
+                    "Montgomery Jacobian window point is not on G1 curve");
+            }
+            acc = jac_add(acc, JacMont{xu, yu, zu});
+        }
+        if (use_uprime) {
+            const unsigned bit_off = static_cast<unsigned>(idx * 3U);
+            if (bit_off < 256U) {
+                const unsigned width = std::min<unsigned>(3U, 256U - bit_off);
+                const std::uint32_t digit = extract_window(scalar_u256, bit_off, width);
+                if (digit != 0U) {
+                    acc = jac_add_mixed(acc, tbl.x_mont[digit - 1U], tbl.y_mont[digit - 1U]);
+                }
+            }
+        }
+    }
+    return acc;
+}
+
+class DualCombineHelper {
+   public:
+    DualCombineHelper() = default;
+    ~DualCombineHelper() noexcept {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (!started_) return;
+        stop_ = true;
+        lk.unlock();
+        cv_start_.notify_one();
+        if (th_.joinable()) th_.join();
+    }
+
+    void run_pair(const UnitMontJacobian* win_l,
+                  const UnitMontJacobian* win_r,
+                  std::size_t count,
+                  unsigned window_bits,
+                  const UnitIpaUPrimeTable& tbl,
+                  const U256& c_l,
+                  const U256& c_r,
+                  JacMont& acc_l_out,
+                  JacMont& acc_r_out) {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (!started_ && !spawn_failed_) {
+            try {
+                th_ = std::thread([this]() { worker_loop(); });
+                started_ = true;
+            } catch (const std::system_error&) {
+                spawn_failed_ = true;
+            }
+        }
+        if (!started_) {
+            lk.unlock();
+            acc_l_out = combine_windows_with_uprime_jac(win_l, count, window_bits, tbl, c_l);
+            acc_r_out = combine_windows_with_uprime_jac(win_r, count, window_bits, tbl, c_r);
+            return;
+        }
+        job_win_ = win_r;
+        job_count_ = count;
+        job_wbits_ = window_bits;
+        job_tbl_ = &tbl;
+        job_sc_ = c_r;
+        job_err_ = nullptr;
+        job_done_ = false;
+        job_ready_ = true;
+        lk.unlock();
+        cv_start_.notify_one();
+
+        std::exception_ptr err_l;
+        try {
+            acc_l_out = combine_windows_with_uprime_jac(win_l, count, window_bits, tbl, c_l);
+        } catch (...) {
+            err_l = std::current_exception();
+        }
+
+        lk.lock();
+        cv_done_.wait(lk, [this]() { return job_done_; });
+        acc_r_out = job_res_;
+        std::exception_ptr err_r = job_err_;
+        lk.unlock();
+
+        if (err_l) std::rethrow_exception(err_l);
+        if (err_r) std::rethrow_exception(err_r);
+    }
+
+   private:
+    void worker_loop() {
+        std::unique_lock<std::mutex> lk(mu_);
+        for (;;) {
+            cv_start_.wait(lk, [this]() { return stop_ || job_ready_; });
+            if (stop_) return;
+            job_ready_ = false;
+            const UnitMontJacobian* w = job_win_;
+            const std::size_t cnt = job_count_;
+            const unsigned wb = job_wbits_;
+            const UnitIpaUPrimeTable* tbl = job_tbl_;
+            const U256 sc = job_sc_;
+            lk.unlock();
+
+            JacMont res{};
+            std::exception_ptr err;
+            try {
+                res = combine_windows_with_uprime_jac(w, cnt, wb, *tbl, sc);
+            } catch (...) {
+                err = std::current_exception();
+            }
+
+            lk.lock();
+            job_res_ = res;
+            job_err_ = err;
+            job_done_ = true;
+            lk.unlock();
+            cv_done_.notify_one();
+            lk.lock();
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_start_;
+    std::condition_variable cv_done_;
+    std::thread th_;
+    bool started_ = false;
+    bool spawn_failed_ = false;
+    bool stop_ = false;
+    bool job_ready_ = false;
+    bool job_done_ = false;
+    const UnitMontJacobian* job_win_ = nullptr;
+    std::size_t job_count_ = 0;
+    unsigned job_wbits_ = 0;
+    const UnitIpaUPrimeTable* job_tbl_ = nullptr;
+    U256 job_sc_{};
+    JacMont job_res_{};
+    std::exception_ptr job_err_{};
+};
+
+}  // namespace
+
+UnitIpaUPrimeTable g1_build_ipa_uprime_table(const UnitG1Affine& u_prime) {
+    UnitIpaUPrimeTable tbl{};
+    if (u_prime.infinity) return tbl;
+    g1_validate_or_throw(u_prime);
+    const JacMont base = affine_to_jac(u_prime);
+    JacMont pts[7];
+    pts[0] = base;
+    pts[1] = jac_double(base);
+    for (int i = 2; i < 7; ++i) {
+        pts[i] = jac_add_mixed(pts[i - 1], base.x, base.y);
+    }
+    // Batch invert Z coordinates of pts[1..6] with 1 fp_mont_inv!
+    tbl.x_mont[0] = base.x;
+    tbl.y_mont[0] = base.y;
+    U384 prefix[6];
+    U384 prod = kFpR;
+    for (int i = 0; i < 6; ++i) {
+        prod = fp_mont_mul(prod, pts[i + 1].z);
+        prefix[i] = prod;
+    }
+    U384 inv_acc = fp_mont_inv(prod);
+    for (int i = 5; i >= 0; --i) {
+        const U384 z_inv = (i > 0) ? fp_mont_mul(prefix[i - 1], inv_acc) : inv_acc;
+        inv_acc = fp_mont_mul(inv_acc, pts[i + 1].z);
+        const U384 z_inv2 = fp_mont_sqr(z_inv);
+        const U384 z_inv3 = fp_mont_mul(z_inv2, z_inv);
+        tbl.x_mont[i + 1] = fp_mont_mul(pts[i + 1].x, z_inv2);
+        tbl.y_mont[i + 1] = fp_mont_mul(pts[i + 1].y, z_inv3);
+    }
+    tbl.valid = true;
+    return tbl;
+}
+
+void g1_combine_ipa_lr_checked(const UnitMontJacobian* win_l,
+                               const UnitMontJacobian* win_r,
+                               std::size_t count,
+                               unsigned window_bits,
+                               const UnitIpaUPrimeTable& uprime_tbl,
+                               const UnitFr& c_l,
+                               const UnitFr& c_r,
+                               UnitG1Affine& L_out,
+                               UnitG1Affine& R_out) {
+    static DualCombineHelper helper;
+    JacMont acc_l{}, acc_r{};
+    helper.run_pair(win_l, win_r, count, window_bits, uprime_tbl,
+                    fr_to_u256(c_l), fr_to_u256(c_r), acc_l, acc_r);
+
+    const bool l_inf = jac_is_inf(acc_l);
+    const bool r_inf = jac_is_inf(acc_r);
+    if (!l_inf && !r_inf) {
+        const U384 prod = fp_mont_mul(acc_l.z, acc_r.z);
+        const U384 inv_prod = fp_mont_inv(prod);
+        const U384 zl_inv = fp_mont_mul(inv_prod, acc_r.z);
+        const U384 zr_inv = fp_mont_mul(inv_prod, acc_l.z);
+        const U384 zl2 = fp_mont_sqr(zl_inv);
+        const U384 zl3 = fp_mont_mul(zl2, zl_inv);
+        const U384 zr2 = fp_mont_sqr(zr_inv);
+        const U384 zr3 = fp_mont_mul(zr2, zr_inv);
+        L_out = UnitG1Affine{
+            u384_to_fp(fp_from_mont(fp_mont_mul(acc_l.x, zl2))),
+            u384_to_fp(fp_from_mont(fp_mont_mul(acc_l.y, zl3))),
+            false};
+        R_out = UnitG1Affine{
+            u384_to_fp(fp_from_mont(fp_mont_mul(acc_r.x, zr2))),
+            u384_to_fp(fp_from_mont(fp_mont_mul(acc_r.y, zr3))),
+            false};
+    } else {
+        L_out = jac_to_affine(acc_l);
+        R_out = jac_to_affine(acc_r);
+    }
+    g1_validate_or_throw(L_out);
+    g1_validate_or_throw(R_out);
+}
+
 void g1_to_mont_jacobian(const UnitG1Affine& point,
                          std::uint32_t x[12],
                          std::uint32_t y[12],
@@ -1135,47 +1507,159 @@ UnitG1Affine g1_msm(const std::vector<UnitG1Affine>& points,
     }
     const std::size_t n = points.size();
     if (n == 0) return g1_infinity();
-    const std::size_t threads = worker_count_for(n, 2048);
-    if (threads <= 1) {
+    if (n < 256) {
         return g1_msm_range(points.data(), scalars.data(), n);
     }
 
-    std::vector<UnitG1Affine> partials(threads, g1_infinity());
-    std::vector<std::exception_ptr> errors(threads);
-    {
-        ThreadPoolJoiner pool;
-        pool.threads.reserve(threads);
-        for (std::size_t t = 0; t < threads; ++t) {
-            const std::size_t begin = (n * t) / threads;
-            const std::size_t end = (n * (t + 1)) / threads;
-            auto task = [&, t, begin, end]() {
-                try {
-                    partials[t] = g1_msm_range(points.data() + begin,
-                                               scalars.data() + begin,
-                                               end - begin);
-                } catch (...) {
-                    errors[t] = std::current_exception();
+    // Window-parallel signed Pippenger MSM (Booth/signed digits in [-2^(c-1), 2^(c-1)]).
+    unsigned c = 8;
+    if (n >= 1024) c = 10;
+    if (n >= 4096) c = 11;
+    if (n >= 16384) c = 12;
+    const std::size_t half = static_cast<std::size_t>(1) << (c - 1);
+    const int half_i = static_cast<int>(half);
+    const int base_i = 1 << c;
+    const unsigned num_windows = (256U + c - 1U) / c;
+
+    const unsigned hw = std::thread::hardware_concurrency();
+    const std::size_t max_threads = hw == 0 ? 1 : std::min<std::size_t>(hw, 32);
+    const std::size_t prep_threads =
+        std::max<std::size_t>(1, std::min<std::size_t>(max_threads, n / 512));
+
+    std::vector<U384> px(n), py(n), neg_py(n);
+    std::vector<std::uint8_t> active(n, 0);
+    std::vector<std::int16_t> digits(n * num_windows, 0);
+
+    auto prep_chunk = [&](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i) {
+            if (points[i].infinity) continue;
+            const U256 sc = fr_to_u256(scalars[i]);
+            if (limbs_is_zero(sc)) continue;
+            px[i] = fp_to_mont(fp_to_u384(points[i].x));
+            py[i] = fp_to_mont(fp_to_u384(points[i].y));
+            neg_py[i] = fp_mont_neg(py[i]);
+            active[i] = 1;
+            int carry = 0;
+            std::int16_t* row = digits.data() + i * num_windows;
+            for (unsigned w = 0; w < num_windows; ++w) {
+                const unsigned bit_off = w * c;
+                const unsigned width =
+                    (bit_off < 256U) ? std::min<unsigned>(c, 256U - bit_off) : 0U;
+                int val = (width > 0U ? static_cast<int>(extract_window(sc, bit_off, width)) : 0) +
+                          carry;
+                if (val >= half_i && (w + 1U) < num_windows) {
+                    val -= base_i;
+                    carry = 1;
+                } else {
+                    if (val > half_i) {
+                        throw UnitProofError("ERR_NONCANONICAL_FR",
+                                             "scalar exceeds canonical Fr range in g1_msm");
+                    }
+                    carry = 0;
                 }
-            };
-            try {
-                pool.threads.emplace_back(task);
-            } catch (const std::system_error&) {
-                // Graceful fallback under thread/address-space limits: run synchronously
-                // while ThreadPoolJoiner guarantees already-started workers are joined.
-                task();
+                row[w] = static_cast<std::int16_t>(val);
             }
         }
-    }
-    for (std::exception_ptr& err : errors) {
-        if (err) std::rethrow_exception(err);
+    };
+
+    if (prep_threads <= 1) {
+        prep_chunk(0, n);
+    } else {
+        std::vector<std::exception_ptr> errs(prep_threads);
+        {
+            ThreadPoolJoiner pool;
+            pool.threads.reserve(prep_threads);
+            for (std::size_t t = 0; t < prep_threads; ++t) {
+                const std::size_t b = (n * t) / prep_threads;
+                const std::size_t e = (n * (t + 1)) / prep_threads;
+                auto fn = [&, t, b, e]() {
+                    try {
+                        prep_chunk(b, e);
+                    } catch (...) {
+                        errs[t] = std::current_exception();
+                    }
+                };
+                try {
+                    pool.threads.emplace_back(fn);
+                } catch (const std::system_error&) {
+                    fn();
+                }
+            }
+        }
+        for (std::exception_ptr& err : errs) {
+            if (err) std::rethrow_exception(err);
+        }
     }
 
-    // Accumulate in fixed deterministic chunk order.
-    UnitG1Affine acc = g1_infinity();
-    for (std::size_t t = 0; t < threads; ++t) {
-        acc = g1_add(acc, partials[t]);
+    std::vector<JacMont> win_sums(num_windows, jac_inf());
+    const std::size_t win_threads =
+        std::max<std::size_t>(1, std::min<std::size_t>(max_threads, num_windows));
+    auto run_windows = [&](unsigned w_begin, unsigned w_end) {
+        std::vector<JacMont> buckets(half);
+        for (unsigned w = w_begin; w < w_end; ++w) {
+            std::fill(buckets.begin(), buckets.end(), jac_inf());
+            for (std::size_t i = 0; i < n; ++i) {
+                if (!active[i]) continue;
+                const int d = static_cast<int>(digits[i * num_windows + w]);
+                if (d > 0) {
+                    buckets[static_cast<std::size_t>(d - 1)] =
+                        jac_add_mixed(buckets[static_cast<std::size_t>(d - 1)], px[i], py[i]);
+                } else if (d < 0) {
+                    buckets[static_cast<std::size_t>(-d - 1)] =
+                        jac_add_mixed(buckets[static_cast<std::size_t>(-d - 1)], px[i], neg_py[i]);
+                }
+            }
+            JacMont running = jac_inf();
+            JacMont wsum = jac_inf();
+            for (std::size_t b = half; b > 0; --b) {
+                if (!jac_is_inf(buckets[b - 1])) {
+                    running = jac_add(running, buckets[b - 1]);
+                }
+                if (!jac_is_inf(running)) {
+                    wsum = jac_add(wsum, running);
+                }
+            }
+            win_sums[w] = wsum;
+        }
+    };
+
+    if (win_threads <= 1) {
+        run_windows(0, num_windows);
+    } else {
+        std::vector<std::exception_ptr> errs(win_threads);
+        {
+            ThreadPoolJoiner pool;
+            pool.threads.reserve(win_threads);
+            for (std::size_t t = 0; t < win_threads; ++t) {
+                const unsigned wb = static_cast<unsigned>((num_windows * t) / win_threads);
+                const unsigned we = static_cast<unsigned>((num_windows * (t + 1)) / win_threads);
+                auto fn = [&, t, wb, we]() {
+                    try {
+                        run_windows(wb, we);
+                    } catch (...) {
+                        errs[t] = std::current_exception();
+                    }
+                };
+                try {
+                    pool.threads.emplace_back(fn);
+                } catch (const std::system_error&) {
+                    fn();
+                }
+            }
+        }
+        for (std::exception_ptr& err : errs) {
+            if (err) std::rethrow_exception(err);
+        }
     }
-    return acc;
+
+    JacMont total = jac_inf();
+    for (unsigned w = num_windows; w > 0; --w) {
+        if (w < num_windows && !jac_is_inf(total)) {
+            for (unsigned d = 0; d < c; ++d) total = jac_double(total);
+        }
+        total = jac_add(total, win_sums[w - 1]);
+    }
+    return jac_to_affine(total);
 }
 
 // ---- Safe generator derivation (sha256-tai-cofactor-v1) ----

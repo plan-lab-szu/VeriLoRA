@@ -140,6 +140,28 @@ UnitG1Affine g1_combine_mont_jacobian_windows_checked(
     std::size_t count,
     unsigned window_bits);
 
+// Precomputed 3-bit affine Montgomery table for [1..7] * u_prime used by
+// `g1_combine_ipa_lr_checked` to fuse `gL_sum + cL * u_prime` and
+// `gR_sum + cR * u_prime` into a single Shamir Horner loop per side with
+// parallel L/R evaluation and a single 2-point batch inversion.
+struct UnitIpaUPrimeTable {
+    bool valid = false;
+    std::array<std::array<std::uint64_t, 6>, 7> x_mont{};
+    std::array<std::array<std::uint64_t, 6>, 7> y_mont{};
+};
+
+UnitIpaUPrimeTable g1_build_ipa_uprime_table(const UnitG1Affine& u_prime);
+
+void g1_combine_ipa_lr_checked(const UnitMontJacobian* win_l,
+                               const UnitMontJacobian* win_r,
+                               std::size_t count,
+                               unsigned window_bits,
+                               const UnitIpaUPrimeTable& uprime_tbl,
+                               const UnitFr& c_l,
+                               const UnitFr& c_r,
+                               UnitG1Affine& L_out,
+                               UnitG1Affine& R_out);
+
 void g1_to_mont_jacobian(const UnitG1Affine& point,
                          std::uint32_t x[12],
                          std::uint32_t y[12],
