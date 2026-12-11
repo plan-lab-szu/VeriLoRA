@@ -1337,8 +1337,8 @@ void test_mont_jacobian_window_combiner() {
                 "ERR_POINT_NOT_IN_SUBGROUP", "batch mont jacobian rejects non-subgroup");
 
             // Deterministic ascending-index first-error semantics regardless of
-            // thread count or chunk boundaries:
-            // (a) idx 0 off-curve + idx 1 order-3 => MUST report ERR_POINT_NOT_ON_CURVE.
+            // thread count or chunk boundaries (single-chunk n=2/n=3, n=4, and
+            // multi-chunk n=48/n=65 where indices 0 and 1 share chunk 0 even at 24 threads):
             UnitMontJacobian off_pt{}, ord3_pt{}, noncanon_pt{};
             g1_to_mont_jacobian(G[0], off_pt.x.data(), off_pt.y.data(), off_pt.z.data());
             off_pt.y[0] ^= 1U;
@@ -1346,22 +1346,28 @@ void test_mont_jacobian_window_combiner() {
             noncanon_pt = inf_win;
             noncanon_pt.x.fill(0xffffffffU);
 
-            std::vector<UnitMontJacobian> order_case_a(4U, inf_win);
-            order_case_a[0] = off_pt;
-            order_case_a[1] = ord3_pt;
-            require_reject_code(
-                [&]() { (void)g1_batch_from_mont_jacobian_checked(order_case_a); },
-                "ERR_POINT_NOT_ON_CURVE",
-                "batch mont jacobian preserves idx 0 off-curve before idx 1 order-3");
+            // Single-chunk cases (n=2, n=3 < 4) and same-chunk parallel case (n=48, 2/chunk at 24 threads):
+            for (std::size_t bn_ord : {2UL, 3UL, 4UL, 48UL}) {
+                // (a) idx 0 off-curve + idx 1 order-3 => MUST report ERR_POINT_NOT_ON_CURVE.
+                std::vector<UnitMontJacobian> case_a(bn_ord, inf_win);
+                case_a[0] = off_pt;
+                case_a[1] = ord3_pt;
+                require_reject_code(
+                    [&]() { (void)g1_batch_from_mont_jacobian_checked(case_a); },
+                    "ERR_POINT_NOT_ON_CURVE",
+                    "batch mont jacobian preserves idx 0 off-curve before idx 1 order-3 at n=" +
+                        std::to_string(bn_ord));
 
-            // (b) idx 0 order-3 + idx 1 non-canonical Fp => MUST report ERR_POINT_NOT_IN_SUBGROUP.
-            std::vector<UnitMontJacobian> order_case_b(4U, inf_win);
-            order_case_b[0] = ord3_pt;
-            order_case_b[1] = noncanon_pt;
-            require_reject_code(
-                [&]() { (void)g1_batch_from_mont_jacobian_checked(order_case_b); },
-                "ERR_POINT_NOT_IN_SUBGROUP",
-                "batch mont jacobian preserves idx 0 order-3 before idx 1 non-canonical Fp");
+                // (b) idx 0 order-3 + idx 1 non-canonical Fp => MUST report ERR_POINT_NOT_IN_SUBGROUP.
+                std::vector<UnitMontJacobian> case_b(bn_ord, inf_win);
+                case_b[0] = ord3_pt;
+                case_b[1] = noncanon_pt;
+                require_reject_code(
+                    [&]() { (void)g1_batch_from_mont_jacobian_checked(case_b); },
+                    "ERR_POINT_NOT_IN_SUBGROUP",
+                    "batch mont jacobian preserves idx 0 order-3 before idx 1 non-canonical Fp at n=" +
+                        std::to_string(bn_ord));
+            }
 
             // (c) Large multi-chunk batch (n=65): idx 17 order-3 + idx 42 non-canonical Fp.
             std::vector<UnitMontJacobian> order_case_c(65U, inf_win);
@@ -1373,6 +1379,7 @@ void test_mont_jacobian_window_combiner() {
                 [&]() { (void)g1_batch_from_mont_jacobian_checked(order_case_c); },
                 "ERR_POINT_NOT_IN_SUBGROUP",
                 "batch mont jacobian preserves ascending first error across chunks");
+            std::cout << "CPU_BATCH_ERROR_ORDER_ACCEPT sizes=2,3,4,48,65\n";
         }
     }
 

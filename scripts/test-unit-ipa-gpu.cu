@@ -390,6 +390,7 @@ void test_gpu_vs_cpu_ipa_parity() {
                 cm_g, pc8, pr0, pg, g_mix_cpu, U_ipa);
             require(fv.digest_hex() == fg.digest_hex(), "1x256 mixed G_col verifier digest mismatch");
         }
+        std::cout << "GPU_BOOTH_INF_NONAFFINE_ACCEPT cases=1x2,1x256\n";
     }
 
     std::cout << "GPU_CPU_IPA_PARITY_ACCEPT bytes=" << wire_gpu.size()
