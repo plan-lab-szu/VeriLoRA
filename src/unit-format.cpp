@@ -2412,8 +2412,9 @@ void unit_write_file_bytes(const std::string& path,
                   static_cast<std::streamsize>(len));
     }
     ofs.flush();
-    if (!ofs.good()) {
-        throw UnitProofError("ERR_IO", "failed writing file: " + path);
+    ofs.close();
+    if (!ofs) {
+        throw UnitProofError("ERR_IO", "failed writing/closing file: " + path);
     }
 }
 

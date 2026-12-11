@@ -120,9 +120,12 @@ def run_exact_24l_int64_oracle(
         neg_sh_full = (row_max - scores_s).masked_fill(~causal_lower[None, :, :], 0)
         d0 = neg_sh_full & 4095
         d1 = neg_sh_full >> 12
-        if int(d1.max().item()) >= 4096:
-            raise RuntimeError(f"Attention exp_hi_4096 domain overflow at layer {l}: max_d1={int(d1.max().item())}")
-        exp_all = scan.centered_div_t(tables["exp_lo_4096"][d0] * tables["exp_hi_4096"][d1], Q)
+        if int(d1.min().item()) < 0 or int(d1.max().item()) >= 4096:
+            raise RuntimeError(
+                f"Attention exp_hi_4096 domain overflow at layer {l}: "
+                f"range=[{int(d1.min().item())}, {int(d1.max().item())}]"
+            )
+        exp_all = scan.centered_div_t(tables["exp_lo_4096"][d0] * tables["exp_hi_16384"][:4096][d1], Q)
         exp_all = exp_all.masked_fill(~causal_lower[None, :, :], 0)
         den = exp_all.sum(dim=-1, keepdim=True)
         prob = torch.div(exp_all * Q + (den >> 1), den, rounding_mode="floor")
@@ -138,6 +141,10 @@ def run_exact_24l_int64_oracle(
         u_silu = gate + 8388608
         sq = u_silu >> 9
         sr = u_silu & 511
+        if int(sq.min().item()) < 0 or int(sq.max().item()) >= 32768:
+            raise RuntimeError(
+                f"SiLU forward domain overflow at layer {l}: sq in [{int(sq.min().item())}, {int(sq.max().item())}]"
+            )
         s0 = tables["silu_mid_32768"][sq]
         g0 = tables["silu_grad_mid_32768"][sq]
         act = s0 + scan.centered_div_t(g0 * (sr - 256), Q)
@@ -215,6 +222,10 @@ def run_exact_24l_int64_oracle(
         u_silu = gate_l + 8388608
         sq = u_silu >> 9
         sr = u_silu & 511
+        if int(sq.min().item()) < 0 or int(sq.max().item()) >= 32768:
+            raise RuntimeError(
+                f"SiLU backward domain overflow at layer {l}: sq in [{int(sq.min().item())}, {int(sq.max().item())}]"
+            )
         g0 = tables["silu_grad_mid_32768"][sq]
         h0 = tables["silu_hess_mid_32768"][sq]
         silu_grad = g0 + scan.centered_div_t(h0 * (sr - 256), 512)
@@ -517,66 +528,90 @@ def main():
             f"Stage S2 gate requires --seq-len in {{64, 128, 256, 512}}, got {args.seq_len}"
         )
 
-    # Resolve GPU visibility strictly per NVIDIA CUDA_VISIBLE_DEVICES semantics:
-    # CUDA stops enumerating at the first empty/negative/invalid token, so only
-    # the valid prefix bounded by torch.cuda.device_count() is visible to this process.
-    def parse_cuda_visible_prefix(raw_cvd: str) -> list:
-        valid = []
+    # Resolve GPU visibility strictly against initialized CUDA runtime devices (not NVML
+    # pre-init counts). When CUDA_VISIBLE_DEVICES is inherited, require every token to be
+    # valid, unique, and actually enumerated by CUDA runtime (len == n_visible_runtime)
+    # before allowing --gpu or --parallel-gpu1 to narrow the mask.
+    def parse_strict_cvd_tokens(raw_cvd: str) -> list:
+        if raw_cvd.strip() == "":
+            return []
+        tokens = []
+        seen = set()
         for tok_s in raw_cvd.split(","):
             s = tok_s.strip()
-            if not s:
-                break
-            if s.isdigit():
-                valid.append(s)
-            elif s.startswith("GPU-") or s.startswith("MIG-"):
-                valid.append(s)
-            else:
-                break
-        return valid
+            if not s or not (s.isdigit() or s.startswith("GPU-") or s.startswith("MIG-")):
+                raise ValueError(
+                    f"Inherited CUDA_VISIBLE_DEVICES={raw_cvd!r} contains invalid/truncating token {s!r}; "
+                    f"refusing to override with --gpu/--parallel-gpu1"
+                )
+            if s in seen:
+                raise ValueError(
+                    f"Inherited CUDA_VISIBLE_DEVICES={raw_cvd!r} contains duplicate token {s!r}; "
+                    f"refusing to override with --gpu/--parallel-gpu1"
+                )
+            seen.add(s)
+            tokens.append(s)
+        return tokens
 
     parent_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
-    n_visible_runtime = torch.cuda.device_count() if torch.cuda.is_available() else 0
-    if parent_cvd is not None:
-        parsed = parse_cuda_visible_prefix(parent_cvd)
-        # Never expose more devices than CUDA actually enumerated in this process.
-        allowed_gpus = parsed[:n_visible_runtime]
-    else:
-        allowed_gpus = None
+    n_visible_runtime = 0
+    if torch.cuda.is_available():
+        torch.cuda.init()
+        # Query CUDA runtime directly (not NVML pre-init count) and verify every ordinal.
+        n_visible_runtime = int(torch._C._cuda_getDeviceCount())
+        for dev_i in range(n_visible_runtime):
+            _ = torch.cuda.get_device_properties(dev_i)
 
-    if args.gpu is not None:
-        if allowed_gpus is not None:
+    if args.gpu is not None or args.parallel_gpu1 is not None:
+        if args.gpu is None:
+            raise ValueError("--parallel-gpu1 requires explicit --gpu so both GPUs are unambiguously distinct")
+        if parent_cvd is not None:
+            allowed_gpus = parse_strict_cvd_tokens(parent_cvd)
+            if len(allowed_gpus) != n_visible_runtime:
+                raise ValueError(
+                    f"Inherited CUDA_VISIBLE_DEVICES={parent_cvd!r} enumerated {n_visible_runtime} "
+                    f"runtime CUDA devices (!= {len(allowed_gpus)} tokens); refusing to override mask"
+                )
             if args.gpu not in allowed_gpus:
                 raise ValueError(
-                    f"--gpu={args.gpu} is outside inherited visible CUDA_VISIBLE_DEVICES={parent_cvd} "
-                    f"(visible prefix={allowed_gpus})"
+                    f"--gpu={args.gpu} is outside inherited visible CUDA_VISIBLE_DEVICES={parent_cvd!r}"
                 )
             oracle_dev_idx = allowed_gpus.index(args.gpu)
+            if args.parallel_gpu1 is not None:
+                if args.parallel_gpu1 not in allowed_gpus:
+                    raise ValueError(
+                        f"--parallel-gpu1={args.parallel_gpu1} is outside inherited visible "
+                        f"CUDA_VISIBLE_DEVICES={parent_cvd!r}"
+                    )
+                p2_dev_idx = allowed_gpus.index(args.parallel_gpu1)
+                if p2_dev_idx == oracle_dev_idx or (
+                    torch.cuda.get_device_properties(p2_dev_idx).uuid
+                    == torch.cuda.get_device_properties(oracle_dev_idx).uuid
+                ):
+                    raise ValueError(
+                        f"--parallel-gpu1 ({args.parallel_gpu1}) resolves to the same physical GPU as --gpu ({args.gpu})"
+                    )
         else:
             if not args.gpu.isdigit() or int(args.gpu) >= n_visible_runtime:
                 raise ValueError(f"--gpu={args.gpu} out of range for {n_visible_runtime} visible GPUs")
             oracle_dev_idx = int(args.gpu)
+            if args.parallel_gpu1 is not None:
+                if not args.parallel_gpu1.isdigit() or int(args.parallel_gpu1) >= n_visible_runtime:
+                    raise ValueError(
+                        f"--parallel-gpu1={args.parallel_gpu1} out of range for {n_visible_runtime} visible GPUs"
+                    )
+                p2_dev_idx = int(args.parallel_gpu1)
+                if p2_dev_idx == oracle_dev_idx or (
+                    torch.cuda.get_device_properties(p2_dev_idx).uuid
+                    == torch.cuda.get_device_properties(oracle_dev_idx).uuid
+                ):
+                    raise ValueError(
+                        f"--parallel-gpu1 ({args.parallel_gpu1}) resolves to the same physical GPU as --gpu ({args.gpu})"
+                    )
         primary_cvd = args.gpu
     else:
         primary_cvd = parent_cvd
         oracle_dev_idx = 0
-
-    if args.parallel_gpu1 is not None:
-        if args.gpu is None:
-            raise ValueError("--parallel-gpu1 requires explicit --gpu so both GPUs are unambiguously distinct")
-        if args.parallel_gpu1 == args.gpu:
-            raise ValueError(
-                f"--parallel-gpu1 ({args.parallel_gpu1}) must differ from --gpu ({args.gpu})"
-            )
-        if allowed_gpus is not None:
-            if args.parallel_gpu1 not in allowed_gpus:
-                raise ValueError(
-                    f"--parallel-gpu1={args.parallel_gpu1} is outside inherited visible CUDA_VISIBLE_DEVICES={parent_cvd} "
-                    f"(visible prefix={allowed_gpus})"
-                )
-        elif not args.parallel_gpu1.isdigit() or int(args.parallel_gpu1) >= n_visible_runtime:
-            raise ValueError(
-                f"--parallel-gpu1={args.parallel_gpu1} out of range for {n_visible_runtime} visible GPUs"
-            )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
