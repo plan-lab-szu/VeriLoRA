@@ -83,9 +83,10 @@ def centered_div_t(x: torch.Tensor, scale: int) -> torch.Tensor:
 def exact_int64_matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """
     100% bit-exact signed int64 matmul on CUDA via 16-bit split IEEE-754 float64.
-    Asserts every partial dot product stays strictly below 2^52 (zero rounding error).
+    Explicitly raises RuntimeError (never skipped under -O) if any partial dot product reaches 2^52.
     """
-    assert a.dtype == torch.int64 and b.dtype == torch.int64
+    if a.dtype != torch.int64 or b.dtype != torch.int64:
+        raise TypeError(f"exact_int64_matmul requires int64 tensors, got {a.dtype}, {b.dtype}")
     K = a.shape[-1]
     a_hi = a >> 16
     a_lo = a - (a_hi << 16)
@@ -116,9 +117,10 @@ def exact_int64_matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
                 if i + j >= 4:
                     continue
                 p = torch.matmul(af[i], bf[j])
-                assert p.numel() == 0 or float(p.abs().max().item()) < float(limit), (
-                    f"3-limb split exceeded exact fp64 bound at ({i},{j})"
-                )
+                if p.numel() != 0 and float(p.abs().max().item()) >= float(limit):
+                    raise OverflowError(
+                        f"3-limb split exceeded exact fp64 bound at ({i},{j})"
+                    )
                 out = out + (p.to(torch.int64) << (16 * (i + j)))
         return out
 
@@ -143,7 +145,8 @@ def selftest_exact_matmul(device: torch.device) -> None:
         torch.from_numpy(a_np).to(device),
         torch.from_numpy(b_np).to(device),
     ).cpu().numpy()
-    assert np.array_equal(ref, got), f"exact_int64_matmul mismatch! max diff={np.max(np.abs(ref - got))}"
+    if not np.array_equal(ref, got):
+        raise RuntimeError(f"exact_int64_matmul mismatch! max diff={np.max(np.abs(ref - got))}")
 
 
 def build_tables(device: torch.device) -> Dict[str, torch.Tensor]:
@@ -315,7 +318,8 @@ def op_log_den_unique_mid(den_vec: torch.Tensor, tables: Dict[str, torch.Tensor]
         shift = e + 1
         m = int(d) >> shift
         r = int(d) - (m << shift)
-        assert 0 <= e <= 15 and 32768 <= m <= 65535 and 0 <= r < (1 << shift)
+        if not (0 <= e <= 15 and 32768 <= m <= 65535 and 0 <= r < (1 << shift)):
+            raise RuntimeError(f"CE log decomposition invariant failed: d={d} e={e} m={m} r={r}")
         val = int(tbl_exp[e]) + int(tbl_mant[m - 32768])
         exact = Q_F * math.log(float(d) / Q_F)
         ulp = abs(val - exact)
@@ -399,7 +403,7 @@ def run_q16_full_model(
         row_max = masked_s.max(dim=-1, keepdim=True).values
         neg_sh_full = (row_max - scores_s).masked_fill(~causal_lower[None, :, :], 0)
         valid_neg_sh = (row_max - scores_s)[:, causal_lower]
-        _, a_stats = op_exp_2seg_q16(valid_neg_sh, tables, max_d1=16384)
+        _, a_stats = op_exp_2seg_q16(valid_neg_sh, tables, max_d1=4096)
         attn_exp_layers.append(a_stats)
 
         d0 = neg_sh_full & 4095
@@ -729,7 +733,8 @@ def main():
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(str(args.model_dir), use_fast=True)
     ids = tok.encode(SAMPLE_TEXT, add_special_tokens=True)
-    assert len(ids) >= max(args.seq_lens) + 1, f"Not enough tokens: {len(ids)}"
+    if len(ids) < max(args.seq_lens) + 1:
+        raise RuntimeError(f"Not enough tokens: {len(ids)}")
     print(f"Tokenized real text: total_tokens={len(ids)}, first_10={ids[:10]}")
 
     # Load checkpoint (verify pinned SHA-256 first) & quantize to Q16
@@ -807,10 +812,14 @@ def main():
     lora_f = [(a.cpu().to(torch.float64) / Q_F, b.cpu().to(torch.float64) / Q_F) for a, b in lora_q]
     tables, table_hashes = build_tables(device)
 
+    script_sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     report = {
         "model": "princeton-nlp/Sheared-LLaMA-1.3B",
         "revision": "a4b76938edbf571ea7d7d9904861cbdca08809b4",
         "ckpt_sha256": EXPECTED_CKPT_SHA256,
+        "script_sha256": script_sha,
+        "python_optimize": (not __debug__),
+        "utc_timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "table_sha256": table_hashes,
         "results": {},
     }
