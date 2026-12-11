@@ -133,6 +133,11 @@ class UnitIpaBatchVerifier {
    public:
     // Validate all points/scalars, replay the exact §7.3 transcript steps, and
     // queue this opening for batched final MSM verification.
+    // When `proof_points_prevalidated` is false (default), every `proof.L[k]`
+    // and `proof.R[k]` point is validated via `g1_validate_or_throw` eagerly;
+    // callers that just deserialized `proof` via `unit_ipa_deserialize` (which
+    // already enforces canonical/on-curve/subgroup checks on every point) may
+    // pass `true` to skip redundant subgroup checks.
     void enqueue(UnitTranscript& fs,
                  const std::string& prefix,
                  const std::uint8_t* target_bytes,
@@ -142,7 +147,8 @@ class UnitIpaBatchVerifier {
                  const std::vector<UnitG1Affine>& C_rows,
                  const std::vector<UnitFr>& p_col,
                  const std::vector<UnitFr>& p_row,
-                 const UnitIpaProof& proof);
+                 const UnitIpaProof& proof,
+                 bool proof_points_prevalidated = false);
 
     std::size_t size() const noexcept { return checks_.size(); }
     void clear() noexcept { checks_.clear(); }

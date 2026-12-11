@@ -35,7 +35,8 @@ class UnitRecordVerifierSession {
         std::uint32_t layer_start,
         const std::vector<UnitG1Affine>& G_col,
         const UnitG1Affine& U_ipa,
-        bool batch_ipa = true);
+        bool batch_ipa = true,
+        bool initial_decls_prevalidated = false);
 
     // Verify one top-level RecordFrame from `reader`. If `expected_srec` is
     // non-null, strictly enforces exact schedule slot match (seq_idx, record_type,

@@ -168,7 +168,8 @@ UnitRecordVerifierSession::UnitRecordVerifierSession(
     std::uint32_t layer_start,
     const std::vector<UnitG1Affine>& G_col,
     const UnitG1Affine& U_ipa,
-    bool batch_ipa)
+    bool batch_ipa,
+    bool initial_decls_prevalidated)
     : statement_sha256_(statement_sha256),
       batch_size_(batch_size),
       layer_start_(layer_start),
@@ -183,7 +184,7 @@ UnitRecordVerifierSession::UnitRecordVerifierSession(
     decls_.reserve(initial_decls.size());
     registered_rows_.reserve(initial_decls.size());
     for (std::size_t i = 0; i < initial_decls.size(); ++i) {
-        initial_decls[i].validate(layer_start_, true);
+        initial_decls[i].validate(layer_start_, !initial_decls_prevalidated);
         if (initial_decls[i].meta.tensor_id != static_cast<std::uint32_t>(i)) {
             throw UnitProofError("ERR_STATEMENT_SCHEMA",
                                  "initial tensor_id must be contiguous from 0");
@@ -212,8 +213,12 @@ void UnitRecordVerifierSession::verify_ipa_registered(
     const UnitTensorDecl& decl = require_decl(tid);
     ++ipa_count_;
     if (batch_ipa_) {
+        // `proof` was deserialized directly via `read_ipa_proof` ->
+        // `unit_ipa_deserialize` -> `g1_from_bytes_aff96`, which strictly
+        // validated every L/R point on curve and in the prime-order subgroup.
         ipa_batch_.enqueue(fs_, prefix, view48.data(), view48.size(),
-                           false, tid, decl.row_commitments, p_col, p_row, proof);
+                           false, tid, decl.row_commitments, p_col, p_row,
+                           proof, true);
     } else {
         unit_ipa_verify(fs_, prefix, view48.data(), view48.size(),
                         decl.row_commitments, p_col, p_row, proof, G_col_, U_ipa_);
@@ -232,8 +237,10 @@ void UnitRecordVerifierSession::verify_ipa_inline(
     const std::vector<UnitG1Affine>& rows = inline_rows_.at(inline_id);
     ++ipa_count_;
     if (batch_ipa_) {
+        // `proof` was deserialized directly via `read_ipa_proof` ->
+        // `unit_ipa_deserialize` -> `g1_from_bytes_aff96`.
         ipa_batch_.enqueue(fs_, prefix, tag_bytes, tag_len,
-                           true, inline_id, rows, p_col, p_row, proof);
+                           true, inline_id, rows, p_col, p_row, proof, true);
     } else {
         unit_ipa_verify(fs_, prefix, tag_bytes, tag_len,
                         rows, p_col, p_row, proof, G_col_, U_ipa_);
@@ -1617,9 +1624,10 @@ UnitVerifyResult verify_unit_proof_bytes_impl(
         U_ipa_use = &derived_U_ipa;
     }
 
+    // `stmt.boundaries` points were strictly validated during `UnitStatement::deserialize`.
     UnitRecordVerifierSession session(
         stmt_sha, stmt.boundaries, stmt.batch_size, stmt.layer_start,
-        *G_col_use, *U_ipa_use, batch_ipa);
+        *G_col_use, *U_ipa_use, batch_ipa, true);
     UnitByteReader body_reader(
         proof_bytes.data() + body_start,
         static_cast<std::size_t>(hdr.body_byte_length));

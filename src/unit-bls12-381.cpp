@@ -802,7 +802,7 @@ std::vector<UnitG1Affine> g1_batch_from_bytes_aff96(const std::uint8_t* bytes,
         throw UnitProofError("ERR_BOUNDS", "null G1 affine batch pointer");
     }
     const unsigned hw = std::thread::hardware_concurrency();
-    const std::size_t max_threads = hw == 0 ? 1 : std::min<std::size_t>(hw, 16);
+    const std::size_t max_threads = hw == 0 ? 1 : std::min<std::size_t>(hw, 32);
     const std::size_t threads =
         (count < 128) ? 1 : std::max<std::size_t>(1, std::min(max_threads, count / 64));
     if (threads <= 1) {
@@ -886,7 +886,7 @@ std::vector<UnitG1Affine> g1_batch_from_mont_jacobian_checked(
     std::vector<UnitG1Affine> out(count);
     if (count == 0) return out;
     const unsigned hw = std::thread::hardware_concurrency();
-    const std::size_t max_threads = hw == 0 ? 1 : std::min<std::size_t>(hw, 16);
+    const std::size_t max_threads = hw == 0 ? 1 : std::min<std::size_t>(hw, 32);
     const std::size_t threads =
         (count < 128) ? 1 : std::max<std::size_t>(1, std::min(max_threads, count / 64));
     if (threads <= 1) {
@@ -1112,7 +1112,7 @@ UnitG1Affine g1_msm_range(const UnitG1Affine* points,
 std::size_t worker_count_for(std::size_t work_items, std::size_t min_per_worker) {
     if (work_items < min_per_worker * 2) return 1;
     const unsigned hw = std::thread::hardware_concurrency();
-    const std::size_t max_threads = hw == 0 ? 1 : std::min<std::size_t>(hw, 16);
+    const std::size_t max_threads = hw == 0 ? 1 : std::min<std::size_t>(hw, 32);
     const std::size_t needed = work_items / min_per_worker;
     return std::max<std::size_t>(1, std::min(max_threads, needed));
 }

@@ -225,6 +225,60 @@ void test_gpu_vs_cpu_ipa_parity() {
     require(fs_ver.digest_hex() == fs_gpu.digest_hex(),
             "Pure-CPU verifier digest differs from GPU prover");
 
+    // Edge-case GPU-vs-CPU parity: d=1 (1x2), d=2 (1x4), multi-row (512x4) where
+    // commit_rows uses col_blocks==1, and all-zero rows (infinity commitment).
+    for (const std::pair<std::uint32_t, std::uint32_t>& shp :
+         std::vector<std::pair<std::uint32_t, std::uint32_t>>{{1U, 2U}, {1U, 4U}, {512U, 4U}}) {
+        const std::uint32_t er = shp.first;
+        const std::uint32_t ec = shp.second;
+        const std::uint32_t en = er * ec;
+        std::vector<UnitFr> ecpu(en);
+        for (std::uint32_t i = 0; i < en; ++i) {
+            // Make row 1 (when er > 1) all-zero to exercise canonical infinity.
+            const std::uint32_t row_i = i / ec;
+            ecpu[i] = (er > 1U && row_i == 1U)
+                          ? fr_zero()
+                          : fr_from_i64(static_cast<std::int64_t>((i * 37U) % 13U) - 6);
+        }
+        const std::vector<Fr_t> ehost = unit_fr_vec_to_fr_vec(ecpu);
+        const FrTensor egpu(en, ehost.data());
+        const std::vector<UnitG1Affine> ec_gpu = unit_commit_rows_gpu(G_gpu, egpu, er, ec);
+        const std::vector<UnitG1Affine> ec_cpu = unit_commit_rows_cpu(G_cpu, ecpu, er, ec);
+        require(ec_gpu.size() == er && ec_cpu.size() == er, "edge commit size mismatch");
+        for (std::uint32_t r = 0; r < er; ++r) {
+            require(ec_gpu[r] == ec_cpu[r], "edge GPU vs CPU commit mismatch");
+        }
+        if (er > 1U) {
+            require(ec_gpu[1].infinity, "all-zero row must commit to canonical infinity");
+        }
+        std::size_t ed = 0;
+        while ((1U << ed) < ec) ++ed;
+        std::size_t erb = 0;
+        while ((1U << erb) < er) ++erb;
+        std::vector<UnitFr> epc(ed), epr(erb);
+        for (std::size_t i = 0; i < ed; ++i) epc[i] = fr_from_u64(19ULL + 11ULL * i);
+        for (std::size_t i = 0; i < erb; ++i) epr[i] = fr_from_u64(71ULL + 13ULL * i);
+        const std::string etag = "edge-" + std::to_string(er) + "x" + std::to_string(ec);
+        UnitTranscript efs_g, efs_c, efs_v;
+        const UnitIpaProof ep_g = unit_ipa_prove_gpu(
+            efs_g, "edge.open",
+            reinterpret_cast<const std::uint8_t*>(etag.data()), etag.size(),
+            egpu, er, ec, epc, epr, G_gpu, U_ipa);
+        const UnitIpaProof ep_c = unit_ipa_prove_cpu(
+            efs_c, "edge.open",
+            reinterpret_cast<const std::uint8_t*>(etag.data()), etag.size(),
+            ecpu, er, ec, epc, epr, G_cpu, U_ipa);
+        require(unit_ipa_serialize(ep_g) == unit_ipa_serialize(ep_c) &&
+                    efs_g.digest_hex() == efs_c.digest_hex(),
+                "edge GPU vs CPU IPA mismatch for " + etag);
+        unit_ipa_verify(
+            efs_v, "edge.open",
+            reinterpret_cast<const std::uint8_t*>(etag.data()), etag.size(),
+            ec_gpu, epc, epr, ep_g, G_cpu, U_ipa);
+        require(efs_v.digest_hex() == efs_g.digest_hex(),
+                "edge verifier digest mismatch for " + etag);
+    }
+
     std::cout << "GPU_CPU_IPA_PARITY_ACCEPT bytes=" << wire_gpu.size()
               << " digest=" << fs_ver.digest_hex() << '\n';
 }

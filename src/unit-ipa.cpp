@@ -54,7 +54,8 @@ IpaReplayResult validate_and_replay_ipa(UnitTranscript& fs,
                                         const std::vector<UnitFr>& p_col,
                                         const std::vector<UnitFr>& p_row,
                                         const UnitIpaProof& proof,
-                                        bool check_row_points) {
+                                        bool check_row_points,
+                                        bool check_proof_points) {
     const std::size_t d = p_col.size();
     validate_ipa_bit_dims(d, p_row.size());
     const std::size_t R = static_cast<std::size_t>(1) << p_row.size();
@@ -77,9 +78,11 @@ IpaReplayResult validate_and_replay_ipa(UnitTranscript& fs,
     if (check_row_points) {
         for (const UnitG1Affine& row_c : C_rows) g1_validate_or_throw(row_c);
     }
-    for (std::size_t k = 0; k < d; ++k) {
-        g1_validate_or_throw(proof.L[k]);
-        g1_validate_or_throw(proof.R[k]);
+    if (check_proof_points) {
+        for (std::size_t k = 0; k < d; ++k) {
+            g1_validate_or_throw(proof.L[k]);
+            g1_validate_or_throw(proof.R[k]);
+        }
     }
 
     fs.absorb(prefix + ".target", target_bytes, target_len);
@@ -148,15 +151,14 @@ std::vector<UnitFr> unit_mle_weights(const std::vector<UnitFr>& point) {
         throw UnitProofError("ERR_BOUNDS", "MLE point dimension exceeds limit");
     }
     std::vector<UnitFr> cur(1, fr_one());
-    const UnitFr one = fr_one();
     for (std::size_t bit = 0; bit < d; ++bit) {
         const UnitFr u = point[bit];
-        const UnitFr one_minus_u = fr_sub(one, u);
-        std::vector<UnitFr> next(cur.size() * 2);
         const std::size_t half = cur.size();
+        std::vector<UnitFr> next(half * 2);
         for (std::size_t i = 0; i < half; ++i) {
-            next[i] = fr_mul(cur[i], one_minus_u);
-            next[i + half] = fr_mul(cur[i], u);
+            const UnitFr hi = fr_mul(cur[i], u);
+            next[i] = fr_sub(cur[i], hi);
+            next[i + half] = hi;
         }
         cur.swap(next);
     }
@@ -421,7 +423,7 @@ void unit_ipa_verify(UnitTranscript& fs,
     }
 
     const IpaReplayResult replay = validate_and_replay_ipa(
-        fs, prefix, target_bytes, target_len, C_rows, p_col, p_row, proof, true);
+        fs, prefix, target_bytes, target_len, C_rows, p_col, p_row, proof, true, true);
     const UnitFr b_final = compute_ipa_b_final(p_col, replay.xs, replay.xinvs);
     const std::vector<UnitFr> s_weights = compute_ipa_s_weights(replay.xs, replay.xinvs);
 
@@ -495,11 +497,15 @@ void UnitIpaBatchVerifier::enqueue(UnitTranscript& fs,
                                    const std::vector<UnitG1Affine>& C_rows,
                                    const std::vector<UnitFr>& p_col,
                                    const std::vector<UnitFr>& p_row,
-                                   const UnitIpaProof& proof) {
-    // Points in C_rows were already validated upon statement/commit/inline deserialization,
-    // while proof.L/R, scalars, and transcript replay are validated eagerly right here.
+                                   const UnitIpaProof& proof,
+                                   bool proof_points_prevalidated) {
+    // Points in C_rows are validated on wire deserialization (or checked in
+    // verify_all when trust_prevalidated_commits == false); proof.L/R are
+    // validated here unless the caller already validated them via
+    // unit_ipa_deserialize().
     IpaReplayResult replay = validate_and_replay_ipa(
-        fs, prefix, target_bytes, target_len, C_rows, p_col, p_row, proof, false);
+        fs, prefix, target_bytes, target_len, C_rows, p_col, p_row, proof,
+        false, !proof_points_prevalidated);
     UnitDeferredIpaCheck item{};
     item.is_inline = is_inline;
     item.commit_id = commit_id;
@@ -594,7 +600,7 @@ void UnitIpaBatchVerifier::verify_all(
 
     // Accumulate G_col coefficients and U_ipa coefficient across threads (pure Fr ops).
     const unsigned hw = std::thread::hardware_concurrency();
-    const std::size_t max_threads = hw == 0 ? 1 : std::min<std::size_t>(hw, 16);
+    const std::size_t max_threads = hw == 0 ? 1 : std::min<std::size_t>(hw, 32);
     const std::size_t threads =
         (M < 32) ? 1 : std::max<std::size_t>(1, std::min(max_threads, M / 16));
 

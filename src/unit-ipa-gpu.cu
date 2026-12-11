@@ -2,8 +2,9 @@
 
 #include "safe-generators.cuh"
 
+#include <algorithm>
 #include <cstdint>
-#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -31,25 +32,39 @@ uint ipa_grid(uint n) {
 }
 
 template <typename T>
-class IpaDeviceBuf {
+class ReusableDeviceBuf {
  public:
-    IpaDeviceBuf(std::size_t count, const char* context) : count_(count) {
-        if (count > 0U) {
-            check_ipa_cuda(
-                cudaMalloc(reinterpret_cast<void**>(&ptr_), count * sizeof(T)),
-                context);
+    ReusableDeviceBuf() = default;
+    ~ReusableDeviceBuf() noexcept { release_noexcept(); }
+    ReusableDeviceBuf(const ReusableDeviceBuf&) = delete;
+    ReusableDeviceBuf& operator=(const ReusableDeviceBuf&) = delete;
+
+    void ensure(std::size_t count, const char* context) {
+        if (count <= cap_) return;
+        T* next_ptr = nullptr;
+        check_ipa_cuda(
+            cudaMalloc(reinterpret_cast<void**>(&next_ptr), count * sizeof(T)),
+            context);
+        if (ptr_) {
+            (void)cudaFree(ptr_);
+        }
+        ptr_ = next_ptr;
+        cap_ = count;
+    }
+
+    void release_noexcept() noexcept {
+        if (ptr_) {
+            (void)cudaFree(ptr_);
+            ptr_ = nullptr;
+            cap_ = 0;
         }
     }
-    ~IpaDeviceBuf() noexcept {
-        if (ptr_) cudaFree(ptr_);
-    }
-    IpaDeviceBuf(const IpaDeviceBuf&) = delete;
-    IpaDeviceBuf& operator=(const IpaDeviceBuf&) = delete;
+
     T* get() const noexcept { return ptr_; }
 
  private:
     T* ptr_ = nullptr;
-    std::size_t count_ = 0;
+    std::size_t cap_ = 0;
 };
 
 constexpr uint kIpaPippWinBits = 3U;
@@ -57,9 +72,100 @@ constexpr uint kIpaPippBuckets = (1U << kIpaPippWinBits) - 1U;  // 7
 constexpr uint kIpaPippWindows = 85U;  // 85 * 3 = 255 bits (r < 2^255)
 constexpr uint kIpaPippBlock = 32U;
 constexpr uint kIpaReduceBlock = 128U;
+constexpr uint kIpaFrReduceBlock = 256U;
+constexpr uint kIpaFrFinalBlock = 64U;
+constexpr uint kIpaMaxFrReduceBlocks = 64U;
+constexpr uint kCommitBlock = 128U;
+
+struct IpaEqFactors {
+    Fr_t f0[verilora_unit::kUnitMaxRowBits];
+    Fr_t f1[verilora_unit::kUnitMaxRowBits];
+};
+
+struct IpaRoundGpuOut {
+    G1Jacobian_t win_out[2U * kIpaPippWindows];
+    Fr_t c_lr[2];
+};
+
+struct IpaWorkspace {
+    std::mutex mu;
+    int device = -1;
+
+    ReusableDeviceBuf<Fr_t> d_w_row;
+    ReusableDeviceBuf<Fr_t> d_a[2];
+    ReusableDeviceBuf<Fr_t> d_b[2];
+    ReusableDeviceBuf<Fr_t> d_s[2];
+    ReusableDeviceBuf<Fr_t> d_sc_l;
+    ReusableDeviceBuf<Fr_t> d_sc_r;
+    ReusableDeviceBuf<G1Jacobian_t> d_grp_win;
+    ReusableDeviceBuf<IpaRoundGpuOut> d_round_out;
+    ReusableDeviceBuf<Fr_t> d_claim_out;
+    ReusableDeviceBuf<Fr_t> d_partial_fr_l;
+    ReusableDeviceBuf<Fr_t> d_partial_fr_r;
+
+    ReusableDeviceBuf<G1Jacobian_t> d_commit_partial;
+    ReusableDeviceBuf<G1Jacobian_t> d_commit_rows;
+
+    void bind_current_device() {
+        int cur = 0;
+        check_ipa_cuda(cudaGetDevice(&cur), "workspace cudaGetDevice");
+        if (device != cur) {
+            release_all_noexcept();
+            device = cur;
+        }
+    }
+
+    void release_all_noexcept() noexcept {
+        d_w_row.release_noexcept();
+        d_a[0].release_noexcept();
+        d_a[1].release_noexcept();
+        d_b[0].release_noexcept();
+        d_b[1].release_noexcept();
+        d_s[0].release_noexcept();
+        d_s[1].release_noexcept();
+        d_sc_l.release_noexcept();
+        d_sc_r.release_noexcept();
+        d_grp_win.release_noexcept();
+        d_round_out.release_noexcept();
+        d_claim_out.release_noexcept();
+        d_partial_fr_l.release_noexcept();
+        d_partial_fr_r.release_noexcept();
+        d_commit_partial.release_noexcept();
+        d_commit_rows.release_noexcept();
+    }
+};
+
+IpaWorkspace& get_ipa_workspace() {
+    static IpaWorkspace ws;
+    return ws;
+}
 
 __device__ inline Fr_t dev_fr_mul_std(Fr_t a, Fr_t b) {
     return blstrs__scalar__Scalar_mul(blstrs__scalar__Scalar_mont(a), b);
+}
+
+__global__ void unit_ipa_eq_expand_kernel(IpaEqFactors factors,
+                                          Fr_t* out,
+                                          uint bits) {
+    __shared__ Fr_t s_f0_m[verilora_unit::kUnitMaxRowBits];
+    __shared__ Fr_t s_f1_m[verilora_unit::kUnitMaxRowBits];
+    if (threadIdx.x < bits) {
+        s_f0_m[threadIdx.x] = blstrs__scalar__Scalar_mont(factors.f0[threadIdx.x]);
+        s_f1_m[threadIdx.x] = blstrs__scalar__Scalar_mont(factors.f1[threadIdx.x]);
+    }
+    __syncthreads();
+
+    const uint n = 1U << bits;
+    const uint idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+
+    // Standard-form 1 (blstrs__scalar__Scalar_ONE is in Montgomery form).
+    Fr_t acc = {1U, 0U, 0U, 0U, 0U, 0U, 0U, 0U};
+    for (uint b = 0U; b < bits; ++b) {
+        const Fr_t factor_m = ((idx >> b) & 1U) ? s_f1_m[b] : s_f0_m[b];
+        acc = blstrs__scalar__Scalar_mul(factor_m, acc);
+    }
+    out[idx] = acc;
 }
 
 __global__ void unit_ipa_fold_rows_kernel(const Fr_t* mat,
@@ -77,6 +183,112 @@ __global__ void unit_ipa_fold_rows_kernel(const Fr_t* mat,
     a_out[c] = acc;
 }
 
+__global__ void unit_ipa_claim_dot_kernel(const Fr_t* a,
+                                          const Fr_t* b,
+                                          Fr_t* out,
+                                          uint n) {
+    const uint tid = threadIdx.x;
+    const uint stride = gridDim.x * kIpaFrReduceBlock;
+    Fr_t acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint j = blockIdx.x * kIpaFrReduceBlock + tid; j < n; j += stride) {
+        acc = blstrs__scalar__Scalar_add(acc, dev_fr_mul_std(a[j], b[j]));
+    }
+    __shared__ Fr_t smem[kIpaFrReduceBlock];
+    smem[tid] = acc;
+    __syncthreads();
+    for (uint s = kIpaFrReduceBlock >> 1; s > 0U; s >>= 1) {
+        if (tid < s) {
+            smem[tid] = blstrs__scalar__Scalar_add(smem[tid], smem[tid + s]);
+        }
+        __syncthreads();
+    }
+    if (tid == 0U) {
+        out[blockIdx.x] = smem[0];
+    }
+}
+
+__global__ void unit_ipa_fr_reduce_final_kernel(const Fr_t* partial,
+                                                Fr_t* out,
+                                                uint count) {
+    const uint tid = threadIdx.x;
+    Fr_t acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint i = tid; i < count; i += kIpaFrFinalBlock) {
+        acc = blstrs__scalar__Scalar_add(acc, partial[i]);
+    }
+    __shared__ Fr_t smem[kIpaFrFinalBlock];
+    smem[tid] = acc;
+    __syncthreads();
+    for (uint s = kIpaFrFinalBlock >> 1; s > 0U; s >>= 1) {
+        if (tid < s) {
+            smem[tid] = blstrs__scalar__Scalar_add(smem[tid], smem[tid + s]);
+        }
+        __syncthreads();
+    }
+    if (tid == 0U) {
+        out[0] = smem[0];
+    }
+}
+
+__global__ void unit_ipa_lr_dots_kernel(const Fr_t* a,
+                                        const Fr_t* b,
+                                        Fr_t* out_l,
+                                        Fr_t* out_r,
+                                        uint nh) {
+    const uint tid = threadIdx.x;
+    const uint stride = gridDim.x * kIpaFrReduceBlock;
+    Fr_t acc_l = {0, 0, 0, 0, 0, 0, 0, 0};
+    Fr_t acc_r = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint i = blockIdx.x * kIpaFrReduceBlock + tid; i < nh; i += stride) {
+        acc_l = blstrs__scalar__Scalar_add(acc_l, dev_fr_mul_std(a[i], b[nh + i]));
+        acc_r = blstrs__scalar__Scalar_add(acc_r, dev_fr_mul_std(a[nh + i], b[i]));
+    }
+    __shared__ Fr_t smem_l[kIpaFrReduceBlock];
+    __shared__ Fr_t smem_r[kIpaFrReduceBlock];
+    smem_l[tid] = acc_l;
+    smem_r[tid] = acc_r;
+    __syncthreads();
+    for (uint s = kIpaFrReduceBlock >> 1; s > 0U; s >>= 1) {
+        if (tid < s) {
+            smem_l[tid] = blstrs__scalar__Scalar_add(smem_l[tid], smem_l[tid + s]);
+            smem_r[tid] = blstrs__scalar__Scalar_add(smem_r[tid], smem_r[tid + s]);
+        }
+        __syncthreads();
+    }
+    if (tid == 0U) {
+        out_l[blockIdx.x] = smem_l[0];
+        out_r[blockIdx.x] = smem_r[0];
+    }
+}
+
+__global__ void unit_ipa_fr2_reduce_final_kernel(const Fr_t* partial_l,
+                                                 const Fr_t* partial_r,
+                                                 Fr_t* out_pair,
+                                                 uint count) {
+    const uint tid = threadIdx.x;
+    Fr_t acc_l = {0, 0, 0, 0, 0, 0, 0, 0};
+    Fr_t acc_r = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint i = tid; i < count; i += kIpaFrFinalBlock) {
+        acc_l = blstrs__scalar__Scalar_add(acc_l, partial_l[i]);
+        acc_r = blstrs__scalar__Scalar_add(acc_r, partial_r[i]);
+    }
+    __shared__ Fr_t smem_l[kIpaFrFinalBlock];
+    __shared__ Fr_t smem_r[kIpaFrFinalBlock];
+    smem_l[tid] = acc_l;
+    smem_r[tid] = acc_r;
+    __syncthreads();
+    for (uint s = kIpaFrFinalBlock >> 1; s > 0U; s >>= 1) {
+        if (tid < s) {
+            smem_l[tid] = blstrs__scalar__Scalar_add(smem_l[tid], smem_l[tid + s]);
+            smem_r[tid] = blstrs__scalar__Scalar_add(smem_r[tid], smem_r[tid + s]);
+        }
+        __syncthreads();
+    }
+    if (tid == 0U) {
+        out_pair[0] = smem_l[0];
+        out_pair[1] = smem_r[0];
+    }
+}
+
 __global__ void unit_ipa_expand_scalars_kernel(const Fr_t* a,
                                                const Fr_t* s,
                                                Fr_t* sc_l,
@@ -86,6 +298,12 @@ __global__ void unit_ipa_expand_scalars_kernel(const Fr_t* a,
     const uint idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= half_w) return;
     const uint nh = 1U << nh_shift;
+    if (s == nullptr) {
+        // Round k == 0: s = [1], m = 0, i = idx.
+        sc_l[idx] = a[idx];
+        sc_r[idx] = a[nh + idx];
+        return;
+    }
     const uint m = idx >> nh_shift;
     const uint i = idx & (nh - 1U);
     const Fr_t sm_mont = blstrs__scalar__Scalar_mont(s[m]);
@@ -194,6 +412,45 @@ __global__ void unit_ipa_reduce_w3_windows_kernel(const G1Jacobian_t* grp_win,
     }
 }
 
+__global__ void unit_ipa_fold_round_kernel(const Fr_t* a_cur,
+                                           const Fr_t* b_cur,
+                                           const Fr_t* s_cur,
+                                           Fr_t* a_next,
+                                           Fr_t* b_next,
+                                           Fr_t* s_next,
+                                           uint nh,
+                                           uint m_len,
+                                           bool update_s,
+                                           Fr_t xk_std,
+                                           Fr_t xinv_std) {
+    const uint idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint fold_n = update_s ? ((nh > m_len) ? nh : m_len) : nh;
+    if (idx >= fold_n) return;
+
+    const Fr_t xk_m = blstrs__scalar__Scalar_mont(xk_std);
+    const Fr_t xinv_m = blstrs__scalar__Scalar_mont(xinv_std);
+
+    if (idx < nh) {
+        a_next[idx] = blstrs__scalar__Scalar_add(
+            blstrs__scalar__Scalar_mul(xk_m, a_cur[idx]),
+            blstrs__scalar__Scalar_mul(xinv_m, a_cur[nh + idx]));
+        b_next[idx] = blstrs__scalar__Scalar_add(
+            blstrs__scalar__Scalar_mul(xinv_m, b_cur[idx]),
+            blstrs__scalar__Scalar_mul(xk_m, b_cur[nh + idx]));
+    }
+    if (update_s && idx < m_len) {
+        if (s_cur == nullptr) {
+            // Round k == 0: s_cur = [1], so s_next = [xinv, xk].
+            s_next[0] = xinv_std;
+            s_next[1] = xk_std;
+        } else {
+            const Fr_t sm = s_cur[idx];
+            s_next[2U * idx] = blstrs__scalar__Scalar_mul(xinv_m, sm);
+            s_next[2U * idx + 1U] = blstrs__scalar__Scalar_mul(xk_m, sm);
+        }
+    }
+}
+
 __device__ inline int dev_fr_msb(const Fr_t& s) {
     for (int limb = 7; limb >= 0; --limb) {
         const uint w = s.val[limb];
@@ -288,18 +545,58 @@ __device__ inline G1Jacobian_t dev_g1_mul_subgroup_fast(const G1Jacobian_t& p,
     return negate ? dev_g1_neg_canonical(acc) : acc;
 }
 
-__global__ void unit_commit_chunk_scale_kernel(const G1Jacobian_t* g_col,
-                                               const Fr_t* chunk_scalars,
-                                               G1Jacobian_t* out_scaled,
-                                               uint chunk_rows,
-                                               uint cols) {
-    const std::size_t gid =
-        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const std::size_t total =
-        static_cast<std::size_t>(chunk_rows) * static_cast<std::size_t>(cols);
-    if (gid >= total) return;
-    const uint col = static_cast<uint>(gid % cols);
-    out_scaled[gid] = dev_g1_mul_subgroup_fast(g_col[col], chunk_scalars[gid]);
+// Fused row-commitment kernel: 1D grid of (rows * col_blocks) blocks avoids
+// CUDA's 65535 gridDim.y cap while supporting rows up to 65536 and cols up to
+// 32768 without materializing an O(rows * cols) G1Jacobian tensor.
+__global__ void unit_commit_rows_partial_kernel(const G1Jacobian_t* g_col,
+                                                const Fr_t* mat,
+                                                G1Jacobian_t* partial_out,
+                                                uint rows,
+                                                uint cols,
+                                                uint col_blocks) {
+    const uint bid = blockIdx.x;
+    const uint r = bid / col_blocks;
+    const uint cb = bid - r * col_blocks;
+    const uint tid = threadIdx.x;
+    if (r >= rows) return;
+
+    const Fr_t* row_ptr =
+        mat + static_cast<std::size_t>(r) * static_cast<std::size_t>(cols);
+    G1Jacobian_t acc = blstrs__g1__G1Affine_ZERO;
+    const uint stride = col_blocks * kCommitBlock;
+    for (uint c = cb * kCommitBlock + tid; c < cols; c += stride) {
+        const G1Jacobian_t term = dev_g1_mul_subgroup_fast(g_col[c], row_ptr[c]);
+        acc = blstrs__g1__G1Affine_add(acc, term);
+    }
+
+    __shared__ G1Jacobian_t smem[kCommitBlock];
+    smem[tid] = acc;
+    __syncthreads();
+
+    for (uint s = kCommitBlock >> 1; s > 0U; s >>= 1) {
+        if (tid < s) {
+            smem[tid] = blstrs__g1__G1Affine_add(smem[tid], smem[tid + s]);
+        }
+        __syncthreads();
+    }
+    if (tid == 0U) {
+        partial_out[static_cast<std::size_t>(r) * static_cast<std::size_t>(col_blocks) +
+                    static_cast<std::size_t>(cb)] = smem[0];
+    }
+}
+
+IpaEqFactors build_eq_factors(const std::vector<UnitFr>& point) {
+    IpaEqFactors factors{};
+    const UnitFr one = verilora_unit::fr_one();
+    for (std::size_t b = 0; b < point.size(); ++b) {
+        if (!verilora_unit::fr_is_canonical(point[b])) {
+            throw UnitProofError("ERR_NONCANONICAL_FR",
+                                 "unit_ipa_prove_gpu non-canonical evaluation point coordinate");
+        }
+        factors.f0[b] = unit_fr_to_fr(verilora_unit::fr_sub(one, point[b]));
+        factors.f1[b] = unit_fr_to_fr(point[b]);
+    }
+    return factors;
 }
 
 }  // namespace
@@ -320,39 +617,41 @@ std::vector<UnitG1Affine> unit_commit_rows_gpu(const G1TensorJacobian& G_col,
     if (cols > G_col.size || total != static_cast<std::uint64_t>(tensor.size)) {
         throw UnitProofError("ERR_BOUNDS", "unit_commit_rows_gpu shape mismatch");
     }
-    // Chunk row commitments to cap temporary GPU G1Jacobian buffer at ~150 MiB
-    // (1M G1Jacobian_t = 144 MiB) even for 4096x16384 or 16384x4096 matrices.
-    constexpr std::uint64_t kMaxChunkElems = 1ULL << 20;
-    uint chunk_rows = static_cast<uint>(
-        std::max<std::uint64_t>(1ULL, kMaxChunkElems / static_cast<std::uint64_t>(cols)));
-    if (chunk_rows > rows) chunk_rows = rows;
+
+    const uint max_cb = std::max<uint>(1U, (cols + kCommitBlock - 1U) / kCommitBlock);
+    const uint col_blocks =
+        (rows >= 512U) ? 1U : std::min<uint>(max_cb, (512U + rows - 1U) / rows);
+    const std::size_t total_blocks =
+        static_cast<std::size_t>(rows) * static_cast<std::size_t>(col_blocks);
 
     std::vector<G1Jacobian_t> host_jac(rows);
-    G1TensorJacobian scaled_buf(chunk_rows * cols);
-    for (uint row_off = 0; row_off < rows; row_off += chunk_rows) {
-        const uint cur_rows = std::min(chunk_rows, rows - row_off);
-        const std::uint64_t cur_elems =
-            static_cast<std::uint64_t>(cur_rows) * static_cast<std::uint64_t>(cols);
-        const Fr_t* chunk_ptr =
-            tensor.gpu_data +
-            static_cast<std::size_t>(row_off) * static_cast<std::size_t>(cols);
-        std::unique_ptr<G1TensorJacobian> tail_buf;
-        G1TensorJacobian* active_buf = &scaled_buf;
-        if (cur_rows != chunk_rows) {
-            tail_buf.reset(new G1TensorJacobian(static_cast<uint>(cur_elems)));
-            active_buf = tail_buf.get();
-        }
-        unit_commit_chunk_scale_kernel<<<ipa_grid(static_cast<uint>(cur_elems)), 256>>>(
-            G_col.gpu_data, chunk_ptr, active_buf->gpu_data, cur_rows, cols);
-        check_ipa_cuda(cudaGetLastError(), "commit_rows chunk scale launch");
-        check_ipa_cuda(cudaDeviceSynchronize(), "commit_rows chunk scale sync");
+    {
+        IpaWorkspace& ws = get_ipa_workspace();
+        std::lock_guard<std::mutex> lock(ws.mu);
+        ws.bind_current_device();
 
-        G1TensorJacobian row_jac = active_buf->rowwise_sum(cur_rows, cols);
+        ws.d_commit_rows.ensure(rows, "commit_rows d_commit_rows cudaMalloc");
+        G1Jacobian_t* partial_dst = ws.d_commit_rows.get();
+        if (col_blocks > 1U) {
+            ws.d_commit_partial.ensure(total_blocks, "commit_rows d_commit_partial cudaMalloc");
+            partial_dst = ws.d_commit_partial.get();
+        }
+
+        unit_commit_rows_partial_kernel<<<static_cast<uint>(total_blocks), kCommitBlock>>>(
+            G_col.gpu_data, tensor.gpu_data, partial_dst, rows, cols, col_blocks);
+        check_ipa_cuda(cudaGetLastError(), "commit_rows partial launch");
+
+        if (col_blocks > 1U) {
+            unit_ipa_reduce_w3_windows_kernel<<<rows, kIpaReduceBlock>>>(
+                ws.d_commit_partial.get(), ws.d_commit_rows.get(), col_blocks);
+            check_ipa_cuda(cudaGetLastError(), "commit_rows reduce launch");
+        }
+
         check_ipa_cuda(
-            cudaMemcpy(host_jac.data() + row_off, row_jac.gpu_data,
-                       static_cast<std::size_t>(cur_rows) * sizeof(G1Jacobian_t),
+            cudaMemcpy(host_jac.data(), ws.d_commit_rows.get(),
+                       static_cast<std::size_t>(rows) * sizeof(G1Jacobian_t),
                        cudaMemcpyDeviceToHost),
-            "commit_rows chunk readback");
+            "commit_rows readback");
     }
 
     std::vector<verilora_unit::UnitMontJacobian> packed(rows);
@@ -399,55 +698,75 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
         throw UnitProofError("ERR_POINT_NOT_IN_SUBGROUP", "U_ipa cannot be infinity");
     }
 
-    // Step 1: Fold rows on GPU to build a^(0) of length cols, then copy to host.
+    const IpaEqFactors col_factors = build_eq_factors(p_col);
+    const IpaEqFactors row_factors = build_eq_factors(p_row);
+
     const uint half_w = cols >> 1;
     const uint num_groups =
         std::min<uint>(512U, std::max<uint>(1U, (half_w + 15U) / 16U));
-    IpaDeviceBuf<Fr_t> d_a(cols, "ipa d_a cudaMalloc");
-    IpaDeviceBuf<Fr_t> d_s(half_w, "ipa d_s cudaMalloc");
-    IpaDeviceBuf<Fr_t> d_sc_l(half_w, "ipa d_sc_l cudaMalloc");
-    IpaDeviceBuf<Fr_t> d_sc_r(half_w, "ipa d_sc_r cudaMalloc");
-    IpaDeviceBuf<G1Jacobian_t> d_grp_win(
+    const uint pipp_threads = 2U * num_groups * kIpaPippWindows;
+    const uint pipp_grid = (pipp_threads + kIpaPippBlock - 1U) / kIpaPippBlock;
+
+    IpaWorkspace& ws = get_ipa_workspace();
+    std::lock_guard<std::mutex> lock(ws.mu);
+    ws.bind_current_device();
+
+    if (rows > 1U) {
+        ws.d_w_row.ensure(rows, "ipa d_w_row cudaMalloc");
+    }
+    ws.d_a[0].ensure(cols, "ipa d_a[0] cudaMalloc");
+    ws.d_a[1].ensure(half_w, "ipa d_a[1] cudaMalloc");
+    ws.d_b[0].ensure(cols, "ipa d_b[0] cudaMalloc");
+    ws.d_b[1].ensure(half_w, "ipa d_b[1] cudaMalloc");
+    ws.d_s[0].ensure(half_w, "ipa d_s[0] cudaMalloc");
+    ws.d_s[1].ensure(half_w, "ipa d_s[1] cudaMalloc");
+    ws.d_sc_l.ensure(half_w, "ipa d_sc_l cudaMalloc");
+    ws.d_sc_r.ensure(half_w, "ipa d_sc_r cudaMalloc");
+    ws.d_grp_win.ensure(
         static_cast<std::size_t>(2U) * static_cast<std::size_t>(num_groups) *
             static_cast<std::size_t>(kIpaPippWindows),
         "ipa d_grp_win cudaMalloc");
-    IpaDeviceBuf<G1Jacobian_t> d_win_out(
-        static_cast<std::size_t>(2U) * static_cast<std::size_t>(kIpaPippWindows),
-        "ipa d_win_out cudaMalloc");
+    ws.d_round_out.ensure(1U, "ipa d_round_out cudaMalloc");
+    ws.d_claim_out.ensure(1U, "ipa d_claim_out cudaMalloc");
+    ws.d_partial_fr_l.ensure(kIpaMaxFrReduceBlocks, "ipa d_partial_fr_l cudaMalloc");
+    ws.d_partial_fr_r.ensure(kIpaMaxFrReduceBlocks, "ipa d_partial_fr_r cudaMalloc");
 
-    std::vector<Fr_t> a_fr(cols);
-    if (rows == 1) {
-        check_ipa_cuda(
-            cudaMemcpy(a_fr.data(), tensor.gpu_data,
-                       static_cast<std::size_t>(cols) * sizeof(Fr_t),
-                       cudaMemcpyDeviceToHost),
-            "a0 single-row readback");
-    } else {
-        const std::vector<UnitFr> w_row_unit = verilora_unit::unit_mle_weights(p_row);
-        std::vector<Fr_t> w_row_fr(rows);
-        for (uint r = 0; r < rows; ++r) w_row_fr[r] = unit_fr_to_fr(w_row_unit[r]);
-        FrTensor w_row_dev(rows, w_row_fr.data());
+    // Step 1: Build column weights b^(0) = eq(p_col, j) and row-folded a^(0) on GPU.
+    unit_ipa_eq_expand_kernel<<<ipa_grid(cols), 256>>>(
+        col_factors, ws.d_b[0].get(), static_cast<uint>(d));
+    check_ipa_cuda(cudaGetLastError(), "eq_expand p_col launch");
+
+    const Fr_t* a_cur_ptr = tensor.gpu_data;
+    if (rows > 1U) {
+        unit_ipa_eq_expand_kernel<<<ipa_grid(rows), 256>>>(
+            row_factors, ws.d_w_row.get(), static_cast<uint>(r_bits));
+        check_ipa_cuda(cudaGetLastError(), "eq_expand p_row launch");
         unit_ipa_fold_rows_kernel<<<ipa_grid(cols), 256>>>(
-            tensor.gpu_data, w_row_dev.gpu_data, d_a.get(), rows, cols);
+            tensor.gpu_data, ws.d_w_row.get(), ws.d_a[0].get(), rows, cols);
         check_ipa_cuda(cudaGetLastError(), "fold_rows launch");
-        check_ipa_cuda(
-            cudaMemcpy(a_fr.data(), d_a.get(),
-                       static_cast<std::size_t>(cols) * sizeof(Fr_t),
-                       cudaMemcpyDeviceToHost),
-            "a0 folded readback");
+        a_cur_ptr = ws.d_a[0].get();
     }
 
-    std::vector<UnitFr> a_cur(cols);
-    for (uint j = 0; j < cols; ++j) {
-        a_cur[j] = fr_to_unit_fr_checked(a_fr[j]);
+    // Step 2: Compute claim = <a^(0), b^(0)> on GPU and read back 32 B.
+    const uint claim_blocks = std::min<uint>(
+        kIpaMaxFrReduceBlocks, (cols + kIpaFrReduceBlock - 1U) / kIpaFrReduceBlock);
+    if (claim_blocks == 1U) {
+        unit_ipa_claim_dot_kernel<<<1U, kIpaFrReduceBlock>>>(
+            a_cur_ptr, ws.d_b[0].get(), ws.d_claim_out.get(), cols);
+        check_ipa_cuda(cudaGetLastError(), "claim_dot single launch");
+    } else {
+        unit_ipa_claim_dot_kernel<<<claim_blocks, kIpaFrReduceBlock>>>(
+            a_cur_ptr, ws.d_b[0].get(), ws.d_partial_fr_l.get(), cols);
+        check_ipa_cuda(cudaGetLastError(), "claim_dot partial launch");
+        unit_ipa_fr_reduce_final_kernel<<<1U, kIpaFrFinalBlock>>>(
+            ws.d_partial_fr_l.get(), ws.d_claim_out.get(), claim_blocks);
+        check_ipa_cuda(cudaGetLastError(), "claim_dot final launch");
     }
-
-    // Step 2: Build column weights b^(0) = eq(p_col, j) and compute claim = <a^(0), b^(0)>.
-    std::vector<UnitFr> b_cur = verilora_unit::unit_mle_weights(p_col);
-    UnitFr claim = verilora_unit::fr_zero();
-    for (uint j = 0; j < cols; ++j) {
-        claim = verilora_unit::fr_add(claim, verilora_unit::fr_mul(a_cur[j], b_cur[j]));
-    }
+    Fr_t claim_fr{};
+    check_ipa_cuda(
+        cudaMemcpy(&claim_fr, ws.d_claim_out.get(), sizeof(Fr_t), cudaMemcpyDeviceToHost),
+        "claim D2H");
+    const UnitFr claim = fr_to_unit_fr_checked(claim_fr);
 
     // Step 3: Exact VLUNIT v1.0 Section 7.3 transcript absorption & w challenge.
     fs.absorb(prefix + ".target", target_bytes, target_len);
@@ -460,73 +779,68 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
     }
     const UnitG1Affine u_prime = verilora_unit::g1_mul(U_ipa, w);
 
-    // Step 4: Unfolded Bulletproofs IPA rounds using on-chip window-3 GPU
-    // Pippenger against the fixed generator basis G_col[0..cols-1].
+    // Step 4: GPU-resident unfolded Bulletproofs IPA rounds using on-chip
+    // window-3 GPU Pippenger + single-transfer CPU checked window combination
+    // (avoids 1-thread serial GPU Horner latency while keeping all vectors on GPU).
     UnitIpaProof proof{};
     proof.claim = claim;
     proof.L.resize(d);
     proof.R.resize(d);
 
-    std::vector<UnitFr> s_cur(1, verilora_unit::fr_one());
-    std::vector<Fr_t> s_fr(half_w);
-    std::vector<G1Jacobian_t> host_wins(2U * kIpaPippWindows);
+    int cur_ab = 0;
+    int cur_s = 0;
+    IpaRoundGpuOut round_host{};
     std::vector<verilora_unit::UnitMontJacobian> win_l(kIpaPippWindows);
     std::vector<verilora_unit::UnitMontJacobian> win_r(kIpaPippWindows);
-
-    const uint pipp_threads = 2U * num_groups * kIpaPippWindows;
-    const uint pipp_grid = (pipp_threads + kIpaPippBlock - 1U) / kIpaPippBlock;
 
     for (std::size_t k = 0; k < d; ++k) {
         const uint nh_shift = static_cast<uint>(d - 1U - k);
         const uint nh = 1U << nh_shift;
         const uint m_len = 1U << static_cast<uint>(k);
-        const uint cur_len = nh << 1;
-
-        for (uint j = 0; j < cur_len; ++j) a_fr[j] = unit_fr_to_fr(a_cur[j]);
-        for (uint m = 0; m < m_len; ++m) s_fr[m] = unit_fr_to_fr(s_cur[m]);
-
-        check_ipa_cuda(
-            cudaMemcpy(d_a.get(), a_fr.data(),
-                       static_cast<std::size_t>(cur_len) * sizeof(Fr_t),
-                       cudaMemcpyHostToDevice),
-            "ipa round a H2D");
-        check_ipa_cuda(
-            cudaMemcpy(d_s.get(), s_fr.data(),
-                       static_cast<std::size_t>(m_len) * sizeof(Fr_t),
-                       cudaMemcpyHostToDevice),
-            "ipa round s H2D");
+        const Fr_t* b_cur_ptr = ws.d_b[cur_ab].get();
+        const Fr_t* s_cur_ptr = (k == 0U) ? nullptr : ws.d_s[cur_s].get();
 
         unit_ipa_expand_scalars_kernel<<<ipa_grid(half_w), 256>>>(
-            d_a.get(), d_s.get(), d_sc_l.get(), d_sc_r.get(), half_w, nh_shift);
+            a_cur_ptr, s_cur_ptr, ws.d_sc_l.get(), ws.d_sc_r.get(), half_w, nh_shift);
         check_ipa_cuda(cudaGetLastError(), "expand_scalars launch");
 
         unit_ipa_pippenger_w3_smem_lr_kernel<<<pipp_grid, kIpaPippBlock>>>(
-            G_col.gpu_data, d_sc_l.get(), d_sc_r.get(), d_grp_win.get(),
+            G_col.gpu_data, ws.d_sc_l.get(), ws.d_sc_r.get(), ws.d_grp_win.get(),
             half_w, nh_shift, num_groups);
         check_ipa_cuda(cudaGetLastError(), "pippenger_w3_smem_lr launch");
 
         unit_ipa_reduce_w3_windows_kernel<<<2U * kIpaPippWindows, kIpaReduceBlock>>>(
-            d_grp_win.get(), d_win_out.get(), num_groups);
+            ws.d_grp_win.get(), ws.d_round_out.get()->win_out, num_groups);
         check_ipa_cuda(cudaGetLastError(), "reduce_w3_windows launch");
 
-        // Overlap scalar inner products cL, cR on CPU while GPU runs the MSM.
-        UnitFr cL = verilora_unit::fr_zero();
-        UnitFr cR = verilora_unit::fr_zero();
-        for (uint i = 0; i < nh; ++i) {
-            cL = verilora_unit::fr_add(cL, verilora_unit::fr_mul(a_cur[i], b_cur[nh + i]));
-            cR = verilora_unit::fr_add(cR, verilora_unit::fr_mul(a_cur[nh + i], b_cur[i]));
+        const uint lr_blocks = std::min<uint>(
+            kIpaMaxFrReduceBlocks, (nh + kIpaFrReduceBlock - 1U) / kIpaFrReduceBlock);
+        if (lr_blocks == 1U) {
+            unit_ipa_lr_dots_kernel<<<1U, kIpaFrReduceBlock>>>(
+                a_cur_ptr, b_cur_ptr,
+                &ws.d_round_out.get()->c_lr[0],
+                &ws.d_round_out.get()->c_lr[1],
+                nh);
+            check_ipa_cuda(cudaGetLastError(), "lr_dots single launch");
+        } else {
+            unit_ipa_lr_dots_kernel<<<lr_blocks, kIpaFrReduceBlock>>>(
+                a_cur_ptr, b_cur_ptr,
+                ws.d_partial_fr_l.get(), ws.d_partial_fr_r.get(), nh);
+            check_ipa_cuda(cudaGetLastError(), "lr_dots partial launch");
+            unit_ipa_fr2_reduce_final_kernel<<<1U, kIpaFrFinalBlock>>>(
+                ws.d_partial_fr_l.get(), ws.d_partial_fr_r.get(),
+                ws.d_round_out.get()->c_lr, lr_blocks);
+            check_ipa_cuda(cudaGetLastError(), "lr_dots final launch");
         }
 
         check_ipa_cuda(
-            cudaMemcpy(host_wins.data(), d_win_out.get(),
-                       static_cast<std::size_t>(2U * kIpaPippWindows) *
-                           sizeof(G1Jacobian_t),
+            cudaMemcpy(&round_host, ws.d_round_out.get(), sizeof(IpaRoundGpuOut),
                        cudaMemcpyDeviceToHost),
-            "ipa round windows D2H");
+            "ipa round output D2H");
 
-        for (uint win = 0; win < kIpaPippWindows; ++win) {
-            const G1Jacobian_t& wl = host_wins[win];
-            const G1Jacobian_t& wr = host_wins[kIpaPippWindows + win];
+        for (uint win = 0U; win < kIpaPippWindows; ++win) {
+            const G1Jacobian_t& wl = round_host.win_out[win];
+            const G1Jacobian_t& wr = round_host.win_out[kIpaPippWindows + win];
             for (std::size_t limb = 0; limb < 12; ++limb) {
                 win_l[win].x[limb] = wl.x.val[limb];
                 win_l[win].y[limb] = wl.y.val[limb];
@@ -542,6 +856,8 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
         const UnitG1Affine gR_sum =
             verilora_unit::g1_combine_mont_jacobian_windows_checked(
                 win_r.data(), kIpaPippWindows, kIpaPippWinBits);
+        const UnitFr cL = fr_to_unit_fr_checked(round_host.c_lr[0]);
+        const UnitFr cR = fr_to_unit_fr_checked(round_host.c_lr[1]);
 
         proof.L[k] = verilora_unit::g1_add(gL_sum, verilora_unit::g1_mul(u_prime, cL));
         proof.R[k] = verilora_unit::g1_add(gR_sum, verilora_unit::g1_mul(u_prime, cR));
@@ -555,32 +871,28 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
         }
         const UnitFr xinv = verilora_unit::fr_inv(xk);
 
-        std::vector<UnitFr> a_next(nh);
-        std::vector<UnitFr> b_next(nh);
-        for (uint i = 0; i < nh; ++i) {
-            a_next[i] = verilora_unit::fr_add(
-                verilora_unit::fr_mul(xk, a_cur[i]),
-                verilora_unit::fr_mul(xinv, a_cur[nh + i]));
-            b_next[i] = verilora_unit::fr_add(
-                verilora_unit::fr_mul(xinv, b_cur[i]),
-                verilora_unit::fr_mul(xk, b_cur[nh + i]));
-        }
-        a_cur = std::move(a_next);
-        b_cur = std::move(b_next);
+        const bool update_s = (k + 1U < d);
+        const uint fold_n = update_s ? std::max(nh, m_len) : nh;
+        const int next_ab = cur_ab ^ 1;
+        const int next_s = (k == 0U) ? 0 : (cur_s ^ 1);
+        unit_ipa_fold_round_kernel<<<ipa_grid(fold_n), 256>>>(
+            a_cur_ptr, b_cur_ptr, s_cur_ptr,
+            ws.d_a[next_ab].get(), ws.d_b[next_ab].get(),
+            update_s ? ws.d_s[next_s].get() : nullptr,
+            nh, m_len, update_s,
+            unit_fr_to_fr(xk), unit_fr_to_fr(xinv));
+        check_ipa_cuda(cudaGetLastError(), "fold_round launch");
 
-        if (k + 1U < d) {
-            std::vector<UnitFr> s_next(static_cast<std::size_t>(m_len) * 2U);
-            for (uint m = 0; m < m_len; ++m) {
-                s_next[static_cast<std::size_t>(2U * m)] =
-                    verilora_unit::fr_mul(s_cur[m], xinv);
-                s_next[static_cast<std::size_t>(2U * m + 1U)] =
-                    verilora_unit::fr_mul(s_cur[m], xk);
-            }
-            s_cur = std::move(s_next);
-        }
+        cur_ab = next_ab;
+        a_cur_ptr = ws.d_a[cur_ab].get();
+        if (update_s) cur_s = next_s;
     }
 
-    proof.a_final = a_cur[0];
+    Fr_t a_final_fr{};
+    check_ipa_cuda(
+        cudaMemcpy(&a_final_fr, a_cur_ptr, sizeof(Fr_t), cudaMemcpyDeviceToHost),
+        "ipa a_final D2H");
+    proof.a_final = fr_to_unit_fr_checked(a_final_fr);
     fs.absorb_fr(prefix + ".ipa.a", proof.a_final);
     return proof;
 }

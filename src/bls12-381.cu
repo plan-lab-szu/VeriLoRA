@@ -965,17 +965,25 @@ DEVICE blstrs__fp__Fp blstrs__fp__Fp_mul_default(blstrs__fp__Fp a, blstrs__fp__F
   return result;
 }
 
-// Use portable CIOS Montgomery multiplication (`blstrs__fp__Fp_mul_default`)
-// instead of `blstrs__fp__Fp_mul_nvidia`. On sm_120 / CUDA 13, the NVIDIA
-// inline-PTX path produced deterministic out-of-bounds/misaligned `__local__`
-// reads inside `blstrs__g1__G1Affine_double` under `compute-sanitizer
-// --tool memcheck`. The split inline-PTX carry-chain helpers in
-// `blstrs__fp__Fp_mul_nvidia` / `blstrs__fp__Fp_reduce` are the suspected
-// compiler interaction, though the exact PTXAS lowering fault was not isolated.
-// Both paths compute the same Montgomery product `(a * b * R^{-1}) mod p`
+// Keep `blstrs__fp__Fp_mul` out-of-line (`__noinline__`) so `G1Affine_add`,
+// `G1Affine_add_mixed`, and `G1Affine_double` do not inline 16 copies of the
+// 384-bit Montgomery multiplier (which previously inflated `G1Affine_add` to
+// ~31k SASS instructions / ~497 KB and thrashed SM instruction caches on sm_80).
+// On sm_120+ (`__CUDA_ARCH__ >= 1000`), continue using portable CIOS
+// (`blstrs__fp__Fp_mul_default`) because the NVIDIA inline-PTX carry-chain
+// path hit a CUDA 13 sm_120 PTXAS lowering fault under memcheck; on pre-sm_100
+// targets (e.g. sm_80), use `blstrs__fp__Fp_mul_nvidia` (512 SASS insns).
+// Both paths compute the exact same Montgomery product `(a * b * R^{-1}) mod p`
 // without changing any field or curve constants.
+#ifdef BLS12_381_CUH_CUDA
+__noinline__
+#endif
 DEVICE blstrs__fp__Fp blstrs__fp__Fp_mul(blstrs__fp__Fp a, blstrs__fp__Fp b) {
+#if defined(BLS12_381_CUH_CUDA) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1000)
+  return blstrs__fp__Fp_mul_nvidia(a, b);
+#else
   return blstrs__fp__Fp_mul_default(a, b);
+#endif
 }
 
 // Squaring is a special case of multiplication which can be done ~1.5x faster.

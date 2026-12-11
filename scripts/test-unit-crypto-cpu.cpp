@@ -956,6 +956,50 @@ void test_ipa_layouts_and_exhaustive_tamper() {
         badC[0] = order3;
         require_reject_code([&]() { run_verify(badC, p_col, p_row, proof); },
                             "ERR_POINT_NOT_IN_SUBGROUP", "order-3 in C_rows[0]");
+
+        // Default UnitIpaBatchVerifier::enqueue (proof_points_prevalidated=false)
+        // MUST reject order-3 points in L[0] and R[0] eagerly on enqueue().
+        UnitIpaBatchVerifier bv;
+        UnitTranscript tv_b = padded_base_fs;
+        require_reject_code(
+            [&]() {
+                bv.enqueue(tv_b, "ipa",
+                           reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size(),
+                           false, 0, C_4x16, p_col, p_row, bad);
+            },
+            "ERR_POINT_NOT_IN_SUBGROUP", "batch enqueue default rejects order-3 L[0]");
+        UnitIpaProof badR = proof;
+        badR.R[0] = order3;
+        UnitTranscript tv_r = padded_base_fs;
+        require_reject_code(
+            [&]() {
+                bv.enqueue(tv_r, "ipa",
+                           reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size(),
+                           false, 0, C_4x16, p_col, p_row, badR);
+            },
+            "ERR_POINT_NOT_IN_SUBGROUP", "batch enqueue default rejects order-3 R[0]");
+    }
+
+    // Verify optimized unit_mle_weights matches naive product across d = 0, 1, 2, 5, 8.
+    {
+        UnitTranscript mle_fs;
+        for (std::size_t d : {0UL, 1UL, 2UL, 5UL, 8UL}) {
+            const std::vector<UnitFr> pt =
+                (d == 0) ? std::vector<UnitFr>{} : mle_fs.challenge("mle.pt." + std::to_string(d), d);
+            const std::vector<UnitFr> fast_w = unit_mle_weights(pt);
+            const std::size_t n = static_cast<std::size_t>(1) << d;
+            require_true(fast_w.size() == n, "unit_mle_weights size mismatch");
+            const UnitFr one = fr_one();
+            for (std::size_t idx = 0; idx < n; ++idx) {
+                UnitFr naive = one;
+                for (std::size_t b = 0; b < d; ++b) {
+                    const UnitFr f = ((idx >> b) & 1U) ? pt[b] : fr_sub(one, pt[b]);
+                    naive = fr_mul(naive, f);
+                }
+                require_true(fast_w[idx] == naive,
+                             "unit_mle_weights mismatch at d=" + std::to_string(d));
+            }
+        }
     }
     // Wire truncation / trailing bytes / off-curve bit flip
     require_reject_code(
