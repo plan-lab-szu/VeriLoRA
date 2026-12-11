@@ -3697,6 +3697,20 @@ void write_i64_dump_file(const std::string& path, const std::vector<Fr_t>& frs) 
 void write_timing_json(const std::string& path,
                        const UnitS2RunConfig& run_cfg,
                        const UnitS2RunResult& res) {
+    // Belt-and-suspenders inode check: never truncate completed statement/proof files.
+    auto same_existing_file = [](const std::string& a, const std::string& b) -> bool {
+        if (a.empty() || b.empty()) return false;
+        struct stat sa{};
+        struct stat sb{};
+        return ::stat(a.c_str(), &sa) == 0 && ::stat(b.c_str(), &sb) == 0 &&
+               sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+    };
+    if (same_existing_file(path, run_cfg.statement_path) ||
+        same_existing_file(path, run_cfg.proof_path)) {
+        throw UnitProofError(
+            "ERR_IO",
+            "refusing to overwrite statement or proof with --timing-json: " + path);
+    }
     std::ofstream ofs(path, std::ios::trunc);
     if (!ofs) throw UnitProofError("ERR_IO", "failed writing timing JSON: " + path);
     ofs << std::fixed << std::setprecision(6);

@@ -660,19 +660,29 @@ def run_case(prover: str, verifier: str, name: str, cfg: dict, token_ids: List[i
             print(f"S2_SYNTH_MODE_ACCEPT case={name}", flush=True)
 
         if run_tamper:
-            # Verify CLI output-path aliasing rejections (zero GPU work; fails before init).
-            for alias_name, extra in [
-                ("timing_aliases_stmt", ["--timing-json", str(stmt1)]),
-                ("timing_aliases_proof", ["--timing-json", str(proof1)]),
-                ("oracle_collides_timing", ["--dump-oracle-dir", str(tmp / "oc"),
-                                            "--timing-json", str(tmp / "oc" / "oracle_meta.json")]),
+            # Verify CLI output-path aliasing rejections (zero GPU work; fails before init),
+            # including non-existent multi-level parent directory spellings (`./` and `..`).
+            ne_dir = tmp / "not_yet_created" / "oracle"
+            for alias_name, stmt_arg, proof_arg, extra in [
+                ("timing_aliases_stmt", str(stmt1), str(proof1), ["--timing-json", str(stmt1)]),
+                ("timing_aliases_proof", str(stmt1), str(proof1), ["--timing-json", str(proof1)]),
+                ("nonexistent_dot_alias",
+                 str(stmt1), str(ne_dir / "proof.vluprf"),
+                 ["--timing-json", f"{tmp}/not_yet_created/./oracle/proof.vluprf"]),
+                ("nonexistent_dotdot_alias",
+                 str(ne_dir / "stmt.vlustm"), str(proof1),
+                 ["--timing-json", f"{tmp}/not_yet_created/sub/../oracle/stmt.vlustm"]),
+                ("oracle_collides_timing",
+                 str(stmt1), str(proof1),
+                 ["--dump-oracle-dir", str(tmp / "oc"),
+                  "--timing-json", f"{tmp}/./oc/oracle_meta.json"]),
             ]:
                 bad_cmd = [
                     prover, "--v11",
                     "--num-layers", str(cfg["L"]), "--batch-size", str(cfg["B"]), "--seq-len", str(cfg["S"]),
                     "--hidden-dim", str(cfg["D"]), "--ffn-dim", str(cfg["FF"]), "--num-heads", str(cfg["H"]),
                     "--head-dim", str(cfg["HD"]), "--lora-rank", str(cfg["R"]), "--vocab-size", str(cfg["V"]),
-                    "--statement", str(stmt1), "--proof", str(proof1),
+                    "--statement", stmt_arg, "--proof", proof_arg,
                 ] + extra
                 run_cmd(bad_cmd, expect_rc=2, label=f"cli_alias:{alias_name}")
             n_cases = run_tamper_suite(verifier, stmt1.read_bytes(), proof1.read_bytes(), tmp)

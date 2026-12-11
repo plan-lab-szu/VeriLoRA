@@ -54,6 +54,35 @@ bool parse_u32_strict(const std::string& s, std::uint32_t& out) {
     return true;
 }
 
+std::string lexically_normalize_abs(const std::string& abs_path) {
+    std::vector<std::string> parts;
+    std::size_t i = 0U;
+    const std::size_t n = abs_path.size();
+    while (i < n) {
+        while (i < n && abs_path[i] == '/') ++i;
+        std::size_t j = i;
+        while (j < n && abs_path[j] != '/') ++j;
+        if (j > i) {
+            const std::string comp = abs_path.substr(i, j - i);
+            if (comp == ".") {
+                // skip
+            } else if (comp == "..") {
+                if (!parts.empty()) parts.pop_back();
+            } else {
+                parts.push_back(comp);
+            }
+        }
+        i = j;
+    }
+    if (parts.empty()) return "/";
+    std::string out;
+    for (const std::string& comp : parts) {
+        out.push_back('/');
+        out += comp;
+    }
+    return out;
+}
+
 std::string canonicalize_output_path(const std::string& path, int depth = 0) {
     if (path.empty() || depth > 16) return path;
     char resolved[PATH_MAX];
@@ -79,24 +108,38 @@ std::string canonicalize_output_path(const std::string& path, int depth = 0) {
         }
     }
 
-    // Strip redundant trailing slashes (unless root "/").
-    std::string trimmed = path;
-    while (trimmed.size() > 1U && trimmed.back() == '/') {
-        trimmed.pop_back();
+    // Make relative paths absolute against cwd, then lexically normalize `.`,
+    // `..`, and duplicate `/` before walking up to the deepest existing ancestor
+    // so non-existent multi-level parent paths (e.g. work/oracle/p vs work/./oracle/p)
+    // always canonicalize identically.
+    std::string abs_path = path;
+    if (abs_path[0] != '/') {
+        char cwd_buf[PATH_MAX];
+        if (::getcwd(cwd_buf, sizeof(cwd_buf)) != nullptr) {
+            abs_path = std::string(cwd_buf) + "/" + abs_path;
+        }
     }
-    const std::size_t slash = trimmed.find_last_of('/');
-    const std::string parent =
-        (slash == std::string::npos) ? "." : (slash == 0U ? "/" : trimmed.substr(0U, slash));
-    const std::string base =
-        (slash == std::string::npos) ? trimmed : trimmed.substr(slash + 1U);
+    const std::string norm = lexically_normalize_abs(abs_path);
 
-    if (::realpath(parent.c_str(), resolved) != nullptr) {
-        std::string canon_parent(resolved);
-        if (base.empty() || base == ".") return canon_parent;
-        if (canon_parent == "/") return "/" + base;
-        return canon_parent + "/" + base;
+    // Walk up ancestors until realpath() succeeds on the deepest existing prefix.
+    std::vector<std::string> suffix;
+    std::string prefix = norm;
+    for (;;) {
+        if (::realpath(prefix.c_str(), resolved) != nullptr) {
+            std::string out(resolved);
+            for (std::size_t k = suffix.size(); k > 0U; --k) {
+                if (out != "/") out.push_back('/');
+                out += suffix[k - 1U];
+            }
+            return lexically_normalize_abs(out);
+        }
+        if (prefix == "/" || prefix.empty()) break;
+        const std::size_t slash = prefix.find_last_of('/');
+        if (slash == std::string::npos) break;
+        suffix.push_back(prefix.substr(slash + 1U));
+        prefix = (slash == 0U) ? "/" : prefix.substr(0U, slash);
     }
-    return trimmed;
+    return norm;
 }
 
 bool paths_refer_to_same_target(const std::string& a, const std::string& b) {
