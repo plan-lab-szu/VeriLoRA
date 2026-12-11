@@ -582,9 +582,10 @@ class PersistentCpuPool {
             s.cv.notify_one();
         }
 
-        // Calling thread executes stride lane 0.
+        // Calling thread executes contiguous lane 0 range [0, num_tasks / active).
         try {
-            for (std::size_t i = 0; i < num_tasks; i += active) {
+            const std::size_t end0 = num_tasks / active;
+            for (std::size_t i = 0; i < end0; ++i) {
                 fn(i);
             }
         } catch (...) {
@@ -635,17 +636,18 @@ class PersistentCpuPool {
         const std::size_t desired_total =
             (hw <= 1U) ? 1U : std::min<std::size_t>(hw, 24U);
         const std::size_t desired_helpers = desired_total - 1U;
-        slots_.reserve(desired_helpers);
-        for (std::size_t w = 0; w < desired_helpers; ++w) {
-            const std::size_t lane = w + 1U;
-            std::unique_ptr<WorkerSlot> slot(new WorkerSlot());
-            WorkerSlot* raw = slot.get();
-            try {
+        try {
+            slots_.reserve(desired_helpers);
+            for (std::size_t w = 0; w < desired_helpers; ++w) {
+                const std::size_t lane = w + 1U;
+                std::unique_ptr<WorkerSlot> slot(new WorkerSlot());
+                WorkerSlot* raw = slot.get();
                 raw->th = std::thread([this, raw, lane]() { worker_loop(raw, lane); });
                 slots_.push_back(std::move(slot));
-            } catch (const std::system_error&) {
-                break;
             }
+        } catch (...) {
+            // Keep any already-started helpers, or degrade cleanly to
+            // single-threaded execution if allocation or thread creation fails.
         }
     }
 
@@ -661,8 +663,10 @@ class PersistentCpuPool {
             const std::size_t n = task_count_;
             const std::size_t active = active_threads_;
             std::vector<std::exception_ptr>* errs = errs_;
+            const std::size_t begin = (n * lane) / active;
+            const std::size_t end = (n * (lane + 1U)) / active;
             try {
-                for (std::size_t i = lane; i < n; i += active) {
+                for (std::size_t i = begin; i < end; ++i) {
                     (*fn)(i);
                 }
             } catch (...) {
@@ -1162,6 +1166,9 @@ void convert_mont_jacobian_chunk_checked(const UnitMontJacobian* points,
     fin_z.reserve(len);
     prefix.reserve(len);
     U384 prod = kFpR;
+    bool has_scan_err = false;
+    const char* scan_err_code = nullptr;
+    const char* scan_err_msg = nullptr;
     for (std::size_t i = begin; i < end; ++i) {
         UnitFp xm{}, ym{}, zm{};
         for (std::size_t l = 0; l < 12; ++l) {
@@ -1170,8 +1177,10 @@ void convert_mont_jacobian_chunk_checked(const UnitMontJacobian* points,
             zm.limbs[l] = points[i].z[l];
         }
         if (!fp_is_canonical(xm) || !fp_is_canonical(ym) || !fp_is_canonical(zm)) {
-            throw UnitProofError("ERR_NONCANONICAL_FP",
-                                 "non-canonical base field element");
+            has_scan_err = true;
+            scan_err_code = "ERR_NONCANONICAL_FP";
+            scan_err_msg = "non-canonical base field element";
+            break;
         }
         const U384 xu = fp_to_u384(xm);
         const U384 yu = fp_to_u384(ym);
@@ -1180,8 +1189,10 @@ void convert_mont_jacobian_chunk_checked(const UnitMontJacobian* points,
             if (limbs_is_zero(xu) && yu == kFpR) {
                 out[i] = g1_infinity();
             } else {
-                throw UnitProofError("ERR_POINT_NOT_ON_CURVE",
-                                     "non-canonical Jacobian infinity representation");
+                has_scan_err = true;
+                scan_err_code = "ERR_POINT_NOT_ON_CURVE";
+                scan_err_msg = "non-canonical Jacobian infinity representation";
+                break;
             }
         } else {
             fin_idx.push_back(i);
@@ -1193,30 +1204,40 @@ void convert_mont_jacobian_chunk_checked(const UnitMontJacobian* points,
         }
     }
     const std::size_t n_fin = fin_idx.size();
-    if (n_fin == 0U) return;
-    U384 inv_acc = fp_mont_inv(prod);
-    for (std::size_t k = n_fin; k > 0U; --k) {
-        const std::size_t j = k - 1U;
-        const U384 z_inv = (j > 0U) ? fp_mont_mul(prefix[j - 1U], inv_acc) : inv_acc;
-        inv_acc = fp_mont_mul(inv_acc, fin_z[j]);
-        const U384 z_inv2 = fp_mont_sqr(z_inv);
-        const U384 z_inv3 = fp_mont_mul(z_inv2, z_inv);
-        const U384 ax_m = fp_mont_mul(fin_x[j], z_inv2);
-        const U384 ay_m = fp_mont_mul(fin_y[j], z_inv3);
-        const U384 lhs = fp_mont_sqr(ay_m);
-        const U384 rhs = fp_mont_add(fp_mont_mul(fp_mont_sqr(ax_m), ax_m), kFpFourMont);
-        if (lhs != rhs) {
-            throw UnitProofError("ERR_POINT_NOT_ON_CURVE",
-                                 "G1 point does not satisfy y^2 = x^3 + 4");
+    if (n_fin > 0U) {
+        U384 inv_acc = fp_mont_inv(prod);
+        for (std::size_t k = n_fin; k > 0U; --k) {
+            const std::size_t j = k - 1U;
+            const U384 z_inv = (j > 0U) ? fp_mont_mul(prefix[j - 1U], inv_acc) : inv_acc;
+            inv_acc = fp_mont_mul(inv_acc, fin_z[j]);
+            prefix[j] = z_inv;
         }
-        if (!g1_mont_is_in_subgroup_on_curve(ax_m, ay_m)) {
-            throw UnitProofError("ERR_POINT_NOT_IN_SUBGROUP",
-                                 "G1 point failed prime-order subgroup check");
+        // Validate finite points strictly in ascending index order so the first
+        // failing error code matches sequential checking regardless of chunking.
+        for (std::size_t j = 0U; j < n_fin; ++j) {
+            const U384 z_inv = prefix[j];
+            const U384 z_inv2 = fp_mont_sqr(z_inv);
+            const U384 z_inv3 = fp_mont_mul(z_inv2, z_inv);
+            const U384 ax_m = fp_mont_mul(fin_x[j], z_inv2);
+            const U384 ay_m = fp_mont_mul(fin_y[j], z_inv3);
+            const U384 lhs = fp_mont_sqr(ay_m);
+            const U384 rhs = fp_mont_add(fp_mont_mul(fp_mont_sqr(ax_m), ax_m), kFpFourMont);
+            if (lhs != rhs) {
+                throw UnitProofError("ERR_POINT_NOT_ON_CURVE",
+                                     "G1 point does not satisfy y^2 = x^3 + 4");
+            }
+            if (!g1_mont_is_in_subgroup_on_curve(ax_m, ay_m)) {
+                throw UnitProofError("ERR_POINT_NOT_IN_SUBGROUP",
+                                     "G1 point failed prime-order subgroup check");
+            }
+            out[fin_idx[j]] = UnitG1Affine{
+                u384_to_fp(fp_from_mont(ax_m)),
+                u384_to_fp(fp_from_mont(ay_m)),
+                false};
         }
-        out[fin_idx[j]] = UnitG1Affine{
-            u384_to_fp(fp_from_mont(ax_m)),
-            u384_to_fp(fp_from_mont(ay_m)),
-            false};
+    }
+    if (has_scan_err) {
+        throw UnitProofError(scan_err_code, scan_err_msg);
     }
 }
 

@@ -7,6 +7,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -100,8 +101,11 @@ struct IpaClaimGpuOut {
     int noncanonical;
 };
 
+static_assert(std::is_trivially_copyable<IpaRoundGpuOut>::value &&
+                  std::is_trivially_copyable<IpaClaimGpuOut>::value,
+              "GPU IPA readback structs must be trivially copyable");
+
 struct IpaWorkspace {
-    ~IpaWorkspace() noexcept { release_pinned_noexcept(); }
     std::mutex mu;
     int device = -1;
 
@@ -120,37 +124,6 @@ struct IpaWorkspace {
 
     ReusableDeviceBuf<G1Jacobian_t> d_commit_partial;
     ReusableDeviceBuf<G1Jacobian_t> d_commit_rows;
-
-    IpaRoundGpuOut* h_round_pinned = nullptr;
-    IpaClaimGpuOut* h_claim_pinned = nullptr;
-
-    void ensure_pinned_host() noexcept {
-        if (!h_round_pinned) {
-            if (cudaHostAlloc(reinterpret_cast<void**>(&h_round_pinned),
-                              sizeof(IpaRoundGpuOut), cudaHostAllocDefault) != cudaSuccess) {
-                (void)cudaGetLastError();
-                h_round_pinned = nullptr;
-            }
-        }
-        if (!h_claim_pinned) {
-            if (cudaHostAlloc(reinterpret_cast<void**>(&h_claim_pinned),
-                              sizeof(IpaClaimGpuOut), cudaHostAllocDefault) != cudaSuccess) {
-                (void)cudaGetLastError();
-                h_claim_pinned = nullptr;
-            }
-        }
-    }
-
-    void release_pinned_noexcept() noexcept {
-        if (h_round_pinned) {
-            (void)cudaFreeHost(h_round_pinned);
-            h_round_pinned = nullptr;
-        }
-        if (h_claim_pinned) {
-            (void)cudaFreeHost(h_claim_pinned);
-            h_claim_pinned = nullptr;
-        }
-    }
 
     void bind_current_device() {
         int cur = 0;
@@ -192,7 +165,6 @@ struct IpaWorkspace {
         d_partial_fr_r.release_noexcept();
         d_commit_partial.release_noexcept();
         d_commit_rows.release_noexcept();
-        release_pinned_noexcept();
     }
 
     void detach_all_noexcept() noexcept {
@@ -213,8 +185,6 @@ struct IpaWorkspace {
         d_partial_fr_r.detach_noexcept();
         d_commit_partial.detach_noexcept();
         d_commit_rows.detach_noexcept();
-        h_round_pinned = nullptr;
-        h_claim_pinned = nullptr;
     }
 };
 
@@ -446,6 +416,13 @@ __device__ inline Fp_t dev_fp_neg_canonical(const Fp_t& y) {
     return out;
 }
 
+__device__ inline G1Jacobian_t dev_g1_neg_canonical(const G1Jacobian_t& a) {
+    if (blstrs__fp__Fp_eq(a.z, blstrs__fp__Fp_ZERO)) {
+        return blstrs__g1__G1Affine_ZERO;
+    }
+    return G1Jacobian_t{a.x, dev_fp_neg_canonical(a.y), a.z};
+}
+
 // Signed 4-bit non-propagating Booth Pippenger kernel (64 windows x 8 buckets).
 // For canonical 0 <= s < r < 2^255: carry_in(w) = bit(4*w - 1), digit in [-8, +8].
 // When num_groups == 1, writes directly into `out_buf` (which is d_round_out->win_out)
@@ -490,6 +467,7 @@ __global__ void unit_ipa_pippenger_w4_smem_lr_kernel(const G1Jacobian_t* g_col,
     const uint nh = 1U << nh_shift;
     const uint nh_mask = nh - 1U;
     const Fp_t fp_one = blstrs__fp__Fp_ONE;
+    const Fp_t fp_zero = blstrs__fp__Fp_ZERO;
 
     for (uint idx = start; idx < end; ++idx) {
         const Fr_t sv = sc[idx];
@@ -503,13 +481,13 @@ __global__ void unit_ipa_pippenger_w4_smem_lr_kernel(const G1Jacobian_t* g_col,
         const uint i = idx & nh_mask;
         const uint g_idx = (((m << 1) | (is_r ^ 1U)) << nh_shift) | i;
         const G1Jacobian_t g = g_col[g_idx];
+        if (blstrs__fp__Fp_eq(g.z, fp_zero)) continue;
         const uint bi = static_cast<uint>((digit > 0) ? (digit - 1) : (-digit - 1));
         if (blstrs__fp__Fp_eq(g.z, fp_one)) {
             const G1Affine_t ga{g.x, (digit > 0) ? g.y : dev_fp_neg_canonical(g.y)};
             smem_bkt[tid][bi] = blstrs__g1__G1Affine_add_mixed(smem_bkt[tid][bi], ga);
         } else {
-            const G1Jacobian_t gp =
-                (digit > 0) ? g : G1Jacobian_t{g.x, dev_fp_neg_canonical(g.y), g.z};
+            const G1Jacobian_t gp = (digit > 0) ? g : dev_g1_neg_canonical(g);
             smem_bkt[tid][bi] = blstrs__g1__G1Affine_add(smem_bkt[tid][bi], gp);
         }
     }
@@ -627,45 +605,12 @@ __device__ inline bool dev_fr_neg_canonical(const Fr_t& s, Fr_t& neg_out) {
     return borrow == 0 && dev_fr_msb(neg_out) >= 0;
 }
 
-__device__ inline G1Jacobian_t dev_g1_neg_canonical(const G1Jacobian_t& a) {
-    if (blstrs__fp__Fp_eq(a.z, blstrs__fp__Fp_ZERO)) {
-        return blstrs__g1__G1Affine_ZERO;
-    }
-    const uint kP[12] = {
-        0xffffaaabU, 0xb9feffffU, 0xb153ffffU, 0x1eabfffeU,
-        0xf6b0f624U, 0x6730d2a0U, 0xf38512bfU, 0x64774b84U,
-        0x434bacd7U, 0x4b1ba7b6U, 0x397fe69aU, 0x1a0111eaU
-    };
-    bool y_zero = true;
-    for (int i = 0; i < 12; ++i) {
-        if (a.y.val[i] != 0U) {
-            y_zero = false;
-            break;
-        }
-    }
-    if (y_zero) return a;
-    G1Jacobian_t out = a;
-    std::int64_t borrow = 0;
-    for (int i = 0; i < 12; ++i) {
-        const std::int64_t diff =
-            static_cast<std::int64_t>(kP[i]) -
-            static_cast<std::int64_t>(a.y.val[i]) - borrow;
-        if (diff < 0) {
-            out.y.val[i] = static_cast<uint>(diff + (1LL << 32));
-            borrow = 1;
-        } else {
-            out.y.val[i] = static_cast<uint>(diff);
-            borrow = 0;
-        }
-    }
-    return out;
-}
-
 // Fast subgroup scalar multiplication for prime-order G1 points ([r]P == O):
-// skips zero scalars, handles +/-1 in O(1), and scans from the top bit of
-// min_bitlen(s, r - s) instead of all 256 bits. Exact affine equivalence!
+// skips zero scalars and infinity points, handles +/-1 in O(1), and scans from
+// the top bit of min_bitlen(s, r - s) instead of all 256 bits.
 __device__ inline G1Jacobian_t dev_g1_mul_subgroup_fast(const G1Jacobian_t& p,
                                                         Fr_t s) {
+    if (blstrs__fp__Fp_eq(p.z, blstrs__fp__Fp_ZERO)) return blstrs__g1__G1Affine_ZERO;
     int msb = dev_fr_msb(s);
     if (msb < 0) return blstrs__g1__G1Affine_ZERO;
     Fr_t neg_s{};
@@ -856,7 +801,6 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
     IpaWorkspace& ws = get_ipa_workspace();
     std::lock_guard<std::mutex> lock(ws.mu);
     ws.bind_current_device();
-    ws.ensure_pinned_host();
 
     if (rows > 1U) {
         ws.d_w_row.ensure(rows, "ipa d_w_row cudaMalloc");
@@ -912,13 +856,11 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
             ws.d_partial_fr_l.get(), &ws.d_claim_out.get()->claim, claim_blocks);
         check_ipa_cuda(cudaGetLastError(), "claim_dot final launch");
     }
-    IpaClaimGpuOut claim_stack{};
-    IpaClaimGpuOut* claim_dst = ws.h_claim_pinned ? ws.h_claim_pinned : &claim_stack;
+    IpaClaimGpuOut claim_host{};
     check_ipa_cuda(
-        cudaMemcpy(claim_dst, ws.d_claim_out.get(), sizeof(IpaClaimGpuOut),
+        cudaMemcpy(&claim_host, ws.d_claim_out.get(), sizeof(IpaClaimGpuOut),
                    cudaMemcpyDeviceToHost),
         "claim D2H");
-    const IpaClaimGpuOut claim_host = *claim_dst;
     if (claim_host.noncanonical != 0) {
         throw UnitProofError("ERR_NONCANONICAL_FR",
                              "non-canonical Fr scalar in GPU IPA witness");
@@ -939,8 +881,9 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
         verilora_unit::g1_build_ipa_uprime_table(u_prime);
 
     // Step 4: GPU-resident unfolded Bulletproofs IPA rounds using on-chip
-    // window-3 GPU Pippenger + single-transfer CPU checked window combination
-    // (avoids 1-thread serial GPU Horner latency while keeping all vectors on GPU).
+    // signed 4-bit Booth GPU Pippenger + single-transfer CPU checked window
+    // combination (avoids 1-thread serial GPU Horner latency while keeping all
+    // vectors on GPU).
     UnitIpaProof proof{};
     proof.claim = claim;
     proof.L.resize(d);
@@ -948,8 +891,7 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
 
     int cur_ab = 0;
     int cur_s = 0;
-    IpaRoundGpuOut round_stack{};
-    IpaRoundGpuOut* round_dst = ws.h_round_pinned ? ws.h_round_pinned : &round_stack;
+    IpaRoundGpuOut round_host{};
     std::vector<verilora_unit::UnitMontJacobian> win_l(kIpaPippWindows);
     std::vector<verilora_unit::UnitMontJacobian> win_r(kIpaPippWindows);
 
@@ -998,10 +940,9 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
         }
 
         check_ipa_cuda(
-            cudaMemcpy(round_dst, ws.d_round_out.get(), sizeof(IpaRoundGpuOut),
+            cudaMemcpy(&round_host, ws.d_round_out.get(), sizeof(IpaRoundGpuOut),
                        cudaMemcpyDeviceToHost),
             "ipa round output D2H");
-        const IpaRoundGpuOut& round_host = *round_dst;
 
         for (uint win = 0U; win < kIpaPippWindows; ++win) {
             const G1Jacobian_t& wl = round_host.win_out[win];

@@ -1335,6 +1335,44 @@ void test_mont_jacobian_window_combiner() {
             require_reject_code(
                 [&]() { (void)g1_batch_from_mont_jacobian_checked(bad_b); },
                 "ERR_POINT_NOT_IN_SUBGROUP", "batch mont jacobian rejects non-subgroup");
+
+            // Deterministic ascending-index first-error semantics regardless of
+            // thread count or chunk boundaries:
+            // (a) idx 0 off-curve + idx 1 order-3 => MUST report ERR_POINT_NOT_ON_CURVE.
+            UnitMontJacobian off_pt{}, ord3_pt{}, noncanon_pt{};
+            g1_to_mont_jacobian(G[0], off_pt.x.data(), off_pt.y.data(), off_pt.z.data());
+            off_pt.y[0] ^= 1U;
+            g1_to_mont_jacobian(order3, ord3_pt.x.data(), ord3_pt.y.data(), ord3_pt.z.data());
+            noncanon_pt = inf_win;
+            noncanon_pt.x.fill(0xffffffffU);
+
+            std::vector<UnitMontJacobian> order_case_a(4U, inf_win);
+            order_case_a[0] = off_pt;
+            order_case_a[1] = ord3_pt;
+            require_reject_code(
+                [&]() { (void)g1_batch_from_mont_jacobian_checked(order_case_a); },
+                "ERR_POINT_NOT_ON_CURVE",
+                "batch mont jacobian preserves idx 0 off-curve before idx 1 order-3");
+
+            // (b) idx 0 order-3 + idx 1 non-canonical Fp => MUST report ERR_POINT_NOT_IN_SUBGROUP.
+            std::vector<UnitMontJacobian> order_case_b(4U, inf_win);
+            order_case_b[0] = ord3_pt;
+            order_case_b[1] = noncanon_pt;
+            require_reject_code(
+                [&]() { (void)g1_batch_from_mont_jacobian_checked(order_case_b); },
+                "ERR_POINT_NOT_IN_SUBGROUP",
+                "batch mont jacobian preserves idx 0 order-3 before idx 1 non-canonical Fp");
+
+            // (c) Large multi-chunk batch (n=65): idx 17 order-3 + idx 42 non-canonical Fp.
+            std::vector<UnitMontJacobian> order_case_c(65U, inf_win);
+            g1_to_mont_jacobian(G[0], order_case_c[0].x.data(), order_case_c[0].y.data(),
+                                order_case_c[0].z.data());
+            order_case_c[17] = ord3_pt;
+            order_case_c[42] = noncanon_pt;
+            require_reject_code(
+                [&]() { (void)g1_batch_from_mont_jacobian_checked(order_case_c); },
+                "ERR_POINT_NOT_IN_SUBGROUP",
+                "batch mont jacobian preserves ascending first error across chunks");
         }
     }
 

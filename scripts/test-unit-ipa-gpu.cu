@@ -279,6 +279,119 @@ void test_gpu_vs_cpu_ipa_parity() {
                 "edge verifier digest mismatch for " + etag);
     }
 
+    // Booth signed-4-bit edge cases with infinity and non-affine (Z != 1) base points:
+    // (a) Exact minimal case: rows=1, cols=2 (num_groups==1), a=[15, 0], G_col=[G0, O].
+    //     Window 0 of a[0]=15 has signed Booth digit -1 paired with G_col[1]=O.
+    // (b) Multi-group case: rows=1, cols=256 (num_groups==2 > 1) mixing O, affine Z=1,
+    //     and non-affine Jacobian Z!=1 base points with negative Booth digits (15, 8, r-1, 0x8888...).
+    {
+        auto make_non_affine_jac = [](const UnitG1Affine& pt, std::uint32_t scale) {
+            UnitFp s{};
+            s.limbs[0] = scale;
+            const UnitFp s2 = fp_mul(s, s);
+            const UnitFp s3 = fp_mul(s2, s);
+            const UnitFp xs = fp_mul(pt.x, s2);
+            const UnitFp ys = fp_mul(pt.y, s3);
+            G1Jacobian_t out{};
+            fp_to_mont_limbs(xs, out.x.val);
+            fp_to_mont_limbs(ys, out.y.val);
+            fp_to_mont_limbs(s, out.z.val);
+            return out;
+        };
+
+        // Case (a): 1x2 with G_col = [G0, O] and a = [15, 0].
+        {
+            const std::vector<UnitG1Affine> g_inf_cpu = {G_cpu[0], g1_infinity()};
+            std::vector<G1Jacobian_t> g_inf_host(2);
+            g1_to_mont_jacobian(G_cpu[0], g_inf_host[0].x.val, g_inf_host[0].y.val, g_inf_host[0].z.val);
+            g1_to_mont_jacobian(g1_infinity(), g_inf_host[1].x.val, g_inf_host[1].y.val, g_inf_host[1].z.val);
+            const G1TensorJacobian g_inf_gpu(2U, g_inf_host.data());
+
+            const std::vector<UnitFr> a_cpu = {fr_from_u64(15ULL), fr_zero()};
+            const std::vector<Fr_t> a_host = unit_fr_vec_to_fr_vec(a_cpu);
+            const FrTensor a_gpu(2U, a_host.data());
+
+            const std::vector<UnitG1Affine> c_g = unit_commit_rows_gpu(g_inf_gpu, a_gpu, 1U, 2U);
+            const std::vector<UnitG1Affine> c_c = unit_commit_rows_cpu(g_inf_cpu, a_cpu, 1U, 2U);
+            require(c_g == c_c, "1x2 infinity G_col commit mismatch");
+
+            const std::vector<UnitFr> pc = {fr_from_u64(23ULL)};
+            const std::vector<UnitFr> pr;
+            const std::string itag = "booth-inf-1x2";
+            UnitTranscript fg, fc, fv;
+            const UnitIpaProof pg = unit_ipa_prove_gpu(
+                fg, "booth.inf", reinterpret_cast<const std::uint8_t*>(itag.data()), itag.size(),
+                a_gpu, 1U, 2U, pc, pr, g_inf_gpu, U_ipa);
+            const UnitIpaProof pc_pf = unit_ipa_prove_cpu(
+                fc, "booth.inf", reinterpret_cast<const std::uint8_t*>(itag.data()), itag.size(),
+                a_cpu, 1U, 2U, pc, pr, g_inf_cpu, U_ipa);
+            require(unit_ipa_serialize(pg) == unit_ipa_serialize(pc_pf) &&
+                        fg.digest_hex() == fc.digest_hex(),
+                    "1x2 infinity G_col negative Booth GPU vs CPU IPA mismatch");
+            unit_ipa_verify(
+                fv, "booth.inf", reinterpret_cast<const std::uint8_t*>(itag.data()), itag.size(),
+                c_g, pc, pr, pg, g_inf_cpu, U_ipa);
+            require(fv.digest_hex() == fg.digest_hex(), "1x2 infinity G_col verifier digest mismatch");
+        }
+
+        // Case (b): 1x256 (num_groups == 2) mixing O, affine Z=1, and non-affine Z!=1 G_col.
+        {
+            const std::uint32_t kColsMix = 256U;
+            const std::vector<UnitG1Affine> base256 = derive_safe_generators(
+                kGeneratorSuiteSha256TaiCofactorV1, "hyrax-col", kColsMix);
+            std::vector<UnitG1Affine> g_mix_cpu(kColsMix);
+            std::vector<G1Jacobian_t> g_mix_host(kColsMix);
+            for (std::uint32_t j = 0; j < kColsMix; ++j) {
+                if (j % 3U == 0U) {
+                    g_mix_cpu[j] = g1_infinity();
+                    g1_to_mont_jacobian(g1_infinity(), g_mix_host[j].x.val, g_mix_host[j].y.val, g_mix_host[j].z.val);
+                } else if (j % 3U == 1U) {
+                    g_mix_cpu[j] = base256[j];
+                    g_mix_host[j] = make_non_affine_jac(base256[j], j + 5U);
+                } else {
+                    g_mix_cpu[j] = base256[j];
+                    g1_to_mont_jacobian(base256[j], g_mix_host[j].x.val, g_mix_host[j].y.val, g_mix_host[j].z.val);
+                }
+            }
+            const G1TensorJacobian g_mix_gpu(kColsMix, g_mix_host.data());
+            const UnitFr r_minus_1 = fr_neg(fr_one());
+            std::vector<UnitFr> a_mix_cpu(kColsMix);
+            for (std::uint32_t j = 0; j < kColsMix; ++j) {
+                switch (j % 5U) {
+                    case 0U: a_mix_cpu[j] = fr_from_u64(15ULL); break;
+                    case 1U: a_mix_cpu[j] = fr_from_u64(8ULL); break;
+                    case 2U: a_mix_cpu[j] = r_minus_1; break;
+                    case 3U: a_mix_cpu[j] = fr_from_u64(0x8888888888888888ULL); break;
+                    default: a_mix_cpu[j] = fr_zero(); break;
+                }
+            }
+            const std::vector<Fr_t> a_mix_host = unit_fr_vec_to_fr_vec(a_mix_cpu);
+            const FrTensor a_mix_gpu(kColsMix, a_mix_host.data());
+
+            const std::vector<UnitG1Affine> cm_g = unit_commit_rows_gpu(g_mix_gpu, a_mix_gpu, 1U, kColsMix);
+            const std::vector<UnitG1Affine> cm_c = unit_commit_rows_cpu(g_mix_cpu, a_mix_cpu, 1U, kColsMix);
+            require(cm_g == cm_c, "1x256 mixed O/non-affine G_col commit mismatch");
+
+            std::vector<UnitFr> pc8(8U), pr0;
+            for (std::size_t i = 0; i < 8U; ++i) pc8[i] = fr_from_u64(31ULL + 17ULL * i);
+            const std::string mtag = "booth-mix-1x256";
+            UnitTranscript fg, fc, fv;
+            const UnitIpaProof pg = unit_ipa_prove_gpu(
+                fg, "booth.mix", reinterpret_cast<const std::uint8_t*>(mtag.data()), mtag.size(),
+                a_mix_gpu, 1U, kColsMix, pc8, pr0, g_mix_gpu, U_ipa);
+            const UnitIpaProof pc_pf = unit_ipa_prove_cpu(
+                fc, "booth.mix", reinterpret_cast<const std::uint8_t*>(mtag.data()), mtag.size(),
+                a_mix_cpu, 1U, kColsMix, pc8, pr0, g_mix_cpu, U_ipa);
+            require(unit_ipa_serialize(pg) == unit_ipa_serialize(pc_pf) &&
+                        fg.digest_hex() == fc.digest_hex(),
+                    "1x256 mixed O/non-affine G_col negative Booth GPU vs CPU IPA mismatch");
+            unit_ipa_verify(
+                fv, "booth.mix", reinterpret_cast<const std::uint8_t*>(mtag.data()), mtag.size(),
+                cm_g, pc8, pr0, pg, g_mix_cpu, U_ipa);
+            require(fv.digest_hex() == fg.digest_hex(), "1x256 mixed G_col verifier digest mismatch");
+        }
+    }
+
     std::cout << "GPU_CPU_IPA_PARITY_ACCEPT bytes=" << wire_gpu.size()
               << " digest=" << fs_ver.digest_hex() << '\n';
 }
