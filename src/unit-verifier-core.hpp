@@ -37,11 +37,31 @@ class UnitRecordVerifierSession {
         const UnitG1Affine& U_ipa,
         bool batch_ipa = true);
 
+    // Public VLUNIT v1.1 constructor (unconditionally validates every initial
+    // boundary G1 point on curve and in the prime-order subgroup).
+    UnitRecordVerifierSession(
+        const std::array<std::uint8_t, 32>& statement_sha256,
+        const UnitStatementV11& stmt,
+        const std::vector<UnitG1Affine>& G_col,
+        const UnitG1Affine& U_ipa,
+        bool batch_ipa = true);
+
     // Verify one top-level RecordFrame from `reader`. If `expected_srec` is
     // non-null, strictly enforces exact schedule slot match (seq_idx, record_type,
     // metadata, operand views, coefficients, constants, scales, and table IDs).
     void verify_next_frame(UnitByteReader& reader,
                            const UnitScheduledRecord* expected_srec = nullptr);
+
+    // Verify a single pre-framed record (used by streaming multi-layer file reader).
+    void verify_next_frame_from_parts(const UnitRecordFrameHeader& hdr,
+                                      const std::uint8_t* payload,
+                                      std::size_t payload_len,
+                                      const UnitScheduledRecord* expected_srec = nullptr);
+
+    // Flush queued IPA openings for completed VLUNIT v1.1 stage `stage_idx`
+    // (bound to statement_sha256 || stage_idx || fs_.state()) and evict all
+    // stage-local intermediate commitments while retaining global boundaries.
+    void flush_v11_stage_and_evict(std::uint32_t stage_idx);
 
     // Absorb ("summary.record_count", u32_le(record_count)) and assert exact
     // transcript digest match. If `batch_ipa` is enabled, also executes the
@@ -50,6 +70,11 @@ class UnitRecordVerifierSession {
     void finalize_and_check(
         std::uint32_t record_count,
         const std::array<std::uint8_t, 32>& proof_sha256,
+        const std::array<std::uint8_t, 32>& expected_transcript_digest);
+
+    // Finalize a streaming VLUNIT v1.1 session (after all stages have flushed).
+    void finalize_and_check_v11(
+        std::uint32_t record_count,
         const std::array<std::uint8_t, 32>& expected_transcript_digest);
 
     const UnitTranscript& transcript() const noexcept { return fs_; }
@@ -73,9 +98,33 @@ class UnitRecordVerifierSession {
         const UnitG1Affine& U_ipa,
         bool batch_ipa);
 
+    UnitRecordVerifierSession(
+        PrevalidatedStatementTag,
+        const std::array<std::uint8_t, 32>& statement_sha256,
+        const UnitStatementV11& stmt,
+        const std::vector<UnitG1Affine>& G_col,
+        const UnitG1Affine& U_ipa,
+        bool batch_ipa);
+
     static UnitVerifyResult verify_unit_proof_bytes_internal(
         const std::vector<std::uint8_t>& statement_bytes,
         const std::vector<std::uint8_t>& proof_bytes,
+        const std::vector<UnitG1Affine>* G_col_opt,
+        const UnitG1Affine* U_ipa_opt,
+        bool batch_ipa,
+        std::int64_t t0_ns);
+
+    static UnitVerifyResult verify_v11_proof_bytes_internal(
+        const std::vector<std::uint8_t>& statement_bytes,
+        const std::vector<std::uint8_t>& proof_bytes,
+        const std::vector<UnitG1Affine>* G_col_opt,
+        const UnitG1Affine* U_ipa_opt,
+        bool batch_ipa,
+        std::int64_t t0_ns);
+
+    static UnitVerifyResult verify_v11_proof_files_internal(
+        const std::vector<std::uint8_t>& statement_bytes,
+        const std::string& proof_path,
         const std::vector<UnitG1Affine>* G_col_opt,
         const UnitG1Affine* U_ipa_opt,
         bool batch_ipa,
@@ -104,10 +153,18 @@ class UnitRecordVerifierSession {
 
     void init_session(const std::vector<UnitTensorDecl>& initial_decls,
                       bool initial_decls_prevalidated);
+    void init_session_v11(const UnitStatementV11& stmt,
+                          bool initial_decls_prevalidated);
 
     std::array<std::uint8_t, 32> statement_sha256_{};
     std::uint32_t batch_size_ = 1;
     std::uint32_t layer_start_ = 0;
+    std::uint32_t num_layers_ = 1;
+    std::uint32_t boundary_count_ = kUnitS1BoundaryCount;
+    UnitRopeTables rope_v11_{};
+    std::vector<std::uint32_t> token_ids_;
+    std::vector<std::uint32_t> targets_;
+    UnitEvalContext eval_ctx_{};
     const UnitPublicTables& tables_;
     const std::vector<UnitG1Affine>& G_col_;
     UnitG1Affine U_ipa_{};
@@ -115,6 +172,8 @@ class UnitRecordVerifierSession {
 
     UnitTranscript fs_;
     std::vector<UnitTensorDecl> decls_;
+    std::vector<std::uint8_t> evicted_;
+    std::size_t evict_from_tid_ = 0;
     std::vector<std::vector<UnitG1Affine>> registered_rows_;
     std::vector<std::vector<UnitG1Affine>> inline_rows_;
     UnitIpaBatchVerifier ipa_batch_;
@@ -123,12 +182,28 @@ class UnitRecordVerifierSession {
 
     const UnitTensorDecl& require_decl(std::uint32_t tid) const;
 
+    void verify_ipa_registered_bytes(const std::string& prefix,
+                                     const std::uint8_t* target_bytes,
+                                     std::size_t target_len,
+                                     std::uint32_t tid,
+                                     const std::vector<UnitFr>& p_col,
+                                     const std::vector<UnitFr>& p_row,
+                                     const UnitIpaProof& proof);
+
     void verify_ipa_registered(const std::string& prefix,
                                const std::array<std::uint8_t, 48>& view48,
                                std::uint32_t tid,
                                const std::vector<UnitFr>& p_col,
                                const std::vector<UnitFr>& p_row,
                                const UnitIpaProof& proof);
+
+    void verify_ipa_inline_bytes(const std::string& prefix,
+                                 const std::uint8_t* target_bytes,
+                                 std::size_t target_len,
+                                 std::uint32_t inline_id,
+                                 const std::vector<UnitFr>& p_col,
+                                 const std::vector<UnitFr>& p_row,
+                                 const UnitIpaProof& proof);
 
     void verify_ipa_inline(const std::string& prefix,
                            std::uint32_t inline_id,
@@ -167,6 +242,10 @@ class UnitRecordVerifierSession {
                                const UnitScheduledRecord* srec);
     void verify_rescale(UnitByteReader& pr,
                         const UnitScheduledRecord* srec);
+    void verify_layer_boundary(UnitByteReader& pr,
+                               const UnitScheduledRecord* srec);
+    void verify_embed_row_select(UnitByteReader& pr,
+                                 const UnitScheduledRecord* srec);
 };
 
 // Verify a complete VLUNIT v1.0 single-layer unit proof (VLUSTM + VLUPRF bytes)

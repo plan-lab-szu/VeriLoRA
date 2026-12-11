@@ -193,6 +193,27 @@ class UnitIpaBatchVerifier {
         const std::vector<UnitG1Affine>& G_col,
         const UnitG1Affine& U_ipa) const;
 
+    // Stage-scoped prevalidated batch verification for streaming multi-layer
+    // VLUNIT v1.1 verification: derives independent 255-bit randomizers from
+    // (statement_sha256 || stage_idx || stage_transcript_digest), where
+    // stage_transcript_digest commits to every IPA proof queued in this stage.
+    void verify_all_stage_prevalidated(
+        const std::array<std::uint8_t, 32>& statement_sha256,
+        std::uint32_t stage_idx,
+        const std::array<std::uint8_t, 32>& stage_transcript_digest,
+        const std::vector<std::vector<UnitG1Affine>>& registered_rows,
+        const std::vector<std::vector<UnitG1Affine>>& inline_rows,
+        const std::vector<UnitG1Affine>& G_col,
+        const UnitG1Affine& U_ipa) const;
+
+    void verify_all_with_seed(
+        const std::array<std::uint8_t, 32>& batch_seed,
+        const std::vector<std::vector<UnitG1Affine>>& registered_rows,
+        const std::vector<std::vector<UnitG1Affine>>& inline_rows,
+        const std::vector<UnitG1Affine>& G_col,
+        const UnitG1Affine& U_ipa,
+        bool trust_prevalidated_commits) const;
+
     void enqueue_impl(UnitTranscript& fs,
                       const std::string& prefix,
                       const std::uint8_t* target_bytes,

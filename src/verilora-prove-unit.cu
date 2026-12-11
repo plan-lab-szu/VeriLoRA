@@ -2,6 +2,7 @@
 #include "unit-layer-driver.cuh"
 #include "unit-prover-registry.cuh"
 #include "unit-relation-prover.cuh"
+#include "unit-s2-driver.cuh"
 
 #include <array>
 #include <cerrno>
@@ -25,10 +26,19 @@ using namespace verilora_gpu;
 using Clock = std::chrono::steady_clock;
 
 void print_usage(std::ostream& os) {
-    os << "usage: verilora-prove-unit <batch_size: 1|2> <seq_len: 64>"
+    os << "usage (v1.0): verilora-prove-unit <batch_size: 1|2> <seq_len: 64>"
        << " --statement <path.vlustm> --proof <path.vluprf>"
        << " [--layer <u16=0>]"
-       << " [--weight-dir <dir> --model-digest <64hex> --model-revision <str>]\n";
+       << " [--weight-dir <dir> --model-digest <64hex> --model-revision <str>]\n"
+       << "usage (v1.1): verilora-prove-unit --v11"
+       << " --statement <path.vlustm> --proof <path.vluprf>"
+       << " [--num-layers <L>] [--layer-start <0>] [--batch-size <B>] [--seq-len <S>]"
+       << " [--hidden-dim <D>] [--ffn-dim <FF>] [--num-heads <H>] [--head-dim <HD>]"
+       << " [--lora-rank <R>] [--vocab-size <V>]"
+       << " [--tokens <csv> | --tokens-file <path>]"
+       << " [--targets <csv> | --targets-file <path>]"
+       << " [--weight-dir <dir> --model-digest <64hex> --model-revision <str>]"
+       << " [--timing-json <path>] [--dump-oracle-dir <dir>]\n";
 }
 
 bool parse_u32_strict(const std::string& s, std::uint32_t& out) {
@@ -150,10 +160,236 @@ void write_proof_file_streaming(const std::string& path,
     }
 }
 
+std::vector<std::uint32_t> parse_u32_list(const std::string& text) {
+    std::vector<std::uint32_t> out;
+    std::size_t i = 0;
+    while (i < text.size()) {
+        while (i < text.size() &&
+               (text[i] == ',' || text[i] == ' ' || text[i] == '\t' ||
+                text[i] == '\r' || text[i] == '\n')) {
+            ++i;
+        }
+        if (i >= text.size()) break;
+        std::size_t j = i;
+        while (j < text.size() && text[j] != ',' && text[j] != ' ' &&
+               text[j] != '\t' && text[j] != '\r' && text[j] != '\n') {
+            ++j;
+        }
+        std::uint32_t v = 0U;
+        if (!parse_u32_strict(text.substr(i, j - i), v)) {
+            throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                                 "invalid unsigned integer in token/target list");
+        }
+        out.push_back(v);
+        i = j;
+    }
+    return out;
+}
+
+std::vector<std::uint32_t> read_u32_list_file(const std::string& path) {
+    std::ifstream ifs(path);
+    if (!ifs) {
+        throw UnitProofError("ERR_IO", "failed to open token/target file: " + path);
+    }
+    std::string content((std::istreambuf_iterator<char>(ifs)),
+                        std::istreambuf_iterator<char>());
+    return parse_u32_list(content);
+}
+
+int run_v11_cli(int argc, char** argv) {
+    UnitS2RunConfig rcfg{};
+    rcfg.cfg.num_layers = 2U;
+    rcfg.cfg.layer_start = 0U;
+    rcfg.cfg.batch_size = 1U;
+    rcfg.cfg.seq_len = 64U;
+    rcfg.cfg.hidden_dim = 2048U;
+    rcfg.cfg.ffn_dim = 5504U;
+    rcfg.cfg.num_heads = 16U;
+    rcfg.cfg.head_dim = 128U;
+    rcfg.cfg.lora_rank = 8U;
+    rcfg.cfg.vocab_size = 32000U;
+    rcfg.model_revision = "synthetic-s2";
+
+    bool has_stmt = false, has_proof = false, has_digest = false, has_rev = false;
+    bool has_tokens = false, has_targets = false;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        auto require_val = [&](const std::string& flag) -> std::string {
+            if (i + 1 >= argc) {
+                throw UnitProofError("ERR_IO", "missing value for " + flag);
+            }
+            return argv[++i];
+        };
+        auto parse_flag_u32 = [&](const std::string& flag) -> std::uint32_t {
+            std::uint32_t v = 0U;
+            if (!parse_u32_strict(require_val(flag), v)) {
+                throw UnitProofError("ERR_STATEMENT_SCHEMA", "invalid u32 for " + flag);
+            }
+            return v;
+        };
+        if (arg == "--statement") {
+            rcfg.statement_path = require_val(arg);
+            has_stmt = true;
+        } else if (arg == "--proof") {
+            rcfg.proof_path = require_val(arg);
+            has_proof = true;
+        } else if (arg == "--num-layers") {
+            rcfg.cfg.num_layers = parse_flag_u32(arg);
+        } else if (arg == "--layer-start") {
+            rcfg.cfg.layer_start = parse_flag_u32(arg);
+        } else if (arg == "--batch-size") {
+            rcfg.cfg.batch_size = parse_flag_u32(arg);
+        } else if (arg == "--seq-len") {
+            rcfg.cfg.seq_len = parse_flag_u32(arg);
+        } else if (arg == "--hidden-dim") {
+            rcfg.cfg.hidden_dim = parse_flag_u32(arg);
+        } else if (arg == "--ffn-dim") {
+            rcfg.cfg.ffn_dim = parse_flag_u32(arg);
+        } else if (arg == "--num-heads") {
+            rcfg.cfg.num_heads = parse_flag_u32(arg);
+        } else if (arg == "--head-dim") {
+            rcfg.cfg.head_dim = parse_flag_u32(arg);
+        } else if (arg == "--lora-rank") {
+            rcfg.cfg.lora_rank = parse_flag_u32(arg);
+        } else if (arg == "--vocab-size") {
+            rcfg.cfg.vocab_size = parse_flag_u32(arg);
+        } else if (arg == "--tokens") {
+            if (has_tokens) throw UnitProofError("ERR_IO", "duplicate --tokens/--tokens-file");
+            rcfg.token_ids = parse_u32_list(require_val(arg));
+            has_tokens = true;
+        } else if (arg == "--tokens-file") {
+            if (has_tokens) throw UnitProofError("ERR_IO", "duplicate --tokens/--tokens-file");
+            rcfg.token_ids = read_u32_list_file(require_val(arg));
+            has_tokens = true;
+        } else if (arg == "--targets") {
+            if (has_targets) throw UnitProofError("ERR_IO", "duplicate --targets/--targets-file");
+            rcfg.targets = parse_u32_list(require_val(arg));
+            has_targets = true;
+        } else if (arg == "--targets-file") {
+            if (has_targets) throw UnitProofError("ERR_IO", "duplicate --targets/--targets-file");
+            rcfg.targets = read_u32_list_file(require_val(arg));
+            has_targets = true;
+        } else if (arg == "--weight-dir") {
+            rcfg.weight_dir = require_val(arg);
+            if (rcfg.weight_dir.empty()) {
+                throw UnitProofError("ERR_IO", "--weight-dir cannot be empty");
+            }
+        } else if (arg == "--model-digest") {
+            if (!parse_hex32_strict(require_val(arg), rcfg.model_digest)) {
+                throw UnitProofError("ERR_STATEMENT_SCHEMA", "invalid 64-hex --model-digest");
+            }
+            has_digest = true;
+        } else if (arg == "--model-revision") {
+            rcfg.model_revision = require_val(arg);
+            has_rev = true;
+        } else if (arg == "--timing-json") {
+            rcfg.timing_json_path = require_val(arg);
+        } else if (arg == "--dump-oracle-dir") {
+            rcfg.dump_oracle_dir = require_val(arg);
+        } else {
+            throw UnitProofError("ERR_IO", "unknown --v11 argument: " + arg);
+        }
+    }
+
+    if (!has_stmt || !has_proof || rcfg.statement_path.empty() || rcfg.proof_path.empty()) {
+        print_usage(std::cerr);
+        throw UnitProofError("ERR_IO", "--statement and --proof are required");
+    }
+    if (paths_refer_to_same_target(rcfg.statement_path, rcfg.proof_path)) {
+        throw UnitProofError("ERR_IO", "--statement and --proof must resolve to distinct files");
+    }
+    if (rcfg.weight_dir.empty() && has_digest) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "--model-digest cannot be set without --weight-dir");
+    }
+    if (!rcfg.weight_dir.empty()) {
+        if (!has_digest) {
+            throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                                 "--weight-dir requires non-zero --model-digest");
+        }
+        bool all_zero = true;
+        for (std::uint8_t b : rcfg.model_digest) {
+            if (b != 0U) {
+                all_zero = false;
+                break;
+            }
+        }
+        if (all_zero) {
+            throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                                 "--weight-dir requires non-zero --model-digest");
+        }
+        if (!has_rev) rcfg.model_revision = "real-weights-s2";
+    }
+    if (rcfg.model_revision.size() > kUnitMaxModelRevisionLen) {
+        throw UnitProofError("ERR_BOUNDS", "--model-revision exceeds 128 bytes");
+    }
+
+    rcfg.cfg.numeric_spec_version = kUnitS2NumericSpecVersion;
+    rcfg.cfg.fixed_point_q = kUnitS1FixedPointQ;
+    rcfg.cfg.prob_scale_p = kUnitS2ProbScaleP;
+    rcfg.cfg.rms_eps_den_raw = UnitS2Config::default_rms_eps_den_raw(rcfg.cfg.hidden_dim);
+    rcfg.cfg.attn_scale_q = UnitS2Config::expected_attn_scale_q(rcfg.cfg.head_dim);
+    rcfg.cfg.rope_theta_num = kUnitS2RopeThetaNum;
+    rcfg.cfg.validate_bounds();
+
+    const std::uint32_t T = rcfg.cfg.total_tokens();
+    if (!has_tokens) {
+        rcfg.token_ids.resize(T);
+        for (std::uint32_t t = 0; t < T; ++t) {
+            rcfg.token_ids[t] = (t * 7U + 3U) % rcfg.cfg.vocab_size;
+        }
+    }
+    if (!has_targets) {
+        rcfg.targets.resize(T);
+        for (std::uint32_t t = 0; t < T; ++t) {
+            rcfg.targets[t] = (t * 11U + 5U) % rcfg.cfg.vocab_size;
+        }
+    }
+
+    const auto t_setup0 = Clock::now();
+    UnitProverContext ctx(kUnitMaxPhysCols);
+    const double setup_s =
+        std::chrono::duration<double>(Clock::now() - t_setup0).count();
+
+    const UnitS2RunResult res = unit_run_s2_multilayer_proof(ctx, rcfg);
+
+    std::cout << std::fixed << std::setprecision(6)
+              << "UNIT_PROVE_V11_ACCEPT"
+              << " num_layers=" << rcfg.cfg.num_layers
+              << " batch_size=" << rcfg.cfg.batch_size
+              << " seq_len=" << rcfg.cfg.seq_len
+              << " hidden_dim=" << rcfg.cfg.hidden_dim
+              << " vocab_size=" << rcfg.cfg.vocab_size
+              << " records=" << res.total_records
+              << " tensors=" << res.total_tensors
+              << " loss_mean_q=" << res.loss_mean_q
+              << " stmt_bytes=" << res.stmt_bytes
+              << " proof_bytes=" << res.proof_bytes
+              << " setup_s=" << setup_s
+              << " pass1_s="
+              << (res.pass1_embed_s + res.pass1_fwd_s + res.pass1_head_ce_s + res.pass1_bwd_s)
+              << " pass2_embed_s=" << res.pass2_embed_s
+              << " pass2_layers_s=" << res.pass2_layers_s
+              << " pass2_head_ce_s=" << res.pass2_head_ce_s
+              << " total_s=" << res.total_s
+              << " peak_gpu_mb=" << (static_cast<double>(res.peak_gpu_alloc_bytes) / (1024.0 * 1024.0))
+              << " statement_sha256=0x"
+              << unit_bytes_to_hex(res.statement_sha256.data(), res.statement_sha256.size())
+              << " transcript_digest=0x"
+              << unit_bytes_to_hex(res.final_transcript_digest.data(),
+                                   res.final_transcript_digest.size())
+              << '\n';
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     try {
+        if (argc >= 2 && std::string(argv[1]) == "--v11") {
+            return run_v11_cli(argc, argv);
+        }
         if (argc < 7) {
             print_usage(std::cerr);
             std::cerr << "UNIT_PROVE_REJECT ERR_IO insufficient arguments\n";

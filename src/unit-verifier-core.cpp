@@ -1,8 +1,13 @@
 #include "unit-verifier-core.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <fcntl.h>
+#include <map>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace verilora_unit {
 namespace {
@@ -86,6 +91,7 @@ void check_lookup_mult_meta(const UnitTensorView& mult,
 
 void check_view_shape_for_opening(const UnitTensorView& view,
                                   const UnitTensorMeta& meta,
+                                  const UnitEvalContext& ctx,
                                   std::uint32_t& req_rows_out,
                                   std::uint32_t& req_cols_out,
                                   std::uint32_t& d_c_out,
@@ -130,17 +136,17 @@ void check_view_shape_for_opening(const UnitTensorView& view,
             return;
         }
         case kViewHeadSlice: {
-            req_rows_out = view.is_transposed() ? kUnitS1HeadDim : kUnitS1SeqLen;
-            req_cols_out = view.is_transposed() ? kUnitS1SeqLen : kUnitS1HeadDim;
+            req_rows_out = view.is_transposed() ? ctx.head_dim : ctx.seq_len;
+            req_cols_out = view.is_transposed() ? ctx.seq_len : ctx.head_dim;
             d_c_out = unit_log2_pow2(req_cols_out);
             d_r_out = unit_log2_pow2(req_rows_out);
             return;
         }
         case kViewBhsSlice: {
-            req_rows_out = kUnitS1SeqLen;
-            req_cols_out = kUnitS1SeqLen;
-            d_c_out = unit_log2_pow2(kUnitS1SeqLen);
-            d_r_out = unit_log2_pow2(kUnitS1SeqLen);
+            req_rows_out = ctx.seq_len;
+            req_cols_out = ctx.seq_len;
+            d_c_out = unit_log2_pow2(ctx.seq_len);
+            d_r_out = unit_log2_pow2(ctx.seq_len);
             return;
         }
         case kViewRowSelect: {
@@ -172,6 +178,9 @@ UnitRecordVerifierSession::UnitRecordVerifierSession(
     : statement_sha256_(statement_sha256),
       batch_size_(batch_size),
       layer_start_(layer_start),
+      num_layers_(1U),
+      boundary_count_(static_cast<std::uint32_t>(initial_decls.size())),
+      eval_ctx_(UnitEvalContext::for_v10(batch_size)),
       tables_(UnitPublicTables::get()),
       G_col_(G_col),
       U_ipa_(U_ipa),
@@ -191,11 +200,51 @@ UnitRecordVerifierSession::UnitRecordVerifierSession(
     : statement_sha256_(statement_sha256),
       batch_size_(batch_size),
       layer_start_(layer_start),
+      num_layers_(1U),
+      boundary_count_(static_cast<std::uint32_t>(initial_decls.size())),
+      eval_ctx_(UnitEvalContext::for_v10(batch_size)),
       tables_(UnitPublicTables::get()),
       G_col_(G_col),
       U_ipa_(U_ipa),
       batch_ipa_(batch_ipa) {
     init_session(initial_decls, true);
+}
+
+UnitRecordVerifierSession::UnitRecordVerifierSession(
+    const std::array<std::uint8_t, 32>& statement_sha256,
+    const UnitStatementV11& stmt,
+    const std::vector<UnitG1Affine>& G_col,
+    const UnitG1Affine& U_ipa,
+    bool batch_ipa)
+    : statement_sha256_(statement_sha256),
+      batch_size_(stmt.cfg.batch_size),
+      layer_start_(stmt.cfg.layer_start),
+      num_layers_(stmt.cfg.num_layers),
+      boundary_count_(stmt.cfg.boundary_count()),
+      tables_(UnitPublicTables::get()),
+      G_col_(G_col),
+      U_ipa_(U_ipa),
+      batch_ipa_(batch_ipa) {
+    init_session_v11(stmt, false);
+}
+
+UnitRecordVerifierSession::UnitRecordVerifierSession(
+    PrevalidatedStatementTag,
+    const std::array<std::uint8_t, 32>& statement_sha256,
+    const UnitStatementV11& stmt,
+    const std::vector<UnitG1Affine>& G_col,
+    const UnitG1Affine& U_ipa,
+    bool batch_ipa)
+    : statement_sha256_(statement_sha256),
+      batch_size_(stmt.cfg.batch_size),
+      layer_start_(stmt.cfg.layer_start),
+      num_layers_(stmt.cfg.num_layers),
+      boundary_count_(stmt.cfg.boundary_count()),
+      tables_(UnitPublicTables::get()),
+      G_col_(G_col),
+      U_ipa_(U_ipa),
+      batch_ipa_(batch_ipa) {
+    init_session_v11(stmt, true);
 }
 
 void UnitRecordVerifierSession::init_session(
@@ -206,6 +255,7 @@ void UnitRecordVerifierSession::init_session(
         throw UnitProofError("ERR_POINT_NOT_IN_SUBGROUP", "U_ipa cannot be infinity");
     }
     decls_.reserve(initial_decls.size());
+    evicted_.reserve(initial_decls.size());
     registered_rows_.reserve(initial_decls.size());
     for (std::size_t i = 0; i < initial_decls.size(); ++i) {
         initial_decls[i].validate(layer_start_, !initial_decls_prevalidated);
@@ -214,17 +264,67 @@ void UnitRecordVerifierSession::init_session(
                                  "initial tensor_id must be contiguous from 0");
         }
         decls_.push_back(initial_decls[i]);
+        evicted_.push_back(0U);
         registered_rows_.push_back(initial_decls[i].row_commitments);
     }
+    evict_from_tid_ = decls_.size();
+    fs_.absorb("statement.sha256", statement_sha256_.data(), statement_sha256_.size());
+}
+
+void UnitRecordVerifierSession::init_session_v11(
+    const UnitStatementV11& stmt,
+    bool initial_decls_prevalidated) {
+    g1_validate_or_throw(U_ipa_);
+    if (U_ipa_.infinity) {
+        throw UnitProofError("ERR_POINT_NOT_IN_SUBGROUP", "U_ipa cannot be infinity");
+    }
+    stmt.validate(!initial_decls_prevalidated);
+    rope_v11_ = UnitRopeTables::build(stmt.cfg.seq_len, stmt.cfg.head_dim,
+                                      stmt.cfg.rope_theta_num);
+    token_ids_ = stmt.token_ids;
+    targets_ = stmt.targets;
+    eval_ctx_ = UnitEvalContext::for_v11(stmt.cfg, &rope_v11_, &targets_);
+    boundary_count_ = static_cast<std::uint32_t>(stmt.boundaries.size());
+
+    decls_.reserve(stmt.boundaries.size());
+    evicted_.reserve(stmt.boundaries.size());
+    registered_rows_.reserve(stmt.boundaries.size());
+    for (std::size_t i = 0; i < stmt.boundaries.size(); ++i) {
+        decls_.push_back(stmt.boundaries[i]);
+        evicted_.push_back(0U);
+        registered_rows_.push_back(stmt.boundaries[i].row_commitments);
+    }
+    evict_from_tid_ = decls_.size();
     fs_.absorb("statement.sha256", statement_sha256_.data(), statement_sha256_.size());
 }
 
 const UnitTensorDecl& UnitRecordVerifierSession::require_decl(std::uint32_t tid) const {
-    if (tid >= decls_.size()) {
+    if (tid >= decls_.size() || evicted_[tid] != 0U) {
         throw UnitProofError("ERR_UNKNOWN_TENSOR_ID",
-                             "reference to unknown tensor_id=" + std::to_string(tid));
+                             "reference to unknown or evicted tensor_id=" +
+                                 std::to_string(tid));
     }
     return decls_[tid];
+}
+
+void UnitRecordVerifierSession::verify_ipa_registered_bytes(
+    const std::string& prefix,
+    const std::uint8_t* target_bytes,
+    std::size_t target_len,
+    std::uint32_t tid,
+    const std::vector<UnitFr>& p_col,
+    const std::vector<UnitFr>& p_row,
+    const UnitIpaProof& proof) {
+    const UnitTensorDecl& decl = require_decl(tid);
+    ++ipa_count_;
+    if (batch_ipa_) {
+        ipa_batch_.enqueue_prevalidated(fs_, prefix, target_bytes, target_len,
+                                        false, tid, decl.row_commitments,
+                                        p_col, p_row, proof);
+    } else {
+        unit_ipa_verify(fs_, prefix, target_bytes, target_len,
+                        decl.row_commitments, p_col, p_row, proof, G_col_, U_ipa_);
+    }
 }
 
 void UnitRecordVerifierSession::verify_ipa_registered(
@@ -234,18 +334,27 @@ void UnitRecordVerifierSession::verify_ipa_registered(
     const std::vector<UnitFr>& p_col,
     const std::vector<UnitFr>& p_row,
     const UnitIpaProof& proof) {
-    const UnitTensorDecl& decl = require_decl(tid);
+    verify_ipa_registered_bytes(prefix, view48.data(), view48.size(),
+                                tid, p_col, p_row, proof);
+}
+
+void UnitRecordVerifierSession::verify_ipa_inline_bytes(
+    const std::string& prefix,
+    const std::uint8_t* target_bytes,
+    std::size_t target_len,
+    std::uint32_t inline_id,
+    const std::vector<UnitFr>& p_col,
+    const std::vector<UnitFr>& p_row,
+    const UnitIpaProof& proof) {
+    const std::vector<UnitG1Affine>& rows = inline_rows_.at(inline_id);
     ++ipa_count_;
     if (batch_ipa_) {
-        // `proof` was deserialized directly via `read_ipa_proof` ->
-        // `unit_ipa_deserialize` -> `g1_from_bytes_aff96`, which strictly
-        // validated every L/R point on curve and in the prime-order subgroup.
-        ipa_batch_.enqueue_prevalidated(fs_, prefix, view48.data(), view48.size(),
-                                        false, tid, decl.row_commitments,
+        ipa_batch_.enqueue_prevalidated(fs_, prefix, target_bytes, target_len,
+                                        true, inline_id, rows,
                                         p_col, p_row, proof);
     } else {
-        unit_ipa_verify(fs_, prefix, view48.data(), view48.size(),
-                        decl.row_commitments, p_col, p_row, proof, G_col_, U_ipa_);
+        unit_ipa_verify(fs_, prefix, target_bytes, target_len,
+                        rows, p_col, p_row, proof, G_col_, U_ipa_);
     }
 }
 
@@ -256,26 +365,54 @@ void UnitRecordVerifierSession::verify_ipa_inline(
     const std::vector<UnitFr>& p_row,
     const UnitIpaProof& proof) {
     static const char kInlineTag[] = "inline.inv";
-    const auto* tag_bytes = reinterpret_cast<const std::uint8_t*>(kInlineTag);
-    const std::size_t tag_len = sizeof(kInlineTag) - 1U;
-    const std::vector<UnitG1Affine>& rows = inline_rows_.at(inline_id);
-    ++ipa_count_;
-    if (batch_ipa_) {
-        // `proof` was deserialized directly via `read_ipa_proof` ->
-        // `unit_ipa_deserialize` -> `g1_from_bytes_aff96`.
-        ipa_batch_.enqueue_prevalidated(fs_, prefix, tag_bytes, tag_len,
-                                        true, inline_id, rows,
-                                        p_col, p_row, proof);
-    } else {
-        unit_ipa_verify(fs_, prefix, tag_bytes, tag_len,
-                        rows, p_col, p_row, proof, G_col_, U_ipa_);
+    verify_ipa_inline_bytes(prefix,
+                            reinterpret_cast<const std::uint8_t*>(kInlineTag),
+                            sizeof(kInlineTag) - 1U,
+                            inline_id, p_col, p_row, proof);
+}
+
+void UnitRecordVerifierSession::flush_v11_stage_and_evict(std::uint32_t stage_idx) {
+    if (!eval_ctx_.is_v11) {
+        throw UnitProofError("ERR_UNSUPPORTED_SCOPE",
+                             "flush_v11_stage_and_evict requires VLUNIT v1.1 session");
     }
+    if (batch_ipa_ && ipa_batch_.size() > 0U) {
+        ipa_batch_.verify_all_stage_prevalidated(
+            statement_sha256_, stage_idx, fs_.state(),
+            registered_rows_, inline_rows_, G_col_, U_ipa_);
+        ipa_batch_.clear();
+    }
+    std::vector<std::vector<UnitG1Affine>>().swap(inline_rows_);
+    for (std::size_t tid = evict_from_tid_; tid < decls_.size(); ++tid) {
+        evicted_[tid] = 1U;
+        std::vector<UnitG1Affine>().swap(decls_[tid].row_commitments);
+        std::vector<UnitG1Affine>().swap(registered_rows_[tid]);
+    }
+    evict_from_tid_ = decls_.size();
 }
 
 void UnitRecordVerifierSession::verify_next_frame(
     UnitByteReader& reader,
     const UnitScheduledRecord* expected_srec) {
     const UnitRecordFrameHeader hdr = UnitRecordFrameHeader::deserialize(reader);
+    if (reader.remaining() < hdr.payload_len) {
+        throw UnitProofError("ERR_RECORD_FRAMING", "truncated record payload");
+    }
+    std::vector<std::uint8_t> payload(hdr.payload_len);
+    if (hdr.payload_len > 0U) {
+        reader.read_bytes(payload.data(), payload.size(), "ERR_RECORD_FRAMING");
+    }
+    verify_next_frame_from_parts(hdr, payload.data(), payload.size(), expected_srec);
+}
+
+void UnitRecordVerifierSession::verify_next_frame_from_parts(
+    const UnitRecordFrameHeader& hdr,
+    const std::uint8_t* payload,
+    std::size_t payload_len,
+    const UnitScheduledRecord* expected_srec) {
+    if (hdr.payload_len != payload_len) {
+        throw UnitProofError("ERR_RECORD_FRAMING", "payload_len mismatch");
+    }
     if (hdr.seq_idx != next_seq_) {
         throw UnitProofError("ERR_RECORD_FRAMING",
                              "out-of-sequence seq_idx=" + std::to_string(hdr.seq_idx) +
@@ -288,21 +425,14 @@ void UnitRecordVerifierSession::verify_next_frame(
                                  "record_type mismatch at seq=" + std::to_string(hdr.seq_idx));
         }
     }
-    if (reader.remaining() < hdr.payload_len) {
-        throw UnitProofError("ERR_RECORD_FRAMING", "truncated record payload");
-    }
-    std::vector<std::uint8_t> payload(hdr.payload_len);
-    if (hdr.payload_len > 0U) {
-        reader.read_bytes(payload.data(), payload.size(), "ERR_RECORD_FRAMING");
-    }
 
-    // Absorb top-level record header per VLUNIT v1.0 Section 7.3.
+    // Absorb top-level record header per VLUNIT Section 7.3.
     UnitByteWriter rec_hdr_w;
     rec_hdr_w.write_u16(hdr.record_type);
     rec_hdr_w.write_u32(hdr.seq_idx);
     fs_.absorb("rec.hdr", rec_hdr_w.buf.data(), rec_hdr_w.buf.size());
 
-    UnitByteReader pr(payload.data(), payload.size());
+    UnitByteReader pr(payload, payload_len);
     switch (hdr.record_type) {
         case kRecCommitTensor:
             verify_commit_tensor(pr, expected_srec);
@@ -351,6 +481,11 @@ void UnitRecordVerifierSession::verify_next_frame(
             verify_mask_zero(pr, expected_srec);
             break;
         case kRecLayerBoundary:
+            verify_layer_boundary(pr, expected_srec);
+            break;
+        case kRecEmbedRowSelect:
+            verify_embed_row_select(pr, expected_srec);
+            break;
         default:
             throw UnitProofError("ERR_UNEXPECTED_RECORD",
                                  "unsupported or reserved record_type=" +
@@ -363,7 +498,26 @@ void UnitRecordVerifierSession::verify_next_frame(
 void UnitRecordVerifierSession::verify_commit_tensor(
     UnitByteReader& pr,
     const UnitScheduledRecord* srec) {
-    UnitTensorDecl decl = UnitTensorDecl::deserialize(pr, layer_start_);
+    std::uint32_t expected_layer = layer_start_;
+    if (eval_ctx_.is_v11) {
+        if (srec != nullptr) {
+            expected_layer = srec->commit_meta.layer_idx;
+        } else {
+            if (pr.remaining() < 8U) {
+                throw UnitProofError("ERR_RECORD_FRAMING", "truncated TensorDecl header");
+            }
+            // Peek layer_idx at byte offset 6..7 without advancing pr.
+            UnitByteReader peek = pr;
+            (void)peek.read_u32();
+            (void)peek.read_u16();
+            expected_layer = peek.read_u16();
+            if (expected_layer != kUnitLayerGlobal && expected_layer >= num_layers_) {
+                throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                                     "v1.1 TensorDecl layer_idx out of range");
+            }
+        }
+    }
+    UnitTensorDecl decl = UnitTensorDecl::deserialize(pr, expected_layer);
     if (decl.meta.tensor_id != static_cast<std::uint32_t>(decls_.size())) {
         throw UnitProofError("ERR_UNEXPECTED_RECORD",
                              "REC_COMMIT_TENSOR tensor_id != next_tid");
@@ -388,6 +542,7 @@ void UnitRecordVerifierSession::verify_commit_tensor(
     }
     registered_rows_.push_back(decl.row_commitments);
     decls_.push_back(std::move(decl));
+    evicted_.push_back(0U);
 }
 
 void UnitRecordVerifierSession::verify_opening(
@@ -409,7 +564,7 @@ void UnitRecordVerifierSession::verify_opening(
     const UnitTensorDecl& decl = require_decl(view.tensor_id);
     std::uint32_t req_r = 0, req_c = 0, d_c = 0, d_r = 0;
     bool is_flat_cp = false;
-    check_view_shape_for_opening(view, decl.meta, req_r, req_c, d_c, d_r, is_flat_cp);
+    check_view_shape_for_opening(view, decl.meta, eval_ctx_, req_r, req_c, d_c, d_r, is_flat_cp);
     if (point_len != d_c + d_r || point_len == 0U || point_len > kUnitMaxTotalBits) {
         throw UnitProofError("ERR_VIEW_MISMATCH", "REC_OPENING point_len mismatch");
     }
@@ -424,11 +579,11 @@ void UnitRecordVerifierSession::verify_opening(
     const std::vector<UnitFr> u = fs_.challenge("open.u", point_len);
     UnitResolvedViewOpening res{};
     if (is_flat_cp) {
-        res = unit_resolve_flat_view_opening(view, decl.meta, u, batch_size_);
+        res = unit_resolve_flat_view_opening_ctx(view, decl.meta, u, eval_ctx_);
     } else {
         std::vector<UnitFr> u_c(u.begin(), u.begin() + static_cast<std::ptrdiff_t>(d_c));
         std::vector<UnitFr> u_r(u.begin() + static_cast<std::ptrdiff_t>(d_c), u.end());
-        res = unit_resolve_view_opening(view, decl.meta, req_r, req_c, u_c, u_r, batch_size_);
+        res = unit_resolve_view_opening_ctx(view, decl.meta, req_r, req_c, u_c, u_r, eval_ctx_);
     }
     const UnitIpaProof open = read_ipa_proof(pr, res.p_col.size());
     verify_ipa_registered("open", v48, view.tensor_id, res.p_col, res.p_row, open);
@@ -516,12 +671,12 @@ void UnitRecordVerifierSession::verify_affine_body(
     for (std::uint16_t i = 0; i < term_count; ++i) {
         UnitFr v_i{};
         if (terms[i].view.is_public_sentinel()) {
-            v_i = unit_eval_public_sentinel(
-                tables_, terms[i].view.tensor_id, M, N, u_c, u_r);
+            v_i = unit_eval_public_sentinel_ctx(
+                tables_, eval_ctx_, terms[i].view.tensor_id, M, N, u_c, u_r);
         } else {
             const UnitTensorDecl& decl = require_decl(terms[i].view.tensor_id);
-            const UnitResolvedViewOpening res = unit_resolve_view_opening(
-                terms[i].view, decl.meta, M, N, u_c, u_r, batch_size_);
+            const UnitResolvedViewOpening res = unit_resolve_view_opening_ctx(
+                terms[i].view, decl.meta, M, N, u_c, u_r, eval_ctx_);
             const UnitIpaProof open = read_ipa_proof(pr, res.p_col.size());
             verify_ipa_registered(prefix + "aff.t." + std::to_string(i),
                                   v48s[i], terms[i].view.tensor_id,
@@ -579,9 +734,9 @@ void UnitRecordVerifierSession::verify_transpose(
     const UnitTensorDecl& decl_a = require_decl(a.tensor_id);
     const UnitTensorDecl& decl_b = require_decl(b.tensor_id);
     const UnitResolvedViewOpening res_a =
-        unit_resolve_view_opening(a, decl_a.meta, rows, cols, u_c, u_r, batch_size_);
+        unit_resolve_view_opening_ctx(a, decl_a.meta, rows, cols, u_c, u_r, eval_ctx_);
     const UnitResolvedViewOpening res_b =
-        unit_resolve_view_opening(b, decl_b.meta, cols, rows, u_r, u_c, batch_size_);
+        unit_resolve_view_opening_ctx(b, decl_b.meta, cols, rows, u_r, u_c, eval_ctx_);
 
     const UnitIpaProof open_a = read_ipa_proof(pr, res_a.p_col.size());
     const UnitIpaProof open_b = read_ipa_proof(pr, res_b.p_col.size());
@@ -740,10 +895,11 @@ void UnitRecordVerifierSession::verify_hadamard(
     UnitIpaProof open_out{};
     UnitFr init_claim{};
     if (out_v.is_public_sentinel()) {
-        init_claim = unit_eval_public_sentinel(tables_, out_v.tensor_id, M, N, u_c, u_r);
+        init_claim = unit_eval_public_sentinel_ctx(
+            tables_, eval_ctx_, out_v.tensor_id, M, N, u_c, u_r);
     } else {
         const UnitTensorDecl& decl_o = require_decl(out_v.tensor_id);
-        res_out = unit_resolve_view_opening(out_v, decl_o.meta, M, N, u_c, u_r, batch_size_);
+        res_out = unit_resolve_view_opening_ctx(out_v, decl_o.meta, M, N, u_c, u_r, eval_ctx_);
         open_out = read_ipa_proof(pr, res_out.p_col.size());
         init_claim = fr_add(fr_mul(res_out.scale, open_out.claim), res_out.addend);
     }
@@ -783,11 +939,12 @@ void UnitRecordVerifierSession::verify_hadamard(
 
     UnitFr v_left{};
     if (left_v.is_public_sentinel()) {
-        v_left = unit_eval_public_sentinel(tables_, left_v.tensor_id, M, N, v_c, v_r);
+        v_left = unit_eval_public_sentinel_ctx(
+            tables_, eval_ctx_, left_v.tensor_id, M, N, v_c, v_r);
     } else {
         const UnitTensorDecl& decl_l = require_decl(left_v.tensor_id);
         const UnitResolvedViewOpening res_l =
-            unit_resolve_view_opening(left_v, decl_l.meta, M, N, v_c, v_r, batch_size_);
+            unit_resolve_view_opening_ctx(left_v, decl_l.meta, M, N, v_c, v_r, eval_ctx_);
         const UnitIpaProof open_l = read_ipa_proof(pr, res_l.p_col.size());
         verify_ipa_registered("had.open.left", vl48, left_v.tensor_id,
                               res_l.p_col, res_l.p_row, open_l);
@@ -796,11 +953,12 @@ void UnitRecordVerifierSession::verify_hadamard(
 
     UnitFr v_right{};
     if (right_v.is_public_sentinel()) {
-        v_right = unit_eval_public_sentinel(tables_, right_v.tensor_id, M, N, v_c, v_r);
+        v_right = unit_eval_public_sentinel_ctx(
+            tables_, eval_ctx_, right_v.tensor_id, M, N, v_c, v_r);
     } else {
         const UnitTensorDecl& decl_r = require_decl(right_v.tensor_id);
         const UnitResolvedViewOpening res_r =
-            unit_resolve_view_opening(right_v, decl_r.meta, M, N, v_c, v_r, batch_size_);
+            unit_resolve_view_opening_ctx(right_v, decl_r.meta, M, N, v_c, v_r, eval_ctx_);
         const UnitIpaProof open_r = read_ipa_proof(pr, res_r.p_col.size());
         verify_ipa_registered("had.open.right", vr48, right_v.tensor_id,
                               res_r.p_col, res_r.p_row, open_r);
@@ -858,7 +1016,7 @@ void UnitRecordVerifierSession::verify_mask_zero(
 
     const UnitTensorDecl& decl = require_decl(target.tensor_id);
     const UnitResolvedViewOpening res_out =
-        unit_resolve_view_opening(target, decl.meta, M, N, u_c, u_r, batch_size_);
+        unit_resolve_view_opening_ctx(target, decl.meta, M, N, u_c, u_r, eval_ctx_);
     const UnitIpaProof open_out = read_ipa_proof(pr, res_out.p_col.size());
     const UnitFr init_claim = fr_add(fr_mul(res_out.scale, open_out.claim), res_out.addend);
     fs_.absorb_fr("mz.init-claim", init_claim);
@@ -889,7 +1047,7 @@ void UnitRecordVerifierSession::verify_mask_zero(
     const std::vector<UnitFr> v_c(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(d_c));
     const std::vector<UnitFr> v_r(v.begin() + static_cast<std::ptrdiff_t>(d_c), v.end());
     const UnitResolvedViewOpening res_in =
-        unit_resolve_view_opening(target, decl.meta, M, N, v_c, v_r, batch_size_);
+        unit_resolve_view_opening_ctx(target, decl.meta, M, N, v_c, v_r, eval_ctx_);
     const UnitIpaProof open_in = read_ipa_proof(pr, res_in.p_col.size());
 
     verify_ipa_registered("mz.open.out", vt48, target.tensor_id,
@@ -967,12 +1125,12 @@ void UnitRecordVerifierSession::verify_matmul(
     UnitIpaProof open_c{};
     UnitFr init_claim{};
     if (c_v.is_public_sentinel()) {
-        init_claim = unit_eval_public_sentinel(
-            tables_, c_v.tensor_id, c_req_r, c_req_c, c_ucol, c_urow);
+        init_claim = unit_eval_public_sentinel_ctx(
+            tables_, eval_ctx_, c_v.tensor_id, c_req_r, c_req_c, c_ucol, c_urow);
     } else {
         const UnitTensorDecl& decl_c = require_decl(c_v.tensor_id);
-        res_c = unit_resolve_view_opening(
-            c_v, decl_c.meta, c_req_r, c_req_c, c_ucol, c_urow, batch_size_);
+        res_c = unit_resolve_view_opening_ctx(
+            c_v, decl_c.meta, c_req_r, c_req_c, c_ucol, c_urow, eval_ctx_);
         open_c = read_ipa_proof(pr, res_c.p_col.size());
         init_claim = fr_add(fr_mul(res_c.scale, open_c.claim), res_c.addend);
     }
@@ -1005,7 +1163,7 @@ void UnitRecordVerifierSession::verify_matmul(
 
     const UnitTensorDecl& decl_a = require_decl(a_v.tensor_id);
     const UnitResolvedViewOpening res_a =
-        unit_resolve_view_opening(a_v, decl_a.meta, m, k, u_k, u_batch, batch_size_);
+        unit_resolve_view_opening_ctx(a_v, decl_a.meta, m, k, u_k, u_batch, eval_ctx_);
     const UnitIpaProof open_a = read_ipa_proof(pr, res_a.p_col.size());
     verify_ipa_registered("mm.open.a", va48, a_v.tensor_id,
                           res_a.p_col, res_a.p_row, open_a);
@@ -1014,16 +1172,18 @@ void UnitRecordVerifierSession::verify_matmul(
     UnitFr v_b{};
     if (b_v.is_public_sentinel()) {
         if (n == 1U) {
-            v_b = unit_eval_public_sentinel(tables_, b_v.tensor_id, k, 1U, empty_u, u_k);
+            v_b = unit_eval_public_sentinel_ctx(
+                tables_, eval_ctx_, b_v.tensor_id, k, 1U, empty_u, u_k);
         } else {
-            v_b = unit_eval_public_sentinel(tables_, b_v.tensor_id, k, n, u_out, u_k);
+            v_b = unit_eval_public_sentinel_ctx(
+                tables_, eval_ctx_, b_v.tensor_id, k, n, u_out, u_k);
         }
     } else {
         const UnitTensorDecl& decl_b = require_decl(b_v.tensor_id);
         const UnitResolvedViewOpening res_b =
             (n == 1U)
-                ? unit_resolve_view_opening(b_v, decl_b.meta, 1U, k, u_k, empty_u, batch_size_)
-                : unit_resolve_view_opening(b_v, decl_b.meta, k, n, u_out, u_k, batch_size_);
+                ? unit_resolve_view_opening_ctx(b_v, decl_b.meta, 1U, k, u_k, empty_u, eval_ctx_)
+                : unit_resolve_view_opening_ctx(b_v, decl_b.meta, k, n, u_out, u_k, eval_ctx_);
         const UnitIpaProof open_b = read_ipa_proof(pr, res_b.p_col.size());
         verify_ipa_registered("mm.open.b", vb48, b_v.tensor_id,
                               res_b.p_col, res_b.p_row, open_b);
@@ -1211,13 +1371,13 @@ void UnitRecordVerifierSession::verify_lookup_range_body(
 
     // Open query, inline inv, and mult in exact Section 7.3 order.
     const UnitResolvedViewOpening res_q =
-        unit_resolve_flat_view_opening(q_v, decl_q.meta, v_full, batch_size_);
+        unit_resolve_flat_view_opening_ctx(q_v, decl_q.meta, v_full, eval_ctx_);
     const std::vector<UnitFr> p_inv_col(
         v_full.begin(), v_full.begin() + static_cast<std::ptrdiff_t>(d_inv_c));
     const std::vector<UnitFr> p_inv_row(
         v_full.begin() + static_cast<std::ptrdiff_t>(d_inv_c), v_full.end());
     const UnitResolvedViewOpening res_m =
-        unit_resolve_flat_view_opening(m_v, decl_m.meta, v2, batch_size_);
+        unit_resolve_flat_view_opening_ctx(m_v, decl_m.meta, v2, eval_ctx_);
 
     const UnitIpaProof open_q = read_ipa_proof(pr, res_q.p_col.size());
     const UnitIpaProof open_inv = read_ipa_proof(pr, p_inv_col.size());
@@ -1252,7 +1412,7 @@ void UnitRecordVerifierSession::verify_lookup_mapping(
     const UnitTensorView qout_v = UnitTensorView::deserialize(pr);
     const UnitTensorView m_v = UnitTensorView::deserialize(pr);
 
-    if (table_id != kTableExp && table_id != kTableSilu && table_id != kTableSiluGrad) {
+    if (!tables_.is_valid_table_id(table_id, eval_ctx_.is_v11)) {
         throw UnitProofError("ERR_LOOKUP_TABLE_EVAL",
                              "unknown REC_LOOKUP_MAPPING table_id");
     }
@@ -1417,15 +1577,15 @@ void UnitRecordVerifierSession::verify_lookup_mapping(
     }
 
     const UnitResolvedViewOpening res_in =
-        unit_resolve_flat_view_opening(qin_v, decl_in.meta, v_full, batch_size_);
+        unit_resolve_flat_view_opening_ctx(qin_v, decl_in.meta, v_full, eval_ctx_);
     const UnitResolvedViewOpening res_out =
-        unit_resolve_flat_view_opening(qout_v, decl_out.meta, v_full, batch_size_);
+        unit_resolve_flat_view_opening_ctx(qout_v, decl_out.meta, v_full, eval_ctx_);
     const std::vector<UnitFr> p_inv_col(
         v_full.begin(), v_full.begin() + static_cast<std::ptrdiff_t>(d_inv_c));
     const std::vector<UnitFr> p_inv_row(
         v_full.begin() + static_cast<std::ptrdiff_t>(d_inv_c), v_full.end());
     const UnitResolvedViewOpening res_m =
-        unit_resolve_flat_view_opening(m_v, decl_m.meta, v2, batch_size_);
+        unit_resolve_flat_view_opening_ctx(m_v, decl_m.meta, v2, eval_ctx_);
 
     const UnitIpaProof open_in = read_ipa_proof(pr, res_in.p_col.size());
     const UnitIpaProof open_out = read_ipa_proof(pr, res_out.p_col.size());
@@ -1461,6 +1621,140 @@ void UnitRecordVerifierSession::verify_rescale(
     if (reserved_zero != 0U) {
         throw UnitProofError("ERR_UNSUPPORTED_FLAGS", "REC_RESCALE reserved_zero != 0");
     }
+
+    // VLUNIT v1.1 two-limb remainder rescale (scale_s == 1048576 = 2^20).
+    if (scale_s == kUnitS2ProbScaleP) {
+        if (!eval_ctx_.is_v11) {
+            throw UnitProofError("ERR_VIEW_MISMATCH",
+                                 "two-limb REC_RESCALE (scale_s=1048576) requires VLUNIT v1.1");
+        }
+        const UnitTensorView in_v = UnitTensorView::deserialize(pr);
+        const UnitTensorView q_v = UnitTensorView::deserialize(pr);
+        const UnitTensorView rem_v = UnitTensorView::deserialize(pr);
+        const UnitTensorView rlo_v = UnitTensorView::deserialize(pr);
+        const UnitTensorView rhi_v = UnitTensorView::deserialize(pr);
+        const UnitTensorView ql_v = UnitTensorView::deserialize(pr);
+        if (M == 0U || N == 0U || quotient_limbs != 4U ||
+            rem_v.is_public_sentinel() || rlo_v.is_public_sentinel() ||
+            rhi_v.is_public_sentinel() || ql_v.is_public_sentinel() ||
+            rem_v.view_mode != kViewDirect || rem_v.is_transposed() ||
+            rlo_v.view_mode != kViewDirect || rlo_v.is_transposed() ||
+            rhi_v.view_mode != kViewDirect || rhi_v.is_transposed() ||
+            ql_v.view_mode != kViewDirect || ql_v.is_transposed()) {
+            throw UnitProofError("ERR_VIEW_MISMATCH",
+                                 "invalid two-limb REC_RESCALE parameters or views");
+        }
+        if (srec != nullptr) {
+            if (M != srec->rows || N != srec->cols || scale_s != srec->rs_scale_s ||
+                quotient_limbs != srec->rs_quotient_limbs ||
+                in_v != srec->rs_input || q_v != srec->rs_quotient ||
+                rem_v != srec->rs_remainder || rlo_v != srec->rs_r_lo ||
+                rhi_v != srec->rs_r_hi || ql_v != srec->rs_q_limbs) {
+                throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                                     "two-limb REC_RESCALE schedule mismatch");
+            }
+        }
+        const std::uint32_t Mp = (M == 1U) ? 1U : unit_next_pow2_u32(M);
+        const std::uint32_t Np = std::max<std::uint32_t>(2U, unit_next_pow2_u32(N));
+        const UnitTensorDecl& decl_rem = require_decl(rem_v.tensor_id);
+        const UnitTensorDecl& decl_rlo = require_decl(rlo_v.tensor_id);
+        const UnitTensorDecl& decl_rhi = require_decl(rhi_v.tensor_id);
+        const UnitTensorDecl& decl_ql = require_decl(ql_v.tensor_id);
+        auto check_mn = [&](const UnitTensorDecl& d, const char* nm) {
+            if (d.meta.layout_kind != static_cast<std::uint8_t>(UnitLayoutKind::Padded2D) ||
+                d.meta.logical_rows != M || d.meta.logical_cols != N ||
+                d.meta.phys_rows != Mp || d.meta.phys_cols != Np) {
+                throw UnitProofError("ERR_VIEW_MISMATCH",
+                                     std::string("two-limb REC_RESCALE ") + nm + " shape mismatch");
+            }
+        };
+        check_mn(decl_rem, "rem");
+        check_mn(decl_rlo, "r_lo");
+        check_mn(decl_rhi, "r_hi");
+        if (decl_ql.meta.layout_kind != static_cast<std::uint8_t>(UnitLayoutKind::Padded2D) ||
+            decl_ql.meta.logical_rows != 4U * Mp || decl_ql.meta.logical_cols != Np ||
+            decl_ql.meta.phys_rows != 4U * Mp || decl_ql.meta.phys_cols != Np) {
+            throw UnitProofError("ERR_VIEW_MISMATCH", "two-limb REC_RESCALE q_limbs shape mismatch");
+        }
+
+        const auto vin48 = in_v.encode48();
+        const auto vq48 = q_v.encode48();
+        const auto vrem48 = rem_v.encode48();
+        const auto vrlo48 = rlo_v.encode48();
+        const auto vrhi48 = rhi_v.encode48();
+        const auto vql48 = ql_v.encode48();
+        UnitByteWriter meta_w;
+        meta_w.write_u32(M);
+        meta_w.write_u32(N);
+        meta_w.write_u32(scale_s);
+        meta_w.write_u16(quotient_limbs);
+        meta_w.write_u16(reserved_zero);
+        meta_w.write_bytes(vin48.data(), vin48.size());
+        meta_w.write_bytes(vq48.data(), vq48.size());
+        meta_w.write_bytes(vrem48.data(), vrem48.size());
+        meta_w.write_bytes(vrlo48.data(), vrlo48.size());
+        meta_w.write_bytes(vrhi48.data(), vrhi48.size());
+        meta_w.write_bytes(vql48.data(), vql48.size());
+        fs_.absorb("rescale.meta", meta_w.buf.data(), meta_w.buf.size());
+
+        const UnitFr zero = fr_zero();
+        const std::vector<UnitAffineTermSpec> eq_terms = {
+            {fr_one(), in_v},
+            {fr_neg(fr_from_u64(scale_s)), q_v},
+            {fr_neg(fr_one()), rem_v},
+        };
+        verify_affine_body(pr, "rescale.eq.", &M, &N, &zero, &eq_terms);
+
+        const UnitFr half_s = fr_from_u64(524288ULL);
+        const std::vector<UnitAffineTermSpec> rem_terms = {
+            {fr_one(), rem_v},
+            {fr_neg(fr_one()), rlo_v},
+            {fr_neg(fr_from_u64(65536ULL)), rhi_v},
+        };
+        verify_affine_body(pr, "rescale.rem_decomp.", &M, &N, &half_s, &rem_terms);
+
+        const std::uint32_t rlo_N = 65536U;
+        const std::int32_t zero_low = 0;
+        std::uint32_t exp_rlo_D = 0;
+        const UnitTensorView exp_rlo_qv =
+            unit_make_lookup_query_view(decl_rlo.meta, rlo_N, fr_zero(), exp_rlo_D);
+        const UnitTensorView exp_rlo_mv =
+            srec ? view_direct(srec->rs_r_lo_mult_tid) : UnitTensorView{};
+        verify_lookup_range_body(pr, "rescale.rem_lo.", &exp_rlo_D, &rlo_N, &zero_low,
+                                 &exp_rlo_qv, srec ? &exp_rlo_mv : nullptr);
+
+        const std::uint32_t rhi_N = 16U;
+        std::uint32_t exp_rhi_D = 0;
+        const UnitTensorView exp_rhi_qv =
+            unit_make_lookup_query_view(decl_rhi.meta, rhi_N, fr_zero(), exp_rhi_D);
+        const UnitTensorView exp_rhi_mv =
+            srec ? view_direct(srec->rs_r_hi_mult_tid) : UnitTensorView{};
+        verify_lookup_range_body(pr, "rescale.rem_hi.", &exp_rhi_D, &rhi_N, &zero_low,
+                                 &exp_rhi_qv, srec ? &exp_rhi_mv : nullptr);
+
+        const UnitFr offset_2p63 = fr_from_u64(1ULL << 63);
+        std::vector<UnitAffineTermSpec> qrec_terms;
+        qrec_terms.reserve(5U);
+        qrec_terms.push_back({fr_one(), q_v});
+        const UnitFr base16 = fr_from_u64(65536ULL);
+        UnitFr pow_val = fr_one();
+        for (std::uint16_t l = 0; l < quotient_limbs; ++l) {
+            qrec_terms.push_back({fr_neg(pow_val), view_row_select(ql_v.tensor_id, l, Mp)});
+            pow_val = fr_mul(pow_val, base16);
+        }
+        verify_affine_body(pr, "rescale.ql_eq.", &M, &N, &offset_2p63, &qrec_terms);
+
+        const std::uint32_t ql_N = 65536U;
+        std::uint32_t exp_ql_D = 0;
+        const UnitTensorView exp_ql_qv =
+            unit_make_lookup_query_view(decl_ql.meta, ql_N, fr_zero(), exp_ql_D);
+        const UnitTensorView exp_ql_mv =
+            srec ? view_direct(srec->rs_ql_mult_tid) : UnitTensorView{};
+        verify_lookup_range_body(pr, "rescale.ql_range.", &exp_ql_D, &ql_N, &zero_low,
+                                 &exp_ql_qv, srec ? &exp_ql_mv : nullptr);
+        return;
+    }
+
     const UnitTensorView in_v = UnitTensorView::deserialize(pr);
     const UnitTensorView q_v = UnitTensorView::deserialize(pr);
     const UnitTensorView rem_v = UnitTensorView::deserialize(pr);
@@ -1555,6 +1849,190 @@ void UnitRecordVerifierSession::verify_rescale(
         srec ? view_direct(srec->rs_ql_mult_tid) : UnitTensorView{};
     verify_lookup_range_body(pr, "rs.qlimb.", &exp_ql_D, &ql_table_N, &ql_table_low,
                              &exp_ql_qv, srec ? &exp_ql_mv : nullptr);
+}
+
+void UnitRecordVerifierSession::verify_layer_boundary(
+    UnitByteReader& pr,
+    const UnitScheduledRecord* srec) {
+    if (!eval_ctx_.is_v11) {
+        throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                             "REC_LAYER_BOUNDARY is reserved in VLUNIT v1.0");
+    }
+    if (pr.remaining() < 24U) {
+        throw UnitProofError("ERR_RECORD_FRAMING", "truncated REC_LAYER_BOUNDARY");
+    }
+    std::uint8_t raw24[24];
+    UnitByteReader copy = pr;
+    copy.read_bytes(raw24, 24U, "ERR_RECORD_FRAMING");
+
+    const std::uint32_t left_layer = pr.read_u32();
+    const std::uint32_t right_layer = pr.read_u32();
+    const std::uint32_t fwd_left_tid = pr.read_u32();
+    const std::uint32_t fwd_right_tid = pr.read_u32();
+    const std::uint32_t bwd_left_tid = pr.read_u32();
+    const std::uint32_t bwd_right_tid = pr.read_u32();
+
+    if (right_layer != left_layer + 1U || right_layer >= num_layers_ ||
+        fwd_left_tid != fwd_right_tid || bwd_left_tid != bwd_right_tid) {
+        throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                             "REC_LAYER_BOUNDARY invalid layer/tid linkage");
+    }
+    if (srec != nullptr) {
+        if (left_layer != srec->lb_left_layer ||
+            right_layer != srec->lb_right_layer ||
+            fwd_left_tid != srec->lb_fwd_tid ||
+            bwd_left_tid != srec->lb_bwd_tid) {
+            throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                                 "REC_LAYER_BOUNDARY schedule mismatch");
+        }
+    }
+    const UnitTensorDecl& df = require_decl(fwd_left_tid);
+    const UnitTensorDecl& db = require_decl(bwd_left_tid);
+    if (df.meta.role_id != kRoleBoundaryH || db.meta.role_id != kRoleBoundaryGH ||
+        df.meta.logical_rows != eval_ctx_.batch_size * eval_ctx_.seq_len ||
+        df.meta.logical_cols != eval_ctx_.hidden_dim ||
+        db.meta.logical_rows != eval_ctx_.batch_size * eval_ctx_.seq_len ||
+        db.meta.logical_cols != eval_ctx_.hidden_dim) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "REC_LAYER_BOUNDARY referenced decls do not match boundary H/GH");
+    }
+    fs_.absorb("boundary.link", raw24, 24U);
+}
+
+void UnitRecordVerifierSession::verify_embed_row_select(
+    UnitByteReader& pr,
+    const UnitScheduledRecord* srec) {
+    if (!eval_ctx_.is_v11) {
+        throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                             "REC_EMBED_ROW_SELECT is unsupported in VLUNIT v1.0");
+    }
+    const std::uint32_t embed_tid = pr.read_u32();
+    const std::uint32_t out_tid = pr.read_u32();
+    const std::uint32_t T = pr.read_u32();
+    const std::uint32_t D = pr.read_u32();
+    const std::uint32_t V = pr.read_u32();
+
+    const std::uint32_t exp_T = eval_ctx_.batch_size * eval_ctx_.seq_len;
+    if (embed_tid != 0U || out_tid != 3U ||
+        T != exp_T || D != eval_ctx_.hidden_dim || V != eval_ctx_.vocab_size ||
+        token_ids_.size() != T) {
+        throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                             "REC_EMBED_ROW_SELECT metadata mismatch");
+    }
+    if (srec != nullptr) {
+        if (embed_tid != srec->emb_tid || out_tid != srec->emb_out_tid ||
+            T != srec->emb_T || D != srec->emb_D || V != srec->emb_V) {
+            throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                                 "REC_EMBED_ROW_SELECT schedule mismatch");
+        }
+    }
+
+    const UnitTensorDecl& decl_emb = require_decl(embed_tid);
+    const UnitTensorDecl& decl_out = require_decl(out_tid);
+    if (decl_emb.meta.logical_rows != V || decl_emb.meta.logical_cols != D ||
+        decl_out.meta.logical_rows != T || decl_out.meta.logical_cols != D) {
+        throw UnitProofError("ERR_VIEW_MISMATCH",
+                             "REC_EMBED_ROW_SELECT tensor shape mismatch");
+    }
+
+    UnitByteWriter meta_w;
+    meta_w.write_u32(embed_tid);
+    meta_w.write_u32(out_tid);
+    meta_w.write_u32(T);
+    meta_w.write_u32(D);
+    meta_w.write_u32(V);
+    fs_.absorb("embed.meta", meta_w.buf.data(), meta_w.buf.size());
+
+    UnitByteWriter tok_w;
+    tok_w.buf.reserve(static_cast<std::size_t>(T) * 4U);
+    for (std::uint32_t tok : token_ids_) tok_w.write_u32(tok);
+    const std::array<std::uint8_t, 32> tok_sha =
+        unit_sha256_bytes(tok_w.buf.data(), tok_w.buf.size());
+    fs_.absorb("embed.tokens_sha256", tok_sha.data(), tok_sha.size());
+
+    const std::uint32_t d_t = unit_log2_pow2(T);
+    const std::uint32_t d_d = unit_log2_pow2(D);
+    const std::vector<UnitFr> r_pos = fs_.challenge("embed.r_pos", d_t);
+    const std::vector<UnitFr> r_col = fs_.challenge("embed.r_col", d_d);
+
+    // Sparse row commitment aggregation C_agg = sum_{v: alpha_v != 0} [alpha_v] C_{W_embed, v}.
+    const std::vector<UnitFr> w_pos = unit_mle_weights(r_pos);
+    std::map<std::uint32_t, UnitFr> sparse_alpha;
+    for (std::uint32_t t = 0; t < T; ++t) {
+        const std::uint32_t v = token_ids_[t];
+        if (v >= V || v >= decl_emb.row_commitments.size()) {
+            throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                                 "REC_EMBED_ROW_SELECT token_id out of vocab bounds");
+        }
+        auto it = sparse_alpha.find(v);
+        if (it == sparse_alpha.end()) {
+            sparse_alpha.emplace(v, w_pos[t]);
+        } else {
+            it->second = fr_add(it->second, w_pos[t]);
+        }
+    }
+    std::vector<UnitG1Affine> agg_pts;
+    std::vector<UnitFr> agg_scalars;
+    agg_pts.reserve(sparse_alpha.size());
+    agg_scalars.reserve(sparse_alpha.size());
+    for (const auto& kv : sparse_alpha) {
+        if (!fr_is_zero(kv.second)) {
+            agg_pts.push_back(decl_emb.row_commitments[kv.first]);
+            agg_scalars.push_back(kv.second);
+        }
+    }
+    const UnitG1Affine C_agg =
+        agg_pts.empty() ? g1_infinity() : g1_msm(agg_pts, agg_scalars);
+
+    const UnitIpaProof open_out = read_ipa_proof(pr, d_d);
+    const UnitIpaProof open_emb = read_ipa_proof(pr, d_d);
+
+    UnitByteWriter out_target_w;
+    out_target_w.write_u32(out_tid);
+    verify_ipa_registered_bytes("embed.open_out",
+                                out_target_w.buf.data(), out_target_w.buf.size(),
+                                out_tid, r_col, r_pos, open_out);
+
+    const std::uint32_t inline_id = static_cast<std::uint32_t>(inline_rows_.size());
+    inline_rows_.push_back(std::vector<UnitG1Affine>{C_agg});
+    UnitByteWriter emb_target_w;
+    static const char kAggPrefix[] = "embed.agg";
+    emb_target_w.write_bytes(kAggPrefix, sizeof(kAggPrefix) - 1U);
+    emb_target_w.write_u32(embed_tid);
+    verify_ipa_inline_bytes("embed.open_emb",
+                            emb_target_w.buf.data(), emb_target_w.buf.size(),
+                            inline_id, r_col, {}, open_emb);
+
+    if (open_out.claim != open_emb.claim) {
+        throw UnitProofError("ERR_PERM_MISMATCH",
+                             "REC_EMBED_ROW_SELECT y_out != y_emb");
+    }
+}
+
+void UnitRecordVerifierSession::finalize_and_check_v11(
+    std::uint32_t record_count,
+    const std::array<std::uint8_t, 32>& expected_transcript_digest) {
+    if (!eval_ctx_.is_v11) {
+        throw UnitProofError("ERR_UNSUPPORTED_SCOPE",
+                             "finalize_and_check_v11 requires VLUNIT v1.1 session");
+    }
+    if (next_seq_ != record_count) {
+        throw UnitProofError("ERR_RECORD_FRAMING",
+                             "processed record count != header record_count");
+    }
+    if (batch_ipa_ && ipa_batch_.size() > 0U) {
+        ipa_batch_.verify_all_stage_prevalidated(
+            statement_sha256_, num_layers_ + 2U, fs_.state(),
+            registered_rows_, inline_rows_, G_col_, U_ipa_);
+        ipa_batch_.clear();
+    }
+    UnitByteWriter rc_w;
+    rc_w.write_u32(record_count);
+    fs_.absorb("summary.record_count", rc_w.buf.data(), rc_w.buf.size());
+    if (fs_.state() != expected_transcript_digest) {
+        throw UnitProofError("ERR_TRANSCRIPT_DIGEST",
+                             "replayed transcript digest != footer.transcript_digest");
+    }
 }
 
 void UnitRecordVerifierSession::finalize_and_check(
@@ -1684,6 +2162,324 @@ UnitVerifyResult UnitRecordVerifierSession::verify_unit_proof_bytes_internal(
     return res;
 }
 
+namespace {
+
+bool is_v11_statement_magic(const std::uint8_t* data, std::size_t len) noexcept {
+    return len >= 8U &&
+           std::memcmp(data, kUnitStatementMagicV11.data(), 8U) == 0;
+}
+
+void read_exact_fd(int fd, std::uint8_t* dst, std::size_t n, const char* err_code) {
+    std::size_t got = 0;
+    while (got < n) {
+        const ssize_t r = ::read(fd, dst + got, n - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            throw UnitProofError("ERR_IO", "failed reading streaming proof file");
+        }
+        if (r == 0) {
+            throw UnitProofError(err_code, "unexpected EOF while reading streaming proof file");
+        }
+        got += static_cast<std::size_t>(r);
+    }
+}
+
+void pread_exact_fd(int fd, std::uint8_t* dst, std::size_t n, std::uint64_t offset,
+                    const char* err_code) {
+    std::size_t got = 0;
+    while (got < n) {
+        const ssize_t r = ::pread(fd, dst + got, n - got,
+                                  static_cast<off_t>(offset + got));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            throw UnitProofError("ERR_IO", "failed pread on streaming proof file");
+        }
+        if (r == 0) {
+            throw UnitProofError(err_code, "unexpected EOF during pread");
+        }
+        got += static_cast<std::size_t>(r);
+    }
+}
+
+}  // namespace
+
+UnitVerifyResult UnitRecordVerifierSession::verify_v11_proof_bytes_internal(
+    const std::vector<std::uint8_t>& statement_bytes,
+    const std::vector<std::uint8_t>& proof_bytes,
+    const std::vector<UnitG1Affine>* G_col_opt,
+    const UnitG1Affine* U_ipa_opt,
+    bool batch_ipa,
+    std::int64_t t0_ns) {
+    const UnitStatementV11 stmt =
+        UnitStatementV11::deserialize(statement_bytes.data(), statement_bytes.size());
+    const std::array<std::uint8_t, 32> stmt_sha =
+        unit_sha256_bytes(statement_bytes.data(), statement_bytes.size());
+
+    UnitByteReader pr(proof_bytes.data(), proof_bytes.size());
+    const UnitProofHeader hdr = UnitProofHeader::deserialize_v11(pr);
+    if (hdr.flags != stmt.flags) {
+        throw UnitProofError("ERR_UNSUPPORTED_FLAGS", "proof flags != statement flags");
+    }
+    if (hdr.statement_sha256 != stmt_sha) {
+        throw UnitProofError("ERR_STATEMENT_HASH_MISMATCH",
+                             "proof statement_sha256 != SHA256(statement)");
+    }
+    const std::uint32_t expected_records = count_s2_unit_records(stmt.cfg);
+    if (hdr.record_count != expected_records) {
+        throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                             "v1.1 proof record_count != deterministic schedule count");
+    }
+
+    const std::size_t body_start = pr.pos();
+    if (pr.remaining() < hdr.body_byte_length) {
+        throw UnitProofError("ERR_RECORD_FRAMING", "proof truncated before body_byte_length");
+    }
+    const std::size_t after_body =
+        pr.remaining() - static_cast<std::size_t>(hdr.body_byte_length);
+    if (after_body < 40U) {
+        throw UnitProofError("ERR_RECORD_FRAMING", "proof truncated before VLUEOF v1.1 footer");
+    }
+    if (after_body > 40U) {
+        throw UnitProofError("ERR_TRAILING_BYTES",
+                             "unexpected trailing bytes after VLUEOF v1.1 footer: " +
+                                 std::to_string(after_body - 40U));
+    }
+    UnitProofFooter footer{};
+    {
+        UnitByteReader footer_peek(
+            proof_bytes.data() + body_start + static_cast<std::size_t>(hdr.body_byte_length),
+            40U);
+        footer = UnitProofFooter::deserialize_v11(footer_peek);
+        footer_peek.expect_eof();
+    }
+
+    std::vector<UnitG1Affine> derived_G_col;
+    UnitG1Affine derived_U_ipa{};
+    const std::vector<UnitG1Affine>* G_col_use = G_col_opt;
+    const UnitG1Affine* U_ipa_use = U_ipa_opt;
+    if (G_col_use == nullptr || U_ipa_use == nullptr) {
+        derived_G_col = derive_safe_generators(
+            stmt.generator_suite_id, "hyrax-col", kUnitMaxPhysCols);
+        derived_U_ipa = derive_safe_generator(
+            stmt.generator_suite_id, "hyrax-ipa-u", 0ULL);
+        G_col_use = &derived_G_col;
+        U_ipa_use = &derived_U_ipa;
+    }
+
+    UnitRecordVerifierSession session(
+        PrevalidatedStatementTag{}, stmt_sha, stmt, *G_col_use, *U_ipa_use, batch_ipa);
+    UnitByteReader body_reader(
+        proof_bytes.data() + body_start,
+        static_cast<std::size_t>(hdr.body_byte_length));
+
+    std::uint32_t next_tid = stmt.cfg.boundary_count();
+    std::uint32_t next_seq = 0U;
+    auto run_stage = [&](const UnitS2StageSchedule& stg) {
+        for (const UnitScheduledRecord& srec : stg.records) {
+            session.verify_next_frame(body_reader, &srec);
+        }
+        session.flush_v11_stage_and_evict(stg.stage_idx);
+    };
+
+    run_stage(build_s2_embed_schedule(stmt.cfg, next_tid, next_seq));
+    for (std::uint32_t l = 0; l < stmt.cfg.num_layers; ++l) {
+        run_stage(build_s2_layer_schedule(stmt.cfg, l, next_tid, next_seq));
+    }
+    run_stage(build_s2_head_ce_schedule(stmt.cfg, stmt.loss_mean_q, next_tid, next_seq));
+
+    if (body_reader.remaining() != 0U) {
+        throw UnitProofError("ERR_RECORD_FRAMING",
+                             "v1.1 record stream byte length != header.body_byte_length");
+    }
+    session.finalize_and_check_v11(hdr.record_count, footer.transcript_digest);
+
+    UnitVerifyResult res{};
+    res.record_count = hdr.record_count;
+    res.ipa_opening_count = session.ipa_opening_count();
+    res.transcript_digest_hex = session.transcript().digest_hex();
+    const std::int64_t t1_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            Clock::now().time_since_epoch()).count();
+    res.verify_s = static_cast<double>(t1_ns - t0_ns) * 1e-9;
+    return res;
+}
+
+UnitVerifyResult UnitRecordVerifierSession::verify_v11_proof_files_internal(
+    const std::vector<std::uint8_t>& stmt_bytes,
+    const std::string& proof_path,
+    const std::vector<UnitG1Affine>* G_col_opt,
+    const UnitG1Affine* U_ipa_opt,
+    bool batch_ipa,
+    std::int64_t t0_ns) {
+    const UnitStatementV11 stmt =
+        UnitStatementV11::deserialize(stmt_bytes.data(), stmt_bytes.size());
+    const std::array<std::uint8_t, 32> stmt_sha =
+        unit_sha256_bytes(stmt_bytes.data(), stmt_bytes.size());
+
+    if (proof_path.empty()) {
+        throw UnitProofError("ERR_IO", "empty proof file path");
+    }
+    struct FdGuard {
+        int fd = -1;
+        ~FdGuard() noexcept {
+            if (fd >= 0) ::close(fd);
+        }
+    } guard;
+    int open_flags = O_RDONLY | O_NONBLOCK;
+#ifdef O_CLOEXEC
+    open_flags |= O_CLOEXEC;
+#endif
+    do {
+        guard.fd = ::open(proof_path.c_str(), open_flags);
+    } while (guard.fd < 0 && errno == EINTR);
+    if (guard.fd < 0) {
+        throw UnitProofError("ERR_IO", "failed to open proof file for reading: " + proof_path);
+    }
+    struct stat st{};
+    if (::fstat(guard.fd, &st) != 0) {
+        throw UnitProofError("ERR_IO", "failed to stat proof file: " + proof_path);
+    }
+    if (!S_ISREG(st.st_mode)) {
+        throw UnitProofError("ERR_IO", "proof path is not a regular file: " + proof_path);
+    }
+    constexpr std::uint64_t kMaxStreamProofBytes = 16ULL << 30;
+    if (st.st_size < 0 || static_cast<std::uint64_t>(st.st_size) > kMaxStreamProofBytes) {
+        throw UnitProofError("ERR_BOUNDS", "proof file size exceeds 16 GiB limit");
+    }
+    const std::uint64_t file_size = static_cast<std::uint64_t>(st.st_size);
+
+    // Read & validate 56-byte VLUPRF\x01\x01 header first.
+    if (file_size < 56ULL) {
+        throw UnitProofError("ERR_MAGIC_OR_VERSION", "proof file shorter than 56-byte header");
+    }
+    std::uint8_t hdr_raw[56];
+    read_exact_fd(guard.fd, hdr_raw, 56U, "ERR_MAGIC_OR_VERSION");
+    UnitByteReader hdr_r(hdr_raw, 56U);
+    const UnitProofHeader hdr = UnitProofHeader::deserialize_v11(hdr_r);
+    if (hdr.flags != stmt.flags) {
+        throw UnitProofError("ERR_UNSUPPORTED_FLAGS", "proof flags != statement flags");
+    }
+    if (hdr.statement_sha256 != stmt_sha) {
+        throw UnitProofError("ERR_STATEMENT_HASH_MISMATCH",
+                             "proof statement_sha256 != SHA256(statement)");
+    }
+    const std::uint32_t expected_records = count_s2_unit_records(stmt.cfg);
+    if (hdr.record_count != expected_records) {
+        throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                             "v1.1 proof record_count != deterministic schedule count");
+    }
+    if (hdr.body_byte_length > file_size - 56ULL) {
+        throw UnitProofError("ERR_RECORD_FRAMING", "proof truncated before body_byte_length");
+    }
+    const std::uint64_t after_body = (file_size - 56ULL) - hdr.body_byte_length;
+    if (after_body < 40ULL) {
+        throw UnitProofError("ERR_RECORD_FRAMING", "proof truncated before VLUEOF v1.1 footer");
+    }
+    if (after_body > 40ULL) {
+        throw UnitProofError("ERR_TRAILING_BYTES",
+                             "unexpected trailing bytes after VLUEOF v1.1 footer: " +
+                                 std::to_string(after_body - 40ULL));
+    }
+    // Fail-closed peek of 40-byte VLUEOF\x01\x01 footer BEFORE deriving suite-1 generators.
+    std::uint8_t ftr_peek_raw[40];
+    pread_exact_fd(guard.fd, ftr_peek_raw, 40U, 56ULL + hdr.body_byte_length,
+                   "ERR_RECORD_FRAMING");
+    {
+        UnitByteReader ftr_r(ftr_peek_raw, 40U);
+        (void)UnitProofFooter::deserialize_v11(ftr_r);
+    }
+
+    std::vector<UnitG1Affine> derived_G_col;
+    UnitG1Affine derived_U_ipa{};
+    const std::vector<UnitG1Affine>* G_col_use = G_col_opt;
+    const UnitG1Affine* U_ipa_use = U_ipa_opt;
+    if (G_col_use == nullptr || U_ipa_use == nullptr) {
+        derived_G_col = derive_safe_generators(
+            stmt.generator_suite_id, "hyrax-col", kUnitMaxPhysCols);
+        derived_U_ipa = derive_safe_generator(
+            stmt.generator_suite_id, "hyrax-ipa-u", 0ULL);
+        G_col_use = &derived_G_col;
+        U_ipa_use = &derived_U_ipa;
+    }
+
+    UnitRecordVerifierSession session(
+        PrevalidatedStatementTag{}, stmt_sha, stmt, *G_col_use, *U_ipa_use, batch_ipa);
+
+    constexpr std::uint32_t kMaxSingleFramePayload = 256U << 20;  // 256 MiB
+    std::uint64_t body_remaining = hdr.body_byte_length;
+    std::vector<std::uint8_t> frame_buf;
+    std::uint32_t next_tid = stmt.cfg.boundary_count();
+    std::uint32_t next_seq = 0U;
+
+    auto run_stage_stream = [&](const UnitS2StageSchedule& stg) {
+        for (const UnitScheduledRecord& srec : stg.records) {
+            if (body_remaining < 12ULL) {
+                throw UnitProofError("ERR_RECORD_FRAMING",
+                                     "truncated record frame header in stream");
+            }
+            std::uint8_t fhdr_raw[12];
+            read_exact_fd(guard.fd, fhdr_raw, 12U, "ERR_RECORD_FRAMING");
+            body_remaining -= 12ULL;
+            UnitByteReader fhdr_r(fhdr_raw, 12U);
+            const UnitRecordFrameHeader fhdr = UnitRecordFrameHeader::deserialize(fhdr_r);
+            if (fhdr.payload_len > body_remaining ||
+                fhdr.payload_len > kMaxSingleFramePayload) {
+                throw UnitProofError("ERR_RECORD_FRAMING",
+                                     "record payload_len exceeds remaining body or cap");
+            }
+            frame_buf.resize(fhdr.payload_len);
+            if (fhdr.payload_len > 0U) {
+                read_exact_fd(guard.fd, frame_buf.data(), fhdr.payload_len,
+                              "ERR_RECORD_FRAMING");
+                body_remaining -= fhdr.payload_len;
+            }
+            session.verify_next_frame_from_parts(
+                fhdr, frame_buf.data(), frame_buf.size(), &srec);
+        }
+        session.flush_v11_stage_and_evict(stg.stage_idx);
+    };
+
+    run_stage_stream(build_s2_embed_schedule(stmt.cfg, next_tid, next_seq));
+    for (std::uint32_t l = 0; l < stmt.cfg.num_layers; ++l) {
+        run_stage_stream(build_s2_layer_schedule(stmt.cfg, l, next_tid, next_seq));
+    }
+    run_stage_stream(build_s2_head_ce_schedule(stmt.cfg, stmt.loss_mean_q, next_tid, next_seq));
+
+    if (body_remaining != 0ULL) {
+        throw UnitProofError("ERR_RECORD_FRAMING",
+                             "v1.1 stream record byte length != header.body_byte_length");
+    }
+    std::uint8_t ftr_raw[40];
+    read_exact_fd(guard.fd, ftr_raw, 40U, "ERR_RECORD_FRAMING");
+    std::uint8_t extra = 0;
+    ssize_t tail_r = 0;
+    do {
+        tail_r = ::read(guard.fd, &extra, 1U);
+    } while (tail_r < 0 && errno == EINTR);
+    if (tail_r < 0) {
+        throw UnitProofError("ERR_IO", "failed checking EOF on streaming proof file");
+    }
+    if (tail_r > 0) {
+        throw UnitProofError("ERR_TRAILING_BYTES",
+                             "unexpected trailing bytes after VLUEOF v1.1 footer");
+    }
+    UnitByteReader ftr_r(ftr_raw, 40U);
+    const UnitProofFooter footer = UnitProofFooter::deserialize_v11(ftr_r);
+    ftr_r.expect_eof();
+
+    session.finalize_and_check_v11(hdr.record_count, footer.transcript_digest);
+
+    UnitVerifyResult res{};
+    res.record_count = hdr.record_count;
+    res.ipa_opening_count = session.ipa_opening_count();
+    res.transcript_digest_hex = session.transcript().digest_hex();
+    const std::int64_t t1_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            Clock::now().time_since_epoch()).count();
+    res.verify_s = static_cast<double>(t1_ns - t0_ns) * 1e-9;
+    return res;
+}
+
 UnitVerifyResult unit_verify_unit_proof_bytes(
     const std::vector<std::uint8_t>& statement_bytes,
     const std::vector<std::uint8_t>& proof_bytes,
@@ -1693,6 +2489,10 @@ UnitVerifyResult unit_verify_unit_proof_bytes(
     const std::int64_t t0_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             Clock::now().time_since_epoch()).count();
+    if (is_v11_statement_magic(statement_bytes.data(), statement_bytes.size())) {
+        return UnitRecordVerifierSession::verify_v11_proof_bytes_internal(
+            statement_bytes, proof_bytes, &G_col, &U_ipa, batch_ipa, t0_ns);
+    }
     return UnitRecordVerifierSession::verify_unit_proof_bytes_internal(
         statement_bytes, proof_bytes, &G_col, &U_ipa, batch_ipa, t0_ns);
 }
@@ -1707,6 +2507,10 @@ UnitVerifyResult unit_verify_unit_proof_files(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             Clock::now().time_since_epoch()).count();
     const std::vector<std::uint8_t> stmt_bytes = unit_read_file_bytes(statement_path);
+    if (is_v11_statement_magic(stmt_bytes.data(), stmt_bytes.size())) {
+        return UnitRecordVerifierSession::verify_v11_proof_files_internal(
+            stmt_bytes, proof_path, &G_col, &U_ipa, batch_ipa, t0_ns);
+    }
     const std::vector<std::uint8_t> proof_bytes = unit_read_file_bytes(proof_path);
     return UnitRecordVerifierSession::verify_unit_proof_bytes_internal(
         stmt_bytes, proof_bytes, &G_col, &U_ipa, batch_ipa, t0_ns);
@@ -1719,6 +2523,10 @@ UnitVerifyResult unit_verify_unit_proof_bytes_auto_suite(
     const std::int64_t t0_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             Clock::now().time_since_epoch()).count();
+    if (is_v11_statement_magic(statement_bytes.data(), statement_bytes.size())) {
+        return UnitRecordVerifierSession::verify_v11_proof_bytes_internal(
+            statement_bytes, proof_bytes, nullptr, nullptr, batch_ipa, t0_ns);
+    }
     return UnitRecordVerifierSession::verify_unit_proof_bytes_internal(
         statement_bytes, proof_bytes, nullptr, nullptr, batch_ipa, t0_ns);
 }
@@ -1731,6 +2539,10 @@ UnitVerifyResult unit_verify_unit_proof_files_auto_suite(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             Clock::now().time_since_epoch()).count();
     const std::vector<std::uint8_t> stmt_bytes = unit_read_file_bytes(statement_path);
+    if (is_v11_statement_magic(stmt_bytes.data(), stmt_bytes.size())) {
+        return UnitRecordVerifierSession::verify_v11_proof_files_internal(
+            stmt_bytes, proof_path, nullptr, nullptr, batch_ipa, t0_ns);
+    }
     const std::vector<std::uint8_t> proof_bytes = unit_read_file_bytes(proof_path);
     return UnitRecordVerifierSession::verify_unit_proof_bytes_internal(
         stmt_bytes, proof_bytes, nullptr, nullptr, batch_ipa, t0_ns);

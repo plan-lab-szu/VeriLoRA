@@ -846,9 +846,26 @@ std::vector<UnitTensorView> unit_scheduled_relation_operands(
             views.push_back(srec.rs_input);
             views.push_back(srec.rs_quotient);
             views.push_back(srec.rs_remainder);
-            views.push_back(srec.rs_q_limbs);
-            views.push_back(view_direct(srec.rs_rem_mult_tid));
-            views.push_back(view_direct(srec.rs_ql_mult_tid));
+            if (srec.rs_scale_s == kUnitS2ProbScaleP) {
+                views.push_back(srec.rs_r_lo);
+                views.push_back(srec.rs_r_hi);
+                views.push_back(srec.rs_q_limbs);
+                views.push_back(view_direct(srec.rs_r_lo_mult_tid));
+                views.push_back(view_direct(srec.rs_r_hi_mult_tid));
+                views.push_back(view_direct(srec.rs_ql_mult_tid));
+            } else {
+                views.push_back(srec.rs_q_limbs);
+                views.push_back(view_direct(srec.rs_rem_mult_tid));
+                views.push_back(view_direct(srec.rs_ql_mult_tid));
+            }
+            break;
+        case kRecLayerBoundary:
+            views.push_back(view_direct(srec.lb_fwd_tid));
+            views.push_back(view_direct(srec.lb_bwd_tid));
+            break;
+        case kRecEmbedRowSelect:
+            views.push_back(view_direct(srec.emb_tid));
+            views.push_back(view_direct(srec.emb_out_tid));
             break;
         default:
             throw UnitProofError("ERR_UNEXPECTED_RECORD",

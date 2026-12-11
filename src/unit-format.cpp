@@ -22,6 +22,13 @@ const std::array<std::uint8_t, 8> kUnitProofMagic = {
 const std::array<std::uint8_t, 8> kUnitEofMagic = {
     'V', 'L', 'U', 'E', 'O', 'F', 0x01U, 0x00U};
 
+const std::array<std::uint8_t, 8> kUnitStatementMagicV11 = {
+    'V', 'L', 'U', 'S', 'T', 'M', 0x01U, 0x01U};
+const std::array<std::uint8_t, 8> kUnitProofMagicV11 = {
+    'V', 'L', 'U', 'P', 'R', 'F', 0x01U, 0x01U};
+const std::array<std::uint8_t, 8> kUnitEofMagicV11 = {
+    'V', 'L', 'U', 'E', 'O', 'F', 0x01U, 0x01U};
+
 namespace {
 
 constexpr const char* kDigestExp =
@@ -34,6 +41,26 @@ constexpr const char* kDigestRopeCos =
     "41191e57df9a712f59a3dc5d1c71d38dca1720ca077a57c2d29b6d02459db9c9";
 constexpr const char* kDigestRopeSin =
     "cb067c8868184226de4cb19c6790e3743f7fb0c755b53ef0f5de284ff228230a";
+
+// Stage S2 (NUMERIC_SPEC v1 Section 2) SHA-256 digests.
+constexpr const char* kDigestExpLo4096 =
+    "4a7113f42c6a649ab94268ee27e344ce1d6c24e86c7cf05463134d8b8841363a";
+constexpr const char* kDigestExpHi4096 =
+    "586d0b11b728ecb0f59d07ceab2c1cd7c3eba1a0bda81ad0ece6dbd0d5ca5630";
+constexpr const char* kDigestExpHi16384 =
+    "dbfa0911c4cf9c9f40ce7a59aaf12310dbbc76bfdb60cae40ab4bed663d208ec";
+constexpr const char* kDigestSiluMid128 =
+    "43dc4501f0de9f0f2a3873750bc4d954d5083a67a5df31212b60e73cbb473acd";
+constexpr const char* kDigestSiluGradMid128 =
+    "8ce084ad341faa3322893c05a62b131c576ea2e35d733082f51ae965365f2ad0";
+constexpr const char* kDigestSiluHessMid128 =
+    "2bd380cd7354c3f95ab2e4dfa3c12d23d8a667b82c1c97052e380f3f84a7930f";
+constexpr const char* kDigestLogExp16 =
+    "1de4f1d2b1c417276ee9fe275c1306e02bd3477319d574b4a27e3cd0b3756111";
+constexpr const char* kDigestLogMantMid32768 =
+    "d084088a3ed69cfe94535995b32593fbfa5fd150334d50fd7eaa39995a98f514";
+constexpr const char* kDigestPow2_16 =
+    "17397618fd3a87c80377a1f9076683f648a826b6cdeda41d0ce89f6523403dee";
 
 void append_bits_lsb(std::vector<UnitFr>& dst, std::uint32_t value, std::uint32_t bits) {
     const UnitFr zero = fr_zero();
@@ -106,6 +133,10 @@ void UnitByteWriter::write_u64(std::uint64_t v) {
     for (int i = 0; i < 8; ++i) {
         buf.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xFFULL));
     }
+}
+
+void UnitByteWriter::write_i64(std::int64_t v) {
+    write_u64(static_cast<std::uint64_t>(v));
 }
 
 void UnitByteWriter::write_len_bytes(const std::vector<std::uint8_t>& bytes,
@@ -187,6 +218,10 @@ std::uint64_t UnitByteReader::read_u64(const char* err_code) {
         v |= (static_cast<std::uint64_t>(b[i]) << (8 * i));
     }
     return v;
+}
+
+std::int64_t UnitByteReader::read_i64(const char* err_code) {
+    return static_cast<std::int64_t>(read_u64(err_code));
 }
 
 std::vector<std::uint8_t> UnitByteReader::read_len_bytes(std::uint32_t max_len,
@@ -624,10 +659,333 @@ UnitStatement UnitStatement::deserialize_file(
     return deserialize(bytes.data(), bytes.size());
 }
 
+// ---- UnitS2Config & UnitStatementV11 (VLUSTM\x01\x01) ----
+
+std::uint32_t UnitS2Config::expected_attn_scale_q(std::uint32_t hd) {
+    if (hd < 2U || !unit_is_pow2(hd) || hd > 256U) {
+        throw UnitProofError("ERR_BOUNDS", "invalid head_dim for attn_scale_q");
+    }
+    return static_cast<std::uint32_t>(
+        std::llround(65536.0 / std::sqrt(static_cast<double>(hd))));
+}
+
+std::uint64_t UnitS2Config::default_rms_eps_den_raw(std::uint32_t d) {
+    if (d < 2U || !unit_is_pow2(d) || d > 32768U) {
+        throw UnitProofError("ERR_BOUNDS", "invalid hidden_dim for rms_eps_den_raw");
+    }
+    return static_cast<std::uint64_t>(
+        std::llround(static_cast<double>(d) * 65536.0 * 65536.0 * 1e-5));
+}
+
+void UnitS2Config::validate_bounds() const {
+    if (num_layers == 0U || num_layers > kUnitS2MaxLayers || layer_start != 0U) {
+        throw UnitProofError("ERR_BOUNDS", "v1.1 requires 1 <= num_layers <= 64 and layer_start == 0");
+    }
+    if (batch_size == 0U || !unit_is_pow2(batch_size) ||
+        seq_len < 2U || !unit_is_pow2(seq_len)) {
+        throw UnitProofError("ERR_BOUNDS", "v1.1 requires pow2 batch_size >= 1 and seq_len >= 2");
+    }
+    const std::uint64_t T =
+        static_cast<std::uint64_t>(batch_size) * static_cast<std::uint64_t>(seq_len);
+    if (T < 2ULL || T > 2048ULL || !unit_is_pow2(T)) {
+        throw UnitProofError("ERR_BOUNDS", "v1.1 requires T = B * S in [2, 2048] pow2");
+    }
+    if (!unit_is_pow2(hidden_dim) || hidden_dim < 2U || hidden_dim > 32768U ||
+        !unit_is_pow2(num_heads) || num_heads == 0U ||
+        !unit_is_pow2(head_dim) || head_dim < 2U || head_dim > 256U ||
+        static_cast<std::uint64_t>(num_heads) * static_cast<std::uint64_t>(head_dim) !=
+            static_cast<std::uint64_t>(hidden_dim) ||
+        !unit_is_pow2(lora_rank) || lora_rank < 2U || lora_rank > 64U) {
+        throw UnitProofError("ERR_BOUNDS", "v1.1 invalid hidden_dim/num_heads/head_dim/lora_rank");
+    }
+    if (ffn_dim < 2U || ffn_dim > 32768U || vocab_size < 2U || vocab_size > 32768U) {
+        throw UnitProofError("ERR_BOUNDS", "v1.1 ffn_dim or vocab_size out of [2, 32768]");
+    }
+    const std::uint64_t FF_p = unit_next_pow2_u32(ffn_dim);
+    const std::uint64_t V_p = unit_next_pow2_u32(vocab_size);
+    if (FF_p > 32768ULL || V_p > 32768ULL) {
+        throw UnitProofError("ERR_BOUNDS", "v1.1 padded FF_p or V_p exceeds 32768");
+    }
+    const std::uint64_t B = batch_size;
+    const std::uint64_t S = seq_len;
+    const std::uint64_t D = hidden_dim;
+    const std::uint64_t H = num_heads;
+    const std::uint64_t R = lora_rank;
+
+    // Physical row limits (Section 1.1).
+    if (4ULL * T > kUnitMaxPhysRows ||
+        4ULL * D > kUnitMaxPhysRows ||
+        4ULL * B * H * S > kUnitMaxPhysRows ||
+        8ULL * T > kUnitMaxPhysRows ||
+        V_p > kUnitMaxPhysRows ||
+        FF_p > kUnitMaxPhysRows) {
+        throw UnitProofError("ERR_BOUNDS", "v1.1 physical row count exceeds 65536");
+    }
+    // Joint element product limits covering 4-limb rescale & 2-limb radix16 (Section 1.1).
+    if (V_p * D > kUnitMaxPhysElems ||
+        4ULL * T * V_p > kUnitMaxPhysElems ||
+        D * FF_p > kUnitMaxPhysElems ||
+        4ULL * T * FF_p > kUnitMaxPhysElems ||
+        4ULL * T * D > kUnitMaxPhysElems ||
+        4ULL * D * R > kUnitMaxPhysElems ||
+        4ULL * B * H * S * S > kUnitMaxPhysElems) {
+        throw UnitProofError("ERR_BOUNDS", "v1.1 physical element product exceeds 2^26");
+    }
+
+    // Numeric spec constants (Section 2).
+    if (numeric_spec_version != kUnitS2NumericSpecVersion ||
+        fixed_point_q != kUnitS1FixedPointQ ||
+        prob_scale_p != kUnitS2ProbScaleP ||
+        rope_theta_num != kUnitS2RopeThetaNum) {
+        throw UnitProofError("ERR_UNSUPPORTED_SCOPE",
+                             "v1.1 numeric spec / fixed-point / RoPE parameters unsupported");
+    }
+    if (rms_eps_den_raw == 0ULL) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA", "v1.1 rms_eps_den_raw must be > 0");
+    }
+    if (attn_scale_q != expected_attn_scale_q(head_dim)) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "v1.1 attn_scale_q != llround(65536 / sqrt(head_dim))");
+    }
+}
+
+std::vector<UnitTensorMeta> unit_expected_v11_boundaries(const UnitS2Config& cfg) {
+    cfg.validate_bounds();
+    const std::uint32_t L = cfg.num_layers;
+    const std::uint32_t T = cfg.total_tokens();
+    const std::uint32_t D = cfg.hidden_dim;
+    const std::uint32_t FF = cfg.ffn_dim;
+    const std::uint32_t R = cfg.lora_rank;
+    const std::uint32_t V = cfg.vocab_size;
+
+    std::vector<UnitTensorMeta> out;
+    out.reserve(cfg.boundary_count());
+    auto push = [&](std::uint32_t tid, std::uint16_t role, std::uint16_t layer_idx,
+                    UnitLayoutKind layout, std::uint32_t rows, std::uint32_t cols) {
+        UnitTensorMeta m{};
+        m.tensor_id = tid;
+        m.role_id = role;
+        m.layer_idx = layer_idx;
+        m.layout_kind = static_cast<std::uint8_t>(layout);
+        m.logical_rows = rows;
+        m.logical_cols = cols;
+        unit_compute_phys_shape(layout, rows, cols, m.phys_rows, m.phys_cols);
+        out.push_back(m);
+    };
+
+    push(0U, kRoleWEmbed, kUnitLayerGlobal, UnitLayoutKind::Padded2D, V, D);
+    push(1U, kRoleWGammaFinal, kUnitLayerGlobal, UnitLayoutKind::Padded2D, 1U, D);
+    push(2U, kRoleWLmHead, kUnitLayerGlobal, UnitLayoutKind::Padded2D, V, D);
+    for (std::uint32_t l = 0; l <= L; ++l) {
+        push(cfg.tid_h(l), kRoleBoundaryH, kUnitLayerGlobal, UnitLayoutKind::Padded2D, T, D);
+    }
+    for (std::uint32_t l = 0; l <= L; ++l) {
+        push(cfg.tid_gh(l), kRoleBoundaryGH, kUnitLayerGlobal, UnitLayoutKind::Padded2D, T, D);
+    }
+    push(cfg.tid_loss_mean(), kRoleLossMean, kUnitLayerGlobal, UnitLayoutKind::Padded2D, 1U, 2U);
+
+    for (std::uint32_t l = 0; l < L; ++l) {
+        const std::uint32_t base = cfg.layer_base_tid(l);
+        const std::uint16_t l16 = static_cast<std::uint16_t>(l);
+        push(base + 0U, kRoleWGamma1, l16, UnitLayoutKind::Padded2D, 1U, D);
+        push(base + 1U, kRoleWGamma2, l16, UnitLayoutKind::Padded2D, 1U, D);
+        push(base + 2U, kRoleWQ, l16, UnitLayoutKind::Padded2D, D, D);
+        push(base + 3U, kRoleWK, l16, UnitLayoutKind::Padded2D, D, D);
+        push(base + 4U, kRoleWV, l16, UnitLayoutKind::Padded2D, D, D);
+        push(base + 5U, kRoleWO, l16, UnitLayoutKind::Padded2D, D, D);
+        push(base + 6U, kRoleWUp, l16, UnitLayoutKind::Padded2D, D, FF);
+        push(base + 7U, kRoleWGate, l16, UnitLayoutKind::Padded2D, D, FF);
+        push(base + 8U, kRoleWDown, l16, UnitLayoutKind::Padded2D, FF, D);
+        push(base + 9U, kRoleLoraA, l16, UnitLayoutKind::FlatFolded, R, D);
+        push(base + 10U, kRoleLoraB, l16, UnitLayoutKind::FlatFolded, D, R);
+        push(base + 11U, kRoleLoraDA, l16, UnitLayoutKind::FlatFolded, R, D);
+        push(base + 12U, kRoleLoraDB, l16, UnitLayoutKind::FlatFolded, D, R);
+    }
+    return out;
+}
+
+void UnitStatementV11::validate(bool verify_points) const {
+    if (flags != kUnitFlagsV1) {
+        throw UnitProofError("ERR_UNSUPPORTED_FLAGS", "VLUNIT v1.1 requires flags == 0");
+    }
+    if (scope_kind != kUnitScopeMultiLayer) {
+        throw UnitProofError("ERR_UNSUPPORTED_SCOPE",
+                             "VLUNIT v1.1 requires scope_kind == 2 (MULTI_LAYER)");
+    }
+    if (generator_suite_id != kGeneratorSuiteSha256TaiCofactorV1) {
+        throw UnitProofError("ERR_UNSUPPORTED_GENERATOR_SUITE",
+                             "VLUNIT v1.1 requires generator_suite_id == 1");
+    }
+    if ((scope_flags & ~kUnitScopeFlagSynthWeights) != 0U) {
+        throw UnitProofError("ERR_UNSUPPORTED_FLAGS", "undefined bits set in scope_flags");
+    }
+    const bool synth = (scope_flags & kUnitScopeFlagSynthWeights) != 0U;
+    const bool zero_digest = is_all_zero_32(model_digest);
+    if (synth && !zero_digest) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "SCOPE_FLAG_SYNTH_WEIGHTS requires all-zero model_digest");
+    }
+    if (!synth && zero_digest) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "non-synthetic weights require non-zero model_digest");
+    }
+    cfg.validate_bounds();
+    if (model_revision.size() > kUnitMaxModelRevisionLen) {
+        throw UnitProofError("ERR_BOUNDS", "model_revision exceeds 128 bytes");
+    }
+    const std::uint32_t T = cfg.total_tokens();
+    if (token_ids.size() != T || targets.size() != T) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "token_ids/targets length != batch_size * seq_len");
+    }
+    for (std::uint32_t t = 0; t < T; ++t) {
+        if (token_ids[t] >= cfg.vocab_size || targets[t] >= cfg.vocab_size) {
+            throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                                 "token_ids/targets entry >= vocab_size");
+        }
+    }
+    const auto expected = unit_expected_v11_boundaries(cfg);
+    if (boundaries.size() != expected.size()) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "VLUNIT v1.1 boundary_count != 15*L + 6");
+    }
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        if (boundaries[i].meta != expected[i]) {
+            throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                                 "v1.1 boundary[" + std::to_string(i) +
+                                     "] metadata does not match schema");
+        }
+        boundaries[i].validate(expected[i].layer_idx, verify_points);
+    }
+}
+
+std::vector<std::uint8_t> UnitStatementV11::serialize() const {
+    validate(true);
+    UnitByteWriter w;
+    w.write_bytes(kUnitStatementMagicV11.data(), kUnitStatementMagicV11.size());
+    w.write_u32(flags);
+    w.write_u16(scope_kind);
+    w.write_u16(generator_suite_id);
+    w.write_u32(scope_flags);
+    w.write_u32(cfg.num_layers);
+    w.write_u32(cfg.layer_start);
+    w.write_u32(cfg.batch_size);
+    w.write_u32(cfg.seq_len);
+    w.write_u32(cfg.hidden_dim);
+    w.write_u32(cfg.ffn_dim);
+    w.write_u32(cfg.num_heads);
+    w.write_u32(cfg.head_dim);
+    w.write_u32(cfg.lora_rank);
+    w.write_u32(cfg.vocab_size);
+    w.write_u32(cfg.numeric_spec_version);
+    w.write_u32(cfg.fixed_point_q);
+    w.write_u32(cfg.prob_scale_p);
+    w.write_u64(cfg.rms_eps_den_raw);
+    w.write_u32(cfg.attn_scale_q);
+    w.write_u32(cfg.rope_theta_num);
+    w.write_bytes(model_digest.data(), model_digest.size());
+    w.write_len_string(model_revision, kUnitMaxModelRevisionLen);
+    for (std::uint32_t tok : token_ids) w.write_u32(tok);
+    for (std::uint32_t tgt : targets) w.write_u32(tgt);
+    w.write_i64(loss_mean_q);
+    w.write_u32(static_cast<std::uint32_t>(boundaries.size()));
+    for (const UnitTensorDecl& b : boundaries) {
+        b.serialize(w);
+    }
+    return w.buf;
+}
+
+UnitStatementV11 UnitStatementV11::deserialize(const std::uint8_t* data, std::size_t len) {
+    UnitByteReader r(data, len);
+    std::array<std::uint8_t, 8> magic{};
+    r.read_bytes(magic.data(), magic.size(), "ERR_MAGIC_OR_VERSION");
+    if (magic != kUnitStatementMagicV11) {
+        throw UnitProofError("ERR_MAGIC_OR_VERSION", "invalid VLUSTM v1.1 magic/version");
+    }
+    UnitStatementV11 st{};
+    st.flags = r.read_u32("ERR_STATEMENT_SCHEMA");
+    st.scope_kind = r.read_u16("ERR_STATEMENT_SCHEMA");
+    st.generator_suite_id = r.read_u16("ERR_STATEMENT_SCHEMA");
+    st.scope_flags = r.read_u32("ERR_STATEMENT_SCHEMA");
+    st.cfg.num_layers = r.read_u32("ERR_STATEMENT_SCHEMA");
+    st.cfg.layer_start = r.read_u32("ERR_STATEMENT_SCHEMA");
+    st.cfg.batch_size = r.read_u32("ERR_STATEMENT_SCHEMA");
+    st.cfg.seq_len = r.read_u32("ERR_STATEMENT_SCHEMA");
+    st.cfg.hidden_dim = r.read_u32("ERR_STATEMENT_SCHEMA");
+    st.cfg.ffn_dim = r.read_u32("ERR_STATEMENT_SCHEMA");
+    st.cfg.num_heads = r.read_u32("ERR_STATEMENT_SCHEMA");
+    st.cfg.head_dim = r.read_u32("ERR_STATEMENT_SCHEMA");
+    st.cfg.lora_rank = r.read_u32("ERR_STATEMENT_SCHEMA");
+    st.cfg.vocab_size = r.read_u32("ERR_STATEMENT_SCHEMA");
+    st.cfg.numeric_spec_version = r.read_u32("ERR_STATEMENT_SCHEMA");
+    st.cfg.fixed_point_q = r.read_u32("ERR_STATEMENT_SCHEMA");
+    st.cfg.prob_scale_p = r.read_u32("ERR_STATEMENT_SCHEMA");
+    st.cfg.rms_eps_den_raw = r.read_u64("ERR_STATEMENT_SCHEMA");
+    st.cfg.attn_scale_q = r.read_u32("ERR_STATEMENT_SCHEMA");
+    st.cfg.rope_theta_num = r.read_u32("ERR_STATEMENT_SCHEMA");
+
+    if (st.flags != kUnitFlagsV1) {
+        throw UnitProofError("ERR_UNSUPPORTED_FLAGS", "VLUNIT v1.1 requires flags == 0");
+    }
+    if (st.scope_kind != kUnitScopeMultiLayer) {
+        throw UnitProofError("ERR_UNSUPPORTED_SCOPE", "VLUNIT v1.1 requires scope_kind == 2");
+    }
+    if (st.generator_suite_id != kGeneratorSuiteSha256TaiCofactorV1) {
+        throw UnitProofError("ERR_UNSUPPORTED_GENERATOR_SUITE",
+                             "VLUNIT v1.1 requires generator_suite_id == 1");
+    }
+    // Fail-closed §1.1 bounds validation BEFORE allocating token_ids/targets/boundaries!
+    st.cfg.validate_bounds();
+
+    r.read_bytes(st.model_digest.data(), st.model_digest.size(), "ERR_STATEMENT_SCHEMA");
+    st.model_revision = r.read_len_string(kUnitMaxModelRevisionLen, "ERR_STATEMENT_SCHEMA");
+    const std::uint32_t T = st.cfg.total_tokens();
+    st.token_ids.resize(T);
+    for (std::uint32_t t = 0; t < T; ++t) {
+        st.token_ids[t] = r.read_u32("ERR_STATEMENT_SCHEMA");
+        if (st.token_ids[t] >= st.cfg.vocab_size) {
+            throw UnitProofError("ERR_STATEMENT_SCHEMA", "token_ids entry >= vocab_size");
+        }
+    }
+    st.targets.resize(T);
+    for (std::uint32_t t = 0; t < T; ++t) {
+        st.targets[t] = r.read_u32("ERR_STATEMENT_SCHEMA");
+        if (st.targets[t] >= st.cfg.vocab_size) {
+            throw UnitProofError("ERR_STATEMENT_SCHEMA", "targets entry >= vocab_size");
+        }
+    }
+    st.loss_mean_q = r.read_i64("ERR_STATEMENT_SCHEMA");
+
+    const std::uint32_t boundary_count = r.read_u32("ERR_STATEMENT_SCHEMA");
+    const auto expected = unit_expected_v11_boundaries(st.cfg);
+    if (boundary_count != expected.size()) {
+        throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                             "VLUNIT v1.1 boundary_count != 15*L + 6");
+    }
+    st.boundaries.reserve(boundary_count);
+    for (std::uint32_t i = 0; i < boundary_count; ++i) {
+        st.boundaries.push_back(UnitTensorDecl::deserialize(r, expected[i].layer_idx));
+    }
+    r.expect_eof();
+    st.validate(false);
+    return st;
+}
+
+UnitStatementV11 UnitStatementV11::deserialize_file(
+    const std::string& path,
+    std::array<std::uint8_t, 32>* sha256_out) {
+    const std::vector<std::uint8_t> bytes = unit_read_file_bytes(path);
+    if (sha256_out) {
+        *sha256_out = unit_sha256_bytes(bytes.data(), bytes.size());
+    }
+    return deserialize(bytes.data(), bytes.size());
+}
+
 // ---- UnitTensorView ----
 
-bool unit_is_valid_public_sentinel(std::uint32_t tid) noexcept {
-    return tid >= kPubZero && tid <= kPubRmsTarget;
+bool unit_is_valid_public_sentinel(std::uint32_t tid, bool allow_v11) noexcept {
+    if (tid >= kPubZero && tid <= kPubRmsTarget) return true;
+    return allow_v11 && tid >= kPubOneHotTargets && tid <= kPubOnesTCol0;
 }
 
 void UnitTensorView::validate_syntax() const {
@@ -644,7 +1002,7 @@ void UnitTensorView::validate_syntax() const {
                              "non-canonical pad_const in TensorView");
     }
     if (is_public_sentinel()) {
-        if (!unit_is_valid_public_sentinel(tensor_id)) {
+        if (!unit_is_valid_public_sentinel(tensor_id, true)) {
             throw UnitProofError("ERR_UNKNOWN_TENSOR_ID",
                                  "unknown reserved public sentinel tensor_id");
         }
@@ -828,6 +1186,41 @@ UnitProofHeader UnitProofHeader::deserialize(UnitByteReader& r) {
     return h;
 }
 
+void UnitProofHeader::serialize_v11(UnitByteWriter& w) const {
+    if (flags != kUnitFlagsV1) {
+        throw UnitProofError("ERR_UNSUPPORTED_FLAGS", "proof header flags must be 0");
+    }
+    if (record_count > kUnitMaxRecordCount) {
+        throw UnitProofError("ERR_BOUNDS", "proof header record_count exceeds limit");
+    }
+    w.write_bytes(kUnitProofMagicV11.data(), kUnitProofMagicV11.size());
+    w.write_u32(flags);
+    w.write_bytes(statement_sha256.data(), statement_sha256.size());
+    w.write_u32(record_count);
+    w.write_u64(body_byte_length);
+}
+
+UnitProofHeader UnitProofHeader::deserialize_v11(UnitByteReader& r) {
+    std::array<std::uint8_t, 8> magic{};
+    r.read_bytes(magic.data(), magic.size(), "ERR_MAGIC_OR_VERSION");
+    if (magic != kUnitProofMagicV11) {
+        throw UnitProofError("ERR_MAGIC_OR_VERSION", "invalid VLUPRF v1.1 magic/version");
+    }
+    UnitProofHeader h{};
+    h.flags = r.read_u32("ERR_RECORD_FRAMING");
+    r.read_bytes(h.statement_sha256.data(), h.statement_sha256.size(),
+                 "ERR_RECORD_FRAMING");
+    h.record_count = r.read_u32("ERR_RECORD_FRAMING");
+    h.body_byte_length = r.read_u64("ERR_RECORD_FRAMING");
+    if (h.flags != kUnitFlagsV1) {
+        throw UnitProofError("ERR_UNSUPPORTED_FLAGS", "proof header flags must be 0");
+    }
+    if (h.record_count > kUnitMaxRecordCount) {
+        throw UnitProofError("ERR_BOUNDS", "proof header record_count exceeds limit");
+    }
+    return h;
+}
+
 void UnitRecordFrameHeader::serialize(UnitByteWriter& w) const {
     if (record_flags != 0U) {
         throw UnitProofError("ERR_UNSUPPORTED_FLAGS", "record_flags must be 0");
@@ -860,6 +1253,23 @@ UnitProofFooter UnitProofFooter::deserialize(UnitByteReader& r) {
     r.read_bytes(magic.data(), magic.size(), "ERR_RECORD_FRAMING");
     if (magic != kUnitEofMagic) {
         throw UnitProofError("ERR_MAGIC_OR_VERSION", "invalid VLUEOF footer magic");
+    }
+    UnitProofFooter f{};
+    r.read_bytes(f.transcript_digest.data(), f.transcript_digest.size(),
+                 "ERR_RECORD_FRAMING");
+    return f;
+}
+
+void UnitProofFooter::serialize_v11(UnitByteWriter& w) const {
+    w.write_bytes(kUnitEofMagicV11.data(), kUnitEofMagicV11.size());
+    w.write_bytes(transcript_digest.data(), transcript_digest.size());
+}
+
+UnitProofFooter UnitProofFooter::deserialize_v11(UnitByteReader& r) {
+    std::array<std::uint8_t, 8> magic{};
+    r.read_bytes(magic.data(), magic.size(), "ERR_RECORD_FRAMING");
+    if (magic != kUnitEofMagicV11) {
+        throw UnitProofError("ERR_MAGIC_OR_VERSION", "invalid VLUEOF v1.1 footer magic");
     }
     UnitProofFooter f{};
     r.read_bytes(f.transcript_digest.data(), f.transcript_digest.size(),
@@ -949,7 +1359,134 @@ UnitPublicTables UnitPublicTables::build_and_verify() {
     }
     verify_table_digest("ROPE_COS_64x64", t.rope_cos_64x64, kDigestRopeCos);
     verify_table_digest("ROPE_SIN_64x64", t.rope_sin_64x64, kDigestRopeSin);
+
+    // Stage S2 (NUMERIC_SPEC v1 Section 2) public tables (table_id 4..12, all low=0).
+    // 4. EXP_LO_4096 (N = 4096)
+    t.exp_lo_4096.resize(4096);
+    t.exp_lo_4096_fr.resize(4096);
+    for (std::uint32_t d0 = 0; d0 < 4096U; ++d0) {
+        const std::int32_t v =
+            static_cast<std::int32_t>(std::llround(kQ * std::exp(-static_cast<double>(d0) / kQ)));
+        t.exp_lo_4096[d0] = v;
+        t.exp_lo_4096_fr[d0] = unit_fr_from_i64(v);
+    }
+    verify_table_digest("EXP_LO_4096", t.exp_lo_4096, kDigestExpLo4096);
+
+    // 5. EXP_HI_4096 (N = 4096) & 6. EXP_HI_16384 (N = 16384)
+    t.exp_hi_4096.resize(4096);
+    t.exp_hi_4096_fr.resize(4096);
+    t.exp_hi_16384.resize(16384);
+    t.exp_hi_16384_fr.resize(16384);
+    for (std::uint32_t d1 = 0; d1 < 16384U; ++d1) {
+        const std::int32_t v = static_cast<std::int32_t>(
+            std::llround(kQ * std::exp(-4096.0 * static_cast<double>(d1) / kQ)));
+        t.exp_hi_16384[d1] = v;
+        t.exp_hi_16384_fr[d1] = unit_fr_from_i64(v);
+        if (d1 < 4096U) {
+            t.exp_hi_4096[d1] = v;
+            t.exp_hi_4096_fr[d1] = t.exp_hi_16384_fr[d1];
+        }
+    }
+    verify_table_digest("EXP_HI_4096", t.exp_hi_4096, kDigestExpHi4096);
+    verify_table_digest("EXP_HI_16384", t.exp_hi_16384, kDigestExpHi16384);
+
+    // 7, 8, 9. SILU_MID_128 / SILU_GRAD_MID_128 / SILU_HESS_MID_128 (N = 32768)
+    t.silu_mid_128.resize(32768);
+    t.silu_mid_128_fr.resize(32768);
+    t.silu_grad_mid_128.resize(32768);
+    t.silu_grad_mid_128_fr.resize(32768);
+    t.silu_hess_mid_128.resize(32768);
+    t.silu_hess_mid_128_fr.resize(32768);
+    for (std::uint32_t q = 0; q < 32768U; ++q) {
+        const double xm = (-8388608.0 + 512.0 * static_cast<double>(q) + 256.0) / kQ;
+        const double sig = 1.0 / (1.0 + std::exp(-xm));
+        const std::int32_t s_val =
+            static_cast<std::int32_t>(std::llround(kQ * xm * sig));
+        const std::int32_t g_val =
+            static_cast<std::int32_t>(std::llround(kQ * sig * (1.0 + xm * (1.0 - sig))));
+        const std::int32_t h_val = static_cast<std::int32_t>(
+            std::llround(512.0 * sig * (1.0 - sig) * (2.0 + xm * (1.0 - 2.0 * sig))));
+        t.silu_mid_128[q] = s_val;
+        t.silu_mid_128_fr[q] = unit_fr_from_i64(s_val);
+        t.silu_grad_mid_128[q] = g_val;
+        t.silu_grad_mid_128_fr[q] = unit_fr_from_i64(g_val);
+        t.silu_hess_mid_128[q] = h_val;
+        t.silu_hess_mid_128_fr[q] = unit_fr_from_i64(h_val);
+    }
+    verify_table_digest("SILU_MID_128", t.silu_mid_128, kDigestSiluMid128);
+    verify_table_digest("SILU_GRAD_MID_128", t.silu_grad_mid_128, kDigestSiluGradMid128);
+    verify_table_digest("SILU_HESS_MID_128", t.silu_hess_mid_128, kDigestSiluHessMid128);
+
+    // 10. LOG_EXP_16 (N = 16) & 12. POW2_16 (N = 16)
+    t.log_exp_16.resize(16);
+    t.log_exp_16_fr.resize(16);
+    t.pow2_16.resize(16);
+    t.pow2_16_fr.resize(16);
+    const double ln2 = std::log(2.0);
+    for (std::uint32_t e = 0; e < 16U; ++e) {
+        const std::int32_t le_val =
+            static_cast<std::int32_t>(std::llround(kQ * static_cast<double>(e) * ln2));
+        const std::int32_t p2_val = static_cast<std::int32_t>(1U << e);
+        t.log_exp_16[e] = le_val;
+        t.log_exp_16_fr[e] = unit_fr_from_i64(le_val);
+        t.pow2_16[e] = p2_val;
+        t.pow2_16_fr[e] = unit_fr_from_i64(p2_val);
+    }
+    verify_table_digest("LOG_EXP_16", t.log_exp_16, kDigestLogExp16);
+    verify_table_digest("POW2_16", t.pow2_16, kDigestPow2_16);
+
+    // 11. LOG_MANT_MID_32768 (N = 32768)
+    t.log_mant_mid_32768.resize(32768);
+    t.log_mant_mid_32768_fr.resize(32768);
+    for (std::uint32_t i = 0; i < 32768U; ++i) {
+        const double m = 32768.0 + static_cast<double>(i);
+        const std::int32_t lm_val =
+            static_cast<std::int32_t>(std::llround(kQ * std::log((m + 0.5) / 32768.0)));
+        t.log_mant_mid_32768[i] = lm_val;
+        t.log_mant_mid_32768_fr[i] = unit_fr_from_i64(lm_val);
+    }
+    verify_table_digest("LOG_MANT_MID_32768", t.log_mant_mid_32768, kDigestLogMantMid32768);
     return t;
+}
+
+UnitRopeTables UnitRopeTables::build(std::uint32_t seq_len,
+                                     std::uint32_t head_dim,
+                                     std::uint32_t rope_theta_num) {
+    if (seq_len < 2U || !unit_is_pow2(seq_len) || seq_len > 2048U ||
+        head_dim < 2U || !unit_is_pow2(head_dim) || head_dim > 256U ||
+        rope_theta_num == 0U) {
+        throw UnitProofError("ERR_BOUNDS", "invalid UnitRopeTables dimensions");
+    }
+    UnitRopeTables r{};
+    r.seq_len = seq_len;
+    r.head_dim = head_dim;
+    r.rope_theta_num = rope_theta_num;
+    const std::uint32_t half_hd = head_dim / 2U;
+    const std::size_t total = static_cast<std::size_t>(seq_len) * half_hd;
+    r.cos_i32.resize(total);
+    r.sin_i32.resize(total);
+    r.cos_fr.resize(total);
+    r.sin_fr.resize(total);
+    constexpr double kQ = 65536.0;
+    const double base_theta = static_cast<double>(rope_theta_num);
+    for (std::uint32_t pos = 0; pos < seq_len; ++pos) {
+        for (std::uint32_t lane = 0; lane < half_hd; ++lane) {
+            const double ang =
+                static_cast<double>(pos) /
+                std::pow(base_theta, 2.0 * static_cast<double>(lane) /
+                                         static_cast<double>(head_dim));
+            const std::int32_t c_val =
+                static_cast<std::int32_t>(std::llround(std::cos(ang) * kQ));
+            const std::int32_t s_val =
+                static_cast<std::int32_t>(std::llround(std::sin(ang) * kQ));
+            const std::size_t idx = static_cast<std::size_t>(pos) * half_hd + lane;
+            r.cos_i32[idx] = c_val;
+            r.sin_i32[idx] = s_val;
+            r.cos_fr[idx] = unit_fr_from_i64(c_val);
+            r.sin_fr[idx] = unit_fr_from_i64(s_val);
+        }
+    }
+    return r;
 }
 
 const UnitPublicTables& UnitPublicTables::get() {
@@ -957,11 +1494,27 @@ const UnitPublicTables& UnitPublicTables::get() {
     return kSingleton;
 }
 
+bool UnitPublicTables::is_valid_table_id(std::uint16_t table_id,
+                                         bool allow_v11) const noexcept {
+    if (table_id >= kTableExp && table_id <= kTableSiluGrad) return true;
+    return allow_v11 && table_id >= kTableExpLo4096 && table_id <= kTablePow2_16;
+}
+
 std::int32_t UnitPublicTables::table_low(std::uint16_t table_id) const {
     switch (table_id) {
         case kTableExp: return -8191;
         case kTableSilu: return -262144;
         case kTableSiluGrad: return -262144;
+        case kTableExpLo4096:
+        case kTableExpHi4096:
+        case kTableExpHi16384:
+        case kTableSiluMid128:
+        case kTableSiluGradMid128:
+        case kTableSiluHessMid128:
+        case kTableLogExp16:
+        case kTableLogMantMid32768:
+        case kTablePow2_16:
+            return 0;
         default:
             throw UnitProofError("ERR_LOOKUP_TABLE_EVAL", "unknown public table_id");
     }
@@ -972,19 +1525,42 @@ std::uint32_t UnitPublicTables::table_size(std::uint16_t table_id) const {
         case kTableExp: return 8192U;
         case kTableSilu: return 524288U;
         case kTableSiluGrad: return 524288U;
+        case kTableExpLo4096: return 4096U;
+        case kTableExpHi4096: return 4096U;
+        case kTableExpHi16384: return 16384U;
+        case kTableSiluMid128: return 32768U;
+        case kTableSiluGradMid128: return 32768U;
+        case kTableSiluHessMid128: return 32768U;
+        case kTableLogExp16: return 16U;
+        case kTableLogMantMid32768: return 32768U;
+        case kTablePow2_16: return 16U;
+        default:
+            throw UnitProofError("ERR_LOOKUP_TABLE_EVAL", "unknown public table_id");
+    }
+}
+
+const std::vector<std::int32_t>& UnitPublicTables::table_output_i32(
+    std::uint16_t table_id) const {
+    switch (table_id) {
+        case kTableExp: return exp_table;
+        case kTableSilu: return silu_table;
+        case kTableSiluGrad: return silu_grad_table;
+        case kTableExpLo4096: return exp_lo_4096;
+        case kTableExpHi4096: return exp_hi_4096;
+        case kTableExpHi16384: return exp_hi_16384;
+        case kTableSiluMid128: return silu_mid_128;
+        case kTableSiluGradMid128: return silu_grad_mid_128;
+        case kTableSiluHessMid128: return silu_hess_mid_128;
+        case kTableLogExp16: return log_exp_16;
+        case kTableLogMantMid32768: return log_mant_mid_32768;
+        case kTablePow2_16: return pow2_16;
         default:
             throw UnitProofError("ERR_LOOKUP_TABLE_EVAL", "unknown public table_id");
     }
 }
 
 std::int32_t UnitPublicTables::table_output_at0(std::uint16_t table_id) const {
-    switch (table_id) {
-        case kTableExp: return exp_table[0];
-        case kTableSilu: return silu_table[0];
-        case kTableSiluGrad: return silu_grad_table[0];
-        default:
-            throw UnitProofError("ERR_LOOKUP_TABLE_EVAL", "unknown public table_id");
-    }
+    return table_output_i32(table_id)[0];
 }
 
 const std::vector<UnitFr>& UnitPublicTables::table_output_fr(
@@ -993,9 +1569,53 @@ const std::vector<UnitFr>& UnitPublicTables::table_output_fr(
         case kTableExp: return exp_fr;
         case kTableSilu: return silu_fr;
         case kTableSiluGrad: return silu_grad_fr;
+        case kTableExpLo4096: return exp_lo_4096_fr;
+        case kTableExpHi4096: return exp_hi_4096_fr;
+        case kTableExpHi16384: return exp_hi_16384_fr;
+        case kTableSiluMid128: return silu_mid_128_fr;
+        case kTableSiluGradMid128: return silu_grad_mid_128_fr;
+        case kTableSiluHessMid128: return silu_hess_mid_128_fr;
+        case kTableLogExp16: return log_exp_16_fr;
+        case kTableLogMantMid32768: return log_mant_mid_32768_fr;
+        case kTablePow2_16: return pow2_16_fr;
         default:
             throw UnitProofError("ERR_LOOKUP_TABLE_EVAL", "unknown public table_id");
     }
+}
+
+UnitEvalContext UnitEvalContext::for_v10(std::uint32_t batch_size) noexcept {
+    UnitEvalContext c{};
+    c.batch_size = batch_size;
+    c.seq_len = kUnitS1SeqLen;
+    c.hidden_dim = kUnitS1HiddenDim;
+    c.ffn_dim = kUnitS1FfnDim;
+    c.num_heads = kUnitS1NumHeads;
+    c.head_dim = kUnitS1HeadDim;
+    c.vocab_size = 0U;
+    c.rope_theta_num = kUnitS2RopeThetaNum;
+    c.is_v11 = false;
+    c.rope = nullptr;
+    c.targets = nullptr;
+    return c;
+}
+
+UnitEvalContext UnitEvalContext::for_v11(
+    const UnitS2Config& cfg,
+    const UnitRopeTables* rope,
+    const std::vector<std::uint32_t>* targets) noexcept {
+    UnitEvalContext c{};
+    c.batch_size = cfg.batch_size;
+    c.seq_len = cfg.seq_len;
+    c.hidden_dim = cfg.hidden_dim;
+    c.ffn_dim = cfg.ffn_dim;
+    c.num_heads = cfg.num_heads;
+    c.head_dim = cfg.head_dim;
+    c.vocab_size = cfg.vocab_size;
+    c.rope_theta_num = cfg.rope_theta_num;
+    c.is_v11 = true;
+    c.rope = rope;
+    c.targets = targets;
+    return c;
 }
 
 // ---- Pure-CPU MLE Primitives ----
@@ -1088,39 +1708,68 @@ UnitFr unit_eval_public_sentinel(const UnitPublicTables& tables,
                                  std::uint32_t req_cols,
                                  const std::vector<UnitFr>& u_col,
                                  const std::vector<UnitFr>& u_row) {
+    // Preserve exact v1.0 behavior (supports B in {1,2}, S=64, D=4096).
+    const std::uint32_t inferred_b =
+        ((sentinel_tid == kPubRopeCos || sentinel_tid == kPubRopeSinFwd ||
+          sentinel_tid == kPubRopeSinInv) && req_rows == 128U) ||
+                (sentinel_tid == kPubRmsTarget && req_cols == 128U)
+            ? 2U
+            : 1U;
+    return unit_eval_public_sentinel_ctx(
+        tables, UnitEvalContext::for_v10(inferred_b), sentinel_tid,
+        req_rows, req_cols, u_col, u_row);
+}
+
+UnitFr unit_eval_public_sentinel_ctx(const UnitPublicTables& tables,
+                                     const UnitEvalContext& ctx,
+                                     std::uint32_t sentinel_tid,
+                                     std::uint32_t req_rows,
+                                     std::uint32_t req_cols,
+                                     const std::vector<UnitFr>& u_col,
+                                     const std::vector<UnitFr>& u_row) {
+    if (!unit_is_valid_public_sentinel(sentinel_tid, ctx.is_v11)) {
+        throw UnitProofError("ERR_UNKNOWN_TENSOR_ID",
+                             "unknown or version-disallowed public sentinel tensor_id");
+    }
+    const std::uint32_t T = ctx.batch_size * ctx.seq_len;
+    const std::uint32_t D = ctx.hidden_dim;
+    const std::uint32_t S = ctx.seq_len;
+    const std::uint32_t HD = ctx.head_dim;
+
     switch (sentinel_tid) {
         case kPubZero:
             return fr_zero();
 
         case kPubOnes: {
-            if ((req_rows == kUnitS1HiddenDim && req_cols == 1U) ||
-                (req_rows == 1U && req_cols == kUnitS1HiddenDim)) {
+            if ((req_rows == D && req_cols == 1U) ||
+                (req_rows == 1U && req_cols == D)) {
                 return fr_one();
             }
             throw UnitProofError("ERR_VIEW_MISMATCH",
-                                 "PUB_ONES requires (4096,1) or (1,4096)");
+                                 "PUB_ONES requires (D,1) or (1,D)");
         }
 
         case kPubOnesS: {
-            if ((req_rows == kUnitS1SeqLen && req_cols == 1U) ||
-                (req_rows == 1U && req_cols == kUnitS1SeqLen)) {
+            if ((req_rows == S && req_cols == 1U) ||
+                (req_rows == 1U && req_cols == S)) {
                 return fr_one();
             }
             throw UnitProofError("ERR_VIEW_MISMATCH",
-                                 "PUB_ONES_S requires (64,1) or (1,64)");
+                                 "PUB_ONES_S requires (S,1) or (1,S)");
         }
 
         case kPubCausalMask: {
-            if (req_rows != kUnitS1SeqLen || req_cols != kUnitS1SeqLen ||
-                u_col.size() != 6U || u_row.size() != 6U) {
+            const std::uint32_t d_s = unit_log2_pow2(S);
+            if (req_rows != S || req_cols != S ||
+                u_col.size() != d_s || u_row.size() != d_s) {
                 throw UnitProofError("ERR_VIEW_MISMATCH",
-                                     "PUB_CAUSAL_MASK requires (64,64) and 6+6 coords");
+                                     "PUB_CAUSAL_MASK requires (S,S) and matching coords");
             }
             const std::vector<UnitFr> w_col = unit_mle_weights(u_col);
             const std::vector<UnitFr> w_row = unit_mle_weights(u_row);
             UnitFr col_prefix = fr_zero();
             UnitFr total = fr_zero();
-            for (std::size_t r = 0; r < 64U; ++r) {
+            for (std::size_t r = 0; r < S; ++r) {
                 col_prefix = fr_add(col_prefix, w_col[r]);
                 total = fr_add(total, fr_mul(w_row[r], col_prefix));
             }
@@ -1130,21 +1779,37 @@ UnitFr unit_eval_public_sentinel(const UnitPublicTables& tables,
         case kPubRopeCos:
         case kPubRopeSinFwd:
         case kPubRopeSinInv: {
-            if ((req_rows != 64U && req_rows != 128U) ||
-                req_cols != kUnitS1HiddenDim ||
-                u_col.size() != 12U ||
+            const std::uint32_t d_d = unit_log2_pow2(D);
+            const std::uint32_t d_s = unit_log2_pow2(S);
+            const std::uint32_t half_bits = unit_log2_pow2(HD / 2U);
+            const bool valid_rows = ctx.is_v11
+                                        ? (req_rows == T)
+                                        : (req_rows == 64U || req_rows == 128U);
+            if (!valid_rows || req_cols != D ||
+                u_col.size() != d_d ||
                 u_row.size() != unit_log2_pow2(req_rows)) {
                 throw UnitProofError("ERR_VIEW_MISMATCH",
-                                     "PUB_ROPE_* requires (T,4096) with matching coords");
+                                     "PUB_ROPE_* requires (T,D) with matching coords");
             }
-            std::vector<UnitFr> pt(12);
-            for (std::size_t i = 0; i < 6U; ++i) pt[i] = u_col[i];
-            for (std::size_t i = 0; i < 6U; ++i) pt[6U + i] = u_row[i];
+            const std::vector<UnitFr>* cos_tbl = &tables.rope_cos_fr;
+            const std::vector<UnitFr>* sin_tbl = &tables.rope_sin_fr;
+            if (ctx.is_v11) {
+                if (ctx.rope == nullptr || ctx.rope->seq_len != S ||
+                    ctx.rope->head_dim != HD) {
+                    throw UnitProofError("ERR_VIEW_MISMATCH",
+                                         "v1.1 PUB_ROPE_* requires matching UnitRopeTables");
+                }
+                cos_tbl = &ctx.rope->cos_fr;
+                sin_tbl = &ctx.rope->sin_fr;
+            }
+            std::vector<UnitFr> pt(half_bits + d_s);
+            for (std::size_t i = 0; i < half_bits; ++i) pt[i] = u_col[i];
+            for (std::size_t i = 0; i < d_s; ++i) pt[half_bits + i] = u_row[i];
             if (sentinel_tid == kPubRopeCos) {
-                return unit_eval_mle_table(tables.rope_cos_fr, pt);
+                return unit_eval_mle_table(*cos_tbl, pt);
             }
-            const UnitFr base_sin = unit_eval_mle_table(tables.rope_sin_fr, pt);
-            const UnitFr two_uhalf = fr_add(u_col[6], u_col[6]);
+            const UnitFr base_sin = unit_eval_mle_table(*sin_tbl, pt);
+            const UnitFr two_uhalf = fr_add(u_col[half_bits], u_col[half_bits]);
             const UnitFr sign = (sentinel_tid == kPubRopeSinFwd)
                                     ? fr_sub(two_uhalf, fr_one())
                                     : fr_sub(fr_one(), two_uhalf);
@@ -1152,14 +1817,125 @@ UnitFr unit_eval_public_sentinel(const UnitPublicTables& tables,
         }
 
         case kPubRmsTarget: {
-            if (req_rows != 1U || (req_cols != 64U && req_cols != 128U) ||
+            const bool valid_cols = ctx.is_v11
+                                        ? (req_cols == T)
+                                        : (req_cols == 64U || req_cols == 128U);
+            if (req_rows != 1U || !valid_cols ||
                 !u_row.empty() || u_col.size() != unit_log2_pow2(req_cols)) {
                 throw UnitProofError("ERR_VIEW_MISMATCH",
                                      "PUB_RMS_TARGET requires (1,T) with matching coords");
             }
-            // 4 * 4096 * 65536^4 = 2^78 = 0x40000000000000000000
-            const unsigned __int128 target = static_cast<unsigned __int128>(1ULL) << 78;
+            // 4 * D * 65536^4 = D * 2^66 (D = 4096 => 2^78, D = 2048 => 2^77).
+            const unsigned __int128 target =
+                static_cast<unsigned __int128>(D) << 66;
             return unit_fr_from_u128(target);
+        }
+
+        case kPubOneHotTargets: {
+            const std::uint32_t V = ctx.vocab_size;
+            if (!ctx.is_v11 || V < 2U || ctx.targets == nullptr ||
+                ctx.targets->size() != T) {
+                throw UnitProofError("ERR_VIEW_MISMATCH",
+                                     "PUB_ONE_HOT_TARGETS requires v1.1 targets");
+            }
+            const std::uint32_t Vp = unit_next_pow2_u32(V);
+            const std::uint32_t d_t = unit_log2_pow2(T);
+            const std::uint32_t d_v = unit_log2_pow2(Vp);
+            if (req_rows != T || (req_cols != V && req_cols != Vp) ||
+                u_row.size() != d_t || u_col.size() != d_v) {
+                throw UnitProofError("ERR_VIEW_MISMATCH",
+                                     "PUB_ONE_HOT_TARGETS shape/coord mismatch");
+            }
+            const std::vector<UnitFr> w_row = unit_mle_weights(u_row);
+            const UnitFr one = fr_one();
+            std::vector<UnitFr> one_minus_col(d_v);
+            for (std::size_t b = 0; b < d_v; ++b) {
+                one_minus_col[b] = fr_sub(one, u_col[b]);
+            }
+            UnitFr total = fr_zero();
+            for (std::size_t t = 0; t < T; ++t) {
+                const std::uint32_t tgt = (*ctx.targets)[t];
+                if (tgt >= V) {
+                    throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                                         "target token out of vocab bounds");
+                }
+                UnitFr eq_v = one;
+                for (std::size_t b = 0; b < d_v; ++b) {
+                    eq_v = fr_mul(eq_v, ((tgt >> b) & 1U) ? u_col[b] : one_minus_col[b]);
+                }
+                total = fr_add(total, fr_mul(w_row[t], eq_v));
+            }
+            return total;
+        }
+
+        case kPubOnesV: {
+            const std::uint32_t V = ctx.vocab_size;
+            if (!ctx.is_v11 || V < 2U) {
+                throw UnitProofError("ERR_VIEW_MISMATCH", "PUB_ONES_V requires v1.1");
+            }
+            const std::uint32_t Vp = unit_next_pow2_u32(V);
+            const std::uint32_t d_v = unit_log2_pow2(Vp);
+            if ((req_rows == V || req_rows == Vp) && req_cols == 1U &&
+                u_col.empty() && u_row.size() == d_v) {
+                return unit_eval_prefix_indicator(V, u_row);
+            }
+            if (req_rows == 1U && (req_cols == V || req_cols == Vp) &&
+                u_row.empty() && u_col.size() == d_v) {
+                return unit_eval_prefix_indicator(V, u_col);
+            }
+            throw UnitProofError("ERR_VIEW_MISMATCH",
+                                 "PUB_ONES_V requires (V,1) or (1,V) with d_v coords");
+        }
+
+        case kPubOnesT: {
+            if (!ctx.is_v11) {
+                throw UnitProofError("ERR_VIEW_MISMATCH", "PUB_ONES_T requires v1.1");
+            }
+            const std::uint32_t d_t = unit_log2_pow2(T);
+            if ((req_rows == T && req_cols == 1U && u_col.empty() && u_row.size() == d_t) ||
+                (req_rows == 1U && req_cols == T && u_row.empty() && u_col.size() == d_t)) {
+                return fr_one();
+            }
+            throw UnitProofError("ERR_VIEW_MISMATCH",
+                                 "PUB_ONES_T requires (T,1) or (1,T) with d_t coords");
+        }
+
+        case kPubVocabMask: {
+            const std::uint32_t V = ctx.vocab_size;
+            if (!ctx.is_v11 || V < 2U) {
+                throw UnitProofError("ERR_VIEW_MISMATCH", "PUB_VOCAB_MASK requires v1.1");
+            }
+            const std::uint32_t Vp = unit_next_pow2_u32(V);
+            const std::uint32_t d_t = unit_log2_pow2(T);
+            const std::uint32_t d_v = unit_log2_pow2(Vp);
+            if (req_rows != T || (req_cols != V && req_cols != Vp) ||
+                u_row.size() != d_t || u_col.size() != d_v) {
+                throw UnitProofError("ERR_VIEW_MISMATCH",
+                                     "PUB_VOCAB_MASK requires (T,V) with matching coords");
+            }
+            return unit_eval_prefix_indicator(V, u_col);
+        }
+
+        case kPubOneCol0: {
+            if (!ctx.is_v11 || req_rows != 1U || req_cols != 2U ||
+                !u_row.empty() || u_col.size() != 1U) {
+                throw UnitProofError("ERR_VIEW_MISMATCH",
+                                     "PUB_ONE_COL0 requires (1,2) with 1 col coord");
+            }
+            return fr_sub(fr_one(), u_col[0]);
+        }
+
+        case kPubOnesTCol0: {
+            if (!ctx.is_v11) {
+                throw UnitProofError("ERR_VIEW_MISMATCH", "PUB_ONES_T_COL0 requires v1.1");
+            }
+            const std::uint32_t d_t = unit_log2_pow2(T);
+            if (req_rows != T || req_cols != 2U ||
+                u_row.size() != d_t || u_col.size() != 1U) {
+                throw UnitProofError("ERR_VIEW_MISMATCH",
+                                     "PUB_ONES_T_COL0 requires (T,2) with matching coords");
+            }
+            return fr_sub(fr_one(), u_col[0]);
         }
 
         default:
@@ -1276,6 +2052,20 @@ UnitResolvedViewOpening unit_resolve_view_opening(
     const std::vector<UnitFr>& u_col,
     const std::vector<UnitFr>& u_row,
     std::uint32_t batch_size) {
+    return unit_resolve_view_opening_ctx(
+        view, meta, req_rows, req_cols, u_col, u_row,
+        UnitEvalContext::for_v10(batch_size));
+}
+
+UnitResolvedViewOpening unit_resolve_view_opening_ctx(
+    const UnitTensorView& view,
+    const UnitTensorMeta& meta,
+    std::uint32_t req_rows,
+    std::uint32_t req_cols,
+    const std::vector<UnitFr>& u_col,
+    const std::vector<UnitFr>& u_row,
+    const UnitEvalContext& ctx) {
+    const std::uint32_t batch_size = ctx.batch_size;
     view.validate_syntax();
     if (view.is_public_sentinel()) {
         throw UnitProofError("ERR_VIEW_MISMATCH",
@@ -1405,51 +2195,65 @@ UnitResolvedViewOpening unit_resolve_view_opening(
         }
 
         case kViewHeadSlice: {
-            if (batch_size != 1U && batch_size != 2U) {
+            if (!ctx.is_v11 && batch_size != 1U && batch_size != 2U) {
                 throw UnitProofError("ERR_UNSUPPORTED_SCOPE",
                                      "invalid batch_size for VIEW_HEAD_SLICE");
             }
-            if (layout != UnitLayoutKind::Padded2D ||
-                meta.logical_rows != batch_size * kUnitS1SeqLen ||
-                meta.logical_cols != kUnitS1HiddenDim ||
-                eff_rows != kUnitS1SeqLen || eff_cols != kUnitS1HeadDim ||
-                view.param0 >= batch_size || view.param1 >= kUnitS1NumHeads) {
+            const std::uint32_t S = ctx.seq_len;
+            const std::uint32_t D = ctx.hidden_dim;
+            const std::uint32_t H = ctx.num_heads;
+            const std::uint32_t HD = ctx.head_dim;
+            if (!unit_is_pow2(batch_size) || !unit_is_pow2(S) ||
+                !unit_is_pow2(H) || !unit_is_pow2(HD) ||
+                layout != UnitLayoutKind::Padded2D ||
+                meta.logical_rows != batch_size * S ||
+                meta.logical_cols != D ||
+                eff_rows != S || eff_cols != HD ||
+                view.param0 >= batch_size || view.param1 >= H) {
                 throw UnitProofError("ERR_VIEW_MISMATCH",
                                      "VIEW_HEAD_SLICE shape or (b,h) out of bounds");
             }
-            if (q_col.size() != 7U || q_row.size() != 6U) {
+            const std::uint32_t hd_bits = unit_log2_pow2(HD);
+            const std::uint32_t s_bits = unit_log2_pow2(S);
+            const std::uint32_t h_bits = unit_log2_pow2(H);
+            const std::uint32_t b_bits = unit_log2_pow2(batch_size);
+            if (q_col.size() != hd_bits || q_row.size() != s_bits) {
                 throw UnitProofError("ERR_VIEW_MISMATCH",
-                                     "VIEW_HEAD_SLICE requires 7 col + 6 row coords");
+                                     "VIEW_HEAD_SLICE coordinate length mismatch");
             }
             res.p_col = q_col;
-            append_bits_lsb(res.p_col, view.param1, 5U);
+            append_bits_lsb(res.p_col, view.param1, h_bits);
             res.p_row = q_row;
-            const std::uint32_t b_bits = unit_log2_pow2(batch_size);
             append_bits_lsb(res.p_row, view.param0, b_bits);
             return res;
         }
 
         case kViewBhsSlice: {
-            if (batch_size != 1U && batch_size != 2U) {
+            if (!ctx.is_v11 && batch_size != 1U && batch_size != 2U) {
                 throw UnitProofError("ERR_UNSUPPORTED_SCOPE",
                                      "invalid batch_size for VIEW_BHS_SLICE");
             }
-            if (layout != UnitLayoutKind::Padded2D ||
-                meta.logical_rows != batch_size * kUnitS1NumHeads * kUnitS1SeqLen ||
-                meta.logical_cols != kUnitS1SeqLen ||
-                eff_rows != kUnitS1SeqLen || eff_cols != kUnitS1SeqLen ||
-                view.param0 >= batch_size || view.param1 >= kUnitS1NumHeads) {
+            const std::uint32_t S = ctx.seq_len;
+            const std::uint32_t H = ctx.num_heads;
+            if (!unit_is_pow2(batch_size) || !unit_is_pow2(S) || !unit_is_pow2(H) ||
+                layout != UnitLayoutKind::Padded2D ||
+                meta.logical_rows != batch_size * H * S ||
+                meta.logical_cols != S ||
+                eff_rows != S || eff_cols != S ||
+                view.param0 >= batch_size || view.param1 >= H) {
                 throw UnitProofError("ERR_VIEW_MISMATCH",
                                      "VIEW_BHS_SLICE shape or (b,h) out of bounds");
             }
-            if (q_col.size() != 6U || q_row.size() != 6U) {
+            const std::uint32_t s_bits = unit_log2_pow2(S);
+            const std::uint32_t h_bits = unit_log2_pow2(H);
+            const std::uint32_t b_bits = unit_log2_pow2(batch_size);
+            if (q_col.size() != s_bits || q_row.size() != s_bits) {
                 throw UnitProofError("ERR_VIEW_MISMATCH",
-                                     "VIEW_BHS_SLICE requires 6 col + 6 row coords");
+                                     "VIEW_BHS_SLICE coordinate length mismatch");
             }
             res.p_col = q_col;
             res.p_row = q_row;
-            append_bits_lsb(res.p_row, view.param1, 5U);
-            const std::uint32_t b_bits = unit_log2_pow2(batch_size);
+            append_bits_lsb(res.p_row, view.param1, h_bits);
             append_bits_lsb(res.p_row, view.param0, b_bits);
             return res;
         }
@@ -1494,15 +2298,15 @@ UnitResolvedViewOpening unit_resolve_view_opening(
     }
 }
 
-UnitResolvedViewOpening unit_resolve_flat_view_opening(
+UnitResolvedViewOpening unit_resolve_flat_view_opening_ctx(
     const UnitTensorView& view,
     const UnitTensorMeta& meta,
     const std::vector<UnitFr>& flat_v,
-    std::uint32_t batch_size) {
+    const UnitEvalContext& ctx) {
     view.validate_syntax();
     if (view.view_mode == kViewConstPad) {
-        return unit_resolve_view_opening(view, meta, meta.logical_rows,
-                                         meta.logical_cols, flat_v, {}, batch_size);
+        return unit_resolve_view_opening_ctx(view, meta, meta.logical_rows,
+                                             meta.logical_cols, flat_v, {}, ctx);
     }
     if (view.view_mode == kViewDirect && !view.is_transposed()) {
         const UnitLayoutKind layout = static_cast<UnitLayoutKind>(meta.layout_kind);
@@ -1520,11 +2324,20 @@ UnitResolvedViewOpening unit_resolve_flat_view_opening(
         }
         const std::vector<UnitFr> u_col(flat_v.begin(), flat_v.begin() + d_c);
         const std::vector<UnitFr> u_row(flat_v.begin() + d_c, flat_v.end());
-        return unit_resolve_view_opening(view, meta, meta.logical_rows,
-                                         meta.logical_cols, u_col, u_row, batch_size);
+        return unit_resolve_view_opening_ctx(view, meta, meta.logical_rows,
+                                             meta.logical_cols, u_col, u_row, ctx);
     }
     throw UnitProofError("ERR_VIEW_MISMATCH",
                          "flat lookup query requires VIEW_DIRECT or VIEW_CONST_PAD");
+}
+
+UnitResolvedViewOpening unit_resolve_flat_view_opening(
+    const UnitTensorView& view,
+    const UnitTensorMeta& meta,
+    const std::vector<UnitFr>& flat_v,
+    std::uint32_t batch_size) {
+    return unit_resolve_flat_view_opening_ctx(
+        view, meta, flat_v, UnitEvalContext::for_v10(batch_size));
 }
 
 // ---- File I/O & Hashing Helpers ----

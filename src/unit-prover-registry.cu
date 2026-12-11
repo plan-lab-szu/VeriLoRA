@@ -141,7 +141,47 @@ UnitProverContext::UnitProverContext(uint max_cols)
       pub_rope_cos(upload_i32_public_table(
           verilora_unit::UnitPublicTables::get().rope_cos_64x64)),
       pub_rope_sin(upload_i32_public_table(
-          verilora_unit::UnitPublicTables::get().rope_sin_64x64)) {}
+          verilora_unit::UnitPublicTables::get().rope_sin_64x64)),
+      pub_exp_lo_4096(upload_i32_public_table(
+          verilora_unit::UnitPublicTables::get().exp_lo_4096)),
+      pub_exp_hi_4096(upload_i32_public_table(
+          verilora_unit::UnitPublicTables::get().exp_hi_4096)),
+      pub_exp_hi_16384(upload_i32_public_table(
+          verilora_unit::UnitPublicTables::get().exp_hi_16384)),
+      pub_silu_mid_128(upload_i32_public_table(
+          verilora_unit::UnitPublicTables::get().silu_mid_128)),
+      pub_silu_grad_mid_128(upload_i32_public_table(
+          verilora_unit::UnitPublicTables::get().silu_grad_mid_128)),
+      pub_silu_hess_mid_128(upload_i32_public_table(
+          verilora_unit::UnitPublicTables::get().silu_hess_mid_128)),
+      pub_log_exp_16(upload_i32_public_table(
+          verilora_unit::UnitPublicTables::get().log_exp_16)),
+      pub_log_mant_mid_32768(upload_i32_public_table(
+          verilora_unit::UnitPublicTables::get().log_mant_mid_32768)),
+      pub_pow2_16(upload_i32_public_table(
+          verilora_unit::UnitPublicTables::get().pow2_16)) {}
+
+const FrTensor& UnitProverContext::pub_table_gpu(std::uint16_t table_id) const {
+    switch (table_id) {
+        case verilora_unit::kTableExp: return pub_exp_vals;
+        case verilora_unit::kTableSilu: return pub_silu_vals;
+        case verilora_unit::kTableSiluGrad: return pub_silu_grad_vals;
+        case verilora_unit::kTableExpLo4096: return pub_exp_lo_4096;
+        case verilora_unit::kTableExpHi4096: return pub_exp_hi_4096;
+        case verilora_unit::kTableExpHi16384: return pub_exp_hi_16384;
+        case verilora_unit::kTableSiluMid128: return pub_silu_mid_128;
+        case verilora_unit::kTableSiluGradMid128: return pub_silu_grad_mid_128;
+        case verilora_unit::kTableSiluHessMid128: return pub_silu_hess_mid_128;
+        case verilora_unit::kTableLogExp16: return pub_log_exp_16;
+        case verilora_unit::kTableLogMantMid32768: return pub_log_mant_mid_32768;
+        case verilora_unit::kTablePow2_16: return pub_pow2_16;
+        default:
+            throw verilora_unit::UnitProofError(
+                "ERR_LOOKUP_TABLE_EVAL",
+                "unknown table_id in UnitProverContext::pub_table_gpu: " +
+                    std::to_string(table_id));
+    }
+}
 
 std::unique_ptr<FrTensor> unit_clone_fr_tensor_checked(const FrTensor& src) {
     std::unique_ptr<FrTensor> copy(new FrTensor(src.size));

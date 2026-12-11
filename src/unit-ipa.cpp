@@ -570,6 +570,31 @@ void UnitIpaBatchVerifier::verify_all_prevalidated(
                     registered_rows, inline_rows, G_col, U_ipa, true);
 }
 
+void UnitIpaBatchVerifier::verify_all_stage_prevalidated(
+    const std::array<std::uint8_t, 32>& statement_sha256,
+    std::uint32_t stage_idx,
+    const std::array<std::uint8_t, 32>& stage_transcript_digest,
+    const std::vector<std::vector<UnitG1Affine>>& registered_rows,
+    const std::vector<std::vector<UnitG1Affine>>& inline_rows,
+    const std::vector<UnitG1Affine>& G_col,
+    const UnitG1Affine& U_ipa) const {
+    if (checks_.empty()) return;
+    static const char kDomain[] = "VeriLoRA-UnitVerify-StageBatchIPA-v1|";
+    std::vector<std::uint8_t> seed_in;
+    seed_in.reserve((sizeof(kDomain) - 1U) + 68U);
+    seed_in.insert(seed_in.end(), kDomain, kDomain + (sizeof(kDomain) - 1U));
+    seed_in.insert(seed_in.end(), statement_sha256.begin(), statement_sha256.end());
+    seed_in.push_back(static_cast<std::uint8_t>(stage_idx & 0xFFU));
+    seed_in.push_back(static_cast<std::uint8_t>((stage_idx >> 8) & 0xFFU));
+    seed_in.push_back(static_cast<std::uint8_t>((stage_idx >> 16) & 0xFFU));
+    seed_in.push_back(static_cast<std::uint8_t>((stage_idx >> 24) & 0xFFU));
+    seed_in.insert(seed_in.end(), stage_transcript_digest.begin(),
+                   stage_transcript_digest.end());
+    const std::array<std::uint8_t, 32> batch_seed = verilora_sha256::hash(
+        std::string(reinterpret_cast<const char*>(seed_in.data()), seed_in.size()));
+    verify_all_with_seed(batch_seed, registered_rows, inline_rows, G_col, U_ipa, true);
+}
+
 void UnitIpaBatchVerifier::verify_all_impl(
     const std::array<std::uint8_t, 32>& statement_sha256,
     const std::array<std::uint8_t, 32>& proof_sha256,
@@ -580,10 +605,6 @@ void UnitIpaBatchVerifier::verify_all_impl(
     const UnitG1Affine& U_ipa,
     bool trust_prevalidated_commits) const {
     if (checks_.empty()) return;
-    g1_validate_or_throw(U_ipa);
-    if (U_ipa.infinity) {
-        throw UnitProofError("ERR_POINT_NOT_IN_SUBGROUP", "U_ipa cannot be infinity");
-    }
 
     // Derive post-proof batching seed bound to the entire fixed statement, proof,
     // and final Fiat-Shamir transcript digest.
@@ -597,6 +618,22 @@ void UnitIpaBatchVerifier::verify_all_impl(
                    final_transcript_digest.end());
     const std::array<std::uint8_t, 32> batch_seed = verilora_sha256::hash(
         std::string(reinterpret_cast<const char*>(seed_in.data()), seed_in.size()));
+    verify_all_with_seed(batch_seed, registered_rows, inline_rows, G_col, U_ipa,
+                         trust_prevalidated_commits);
+}
+
+void UnitIpaBatchVerifier::verify_all_with_seed(
+    const std::array<std::uint8_t, 32>& batch_seed,
+    const std::vector<std::vector<UnitG1Affine>>& registered_rows,
+    const std::vector<std::vector<UnitG1Affine>>& inline_rows,
+    const std::vector<UnitG1Affine>& G_col,
+    const UnitG1Affine& U_ipa,
+    bool trust_prevalidated_commits) const {
+    if (checks_.empty()) return;
+    g1_validate_or_throw(U_ipa);
+    if (U_ipa.infinity) {
+        throw UnitProofError("ERR_POINT_NOT_IN_SUBGROUP", "U_ipa cannot be infinity");
+    }
 
     std::size_t max_W = 0;
     std::size_t total_lr_pts = 0;

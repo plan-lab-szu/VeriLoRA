@@ -17,9 +17,16 @@ extern const std::array<std::uint8_t, 8> kUnitStatementMagic;  // "VLUSTM\x01\x0
 extern const std::array<std::uint8_t, 8> kUnitProofMagic;      // "VLUPRF\x01\x00"
 extern const std::array<std::uint8_t, 8> kUnitEofMagic;        // "VLUEOF\x01\x00"
 
+// VLUNIT v1.1 binary magic headers (docs/UNIT_PROOF_FORMAT_V1_1.md Sections 1 & 2).
+extern const std::array<std::uint8_t, 8> kUnitStatementMagicV11;  // "VLUSTM\x01\x01"
+extern const std::array<std::uint8_t, 8> kUnitProofMagicV11;      // "VLUPRF\x01\x01"
+extern const std::array<std::uint8_t, 8> kUnitEofMagicV11;        // "VLUEOF\x01\x01"
+
 // Frozen S1 parameter constants (Section 4.1).
 constexpr std::uint32_t kUnitFlagsV1 = 0U;
 constexpr std::uint16_t kUnitScopeSingleLayer = 1U;
+constexpr std::uint16_t kUnitScopeMultiLayer = 2U;
+constexpr std::uint16_t kUnitLayerGlobal = 0xFFFFU;
 constexpr std::uint32_t kUnitScopeFlagSynthWeights = 1U;
 constexpr std::uint32_t kUnitS1NumLayers = 1U;
 constexpr std::uint32_t kUnitS1SeqLen = 64U;
@@ -30,7 +37,11 @@ constexpr std::uint32_t kUnitS1HeadDim = 128U;
 constexpr std::uint32_t kUnitS1LoraRank = 8U;
 constexpr std::uint32_t kUnitS1VocabSize = 0U;
 constexpr std::uint32_t kUnitS1NumericSpecVersion = 0U;
+constexpr std::uint32_t kUnitS2NumericSpecVersion = 1U;
 constexpr std::uint32_t kUnitS1FixedPointQ = 65536U;
+constexpr std::uint32_t kUnitS2ProbScaleP = 1048576U;
+constexpr std::uint32_t kUnitS2RopeThetaNum = 10000U;
+constexpr std::uint32_t kUnitS2MaxLayers = 64U;
 constexpr std::uint64_t kUnitS1RmsEpsDenRaw = 175921860ULL;
 constexpr std::uint32_t kUnitS1AttnScale = 5793U;
 constexpr std::uint32_t kUnitS1BoundaryCount = 17U;
@@ -56,6 +67,14 @@ enum UnitRoleId : std::uint16_t {
     kRoleDownstreamGradDX = 0x0023U,
     kRoleLoraDA = 0x0030U,
     kRoleLoraDB = 0x0031U,
+
+    // VLUNIT v1.1 multi-layer boundary role IDs (docs/UNIT_PROOF_FORMAT_V1_1.md Section 2.1).
+    kRoleWEmbed = 0x0040U,
+    kRoleWGammaFinal = 0x0041U,
+    kRoleWLmHead = 0x0042U,
+    kRoleBoundaryH = 0x0043U,
+    kRoleBoundaryGH = 0x0044U,
+    kRoleLossMean = 0x0045U,
 
     // Intermediate role IDs (Section 8.1).
     kRoleRaw = 0x1001U,
@@ -101,6 +120,14 @@ enum UnitPublicSentinel : std::uint32_t {
     kPubRopeSinFwd = 0xFFFF0006U,
     kPubRopeSinInv = 0xFFFF0007U,
     kPubRmsTarget = 0xFFFF0008U,
+
+    // VLUNIT v1.1 public sentinels (docs/UNIT_PROOF_FORMAT_V1_1.md Section 3.3).
+    kPubOneHotTargets = 0xFFFF0009U,
+    kPubOnesV = 0xFFFF000AU,
+    kPubOnesT = 0xFFFF000BU,
+    kPubVocabMask = 0xFFFF000CU,
+    kPubOneCol0 = 0xFFFF000DU,
+    kPubOnesTCol0 = 0xFFFF000EU,
 };
 
 // TensorView modes & flags (Section 5.1).
@@ -115,14 +142,25 @@ enum UnitViewMode : std::uint8_t {
 };
 constexpr std::uint8_t kViewFlagTranspose = 0x01U;
 
-// Frozen public nonlinear table IDs (Section 5.2).
+// Frozen public nonlinear table IDs (v1.0 Section 5.2 + v1.1 NUMERIC_SPEC Section 2).
 enum UnitPublicTableId : std::uint16_t {
     kTableExp = 1U,
     kTableSilu = 2U,
     kTableSiluGrad = 3U,
+
+    // Stage S2 (VLUNIT v1.1) public lookup tables (table_id = 4..12, all table_low = 0).
+    kTableExpLo4096 = 4U,
+    kTableExpHi4096 = 5U,
+    kTableExpHi16384 = 6U,
+    kTableSiluMid128 = 7U,
+    kTableSiluGradMid128 = 8U,
+    kTableSiluHessMid128 = 9U,
+    kTableLogExp16 = 10U,
+    kTableLogMantMid32768 = 11U,
+    kTablePow2_16 = 12U,
 };
 
-// Record types (Section 6.3).
+// Record types (v1.0 Section 6.3 + v1.1 Section 3).
 enum UnitRecordType : std::uint16_t {
     kRecCommitTensor = 0x01U,
     kRecOpening = 0x02U,
@@ -136,6 +174,7 @@ enum UnitRecordType : std::uint16_t {
     kRecRescale = 0x0AU,
     kRecLayerBoundary = 0x0BU,
     kRecMaskZero = 0x0CU,
+    kRecEmbedRowSelect = 0x0DU,
 };
 
 // Low-level little-endian binary writer/reader with fail-closed error codes.
@@ -149,6 +188,7 @@ class UnitByteWriter {
     void write_u32(std::uint32_t v);
     void write_i32(std::int32_t v);
     void write_u64(std::uint64_t v);
+    void write_i64(std::int64_t v);
     void write_len_bytes(const std::vector<std::uint8_t>& bytes, std::uint32_t max_len);
     void write_len_string(const std::string& text, std::uint32_t max_len);
     void write_fr(const UnitFr& v);
@@ -171,6 +211,7 @@ class UnitByteReader {
     std::uint32_t read_u32(const char* err_code = "ERR_RECORD_FRAMING");
     std::int32_t read_i32(const char* err_code = "ERR_RECORD_FRAMING");
     std::uint64_t read_u64(const char* err_code = "ERR_RECORD_FRAMING");
+    std::int64_t read_i64(const char* err_code = "ERR_RECORD_FRAMING");
     std::vector<std::uint8_t> read_len_bytes(std::uint32_t max_len,
                                              const char* framing_err = "ERR_RECORD_FRAMING");
     std::string read_len_string(std::uint32_t max_len,
@@ -265,6 +306,68 @@ struct UnitStatement {
 std::vector<UnitTensorMeta> unit_expected_s1_boundaries(std::uint32_t batch_size,
                                                         std::uint32_t layer_start = 0);
 
+// VLUNIT v1.1 multi-layer configuration & boundary schema (UNIT_PROOF_FORMAT_V1_1.md).
+struct UnitS2Config {
+    std::uint32_t num_layers = 24U;
+    std::uint32_t layer_start = 0U;
+    std::uint32_t batch_size = 1U;
+    std::uint32_t seq_len = 64U;
+    std::uint32_t hidden_dim = 2048U;
+    std::uint32_t ffn_dim = 5504U;
+    std::uint32_t num_heads = 16U;
+    std::uint32_t head_dim = 128U;
+    std::uint32_t lora_rank = 8U;
+    std::uint32_t vocab_size = 32000U;
+    std::uint32_t numeric_spec_version = kUnitS2NumericSpecVersion;
+    std::uint32_t fixed_point_q = kUnitS1FixedPointQ;
+    std::uint32_t prob_scale_p = kUnitS2ProbScaleP;
+    std::uint64_t rms_eps_den_raw = 87960930ULL;
+    std::uint32_t attn_scale_q = 5793U;
+    std::uint32_t rope_theta_num = kUnitS2RopeThetaNum;
+
+    void validate_bounds() const;
+
+    std::uint32_t total_tokens() const noexcept { return batch_size * seq_len; }
+    std::uint32_t boundary_count() const noexcept { return 15U * num_layers + 6U; }
+    std::uint32_t tid_w_embed() const noexcept { return 0U; }
+    std::uint32_t tid_w_gamma_final() const noexcept { return 1U; }
+    std::uint32_t tid_w_lm_head() const noexcept { return 2U; }
+    std::uint32_t tid_h(std::uint32_t l) const noexcept { return 3U + l; }
+    std::uint32_t tid_gh(std::uint32_t l) const noexcept { return 4U + num_layers + l; }
+    std::uint32_t tid_loss_mean() const noexcept { return 5U + 2U * num_layers; }
+    std::uint32_t layer_base_tid(std::uint32_t l) const noexcept {
+        return 6U + 2U * num_layers + 13U * l;
+    }
+
+    static std::uint32_t expected_attn_scale_q(std::uint32_t head_dim);
+    static std::uint64_t default_rms_eps_den_raw(std::uint32_t hidden_dim);
+};
+
+// Fixed 15*L + 6 boundary TensorMeta entries for VLUNIT v1.1 (Section 2.1).
+std::vector<UnitTensorMeta> unit_expected_v11_boundaries(const UnitS2Config& cfg);
+
+// Public Statement VLUSTM\x01\x01 (docs/UNIT_PROOF_FORMAT_V1_1.md Section 2).
+struct UnitStatementV11 {
+    std::uint32_t flags = kUnitFlagsV1;
+    std::uint16_t scope_kind = kUnitScopeMultiLayer;
+    std::uint16_t generator_suite_id = kGeneratorSuiteSha256TaiCofactorV1;
+    std::uint32_t scope_flags = 0U;
+
+    UnitS2Config cfg{};
+    std::array<std::uint8_t, 32> model_digest{};
+    std::string model_revision;
+    std::vector<std::uint32_t> token_ids;
+    std::vector<std::uint32_t> targets;
+    std::int64_t loss_mean_q = 0;
+    std::vector<UnitTensorDecl> boundaries;
+
+    void validate(bool verify_points = true) const;
+    std::vector<std::uint8_t> serialize() const;
+    static UnitStatementV11 deserialize(const std::uint8_t* data, std::size_t len);
+    static UnitStatementV11 deserialize_file(const std::string& path,
+                                             std::array<std::uint8_t, 32>* sha256_out = nullptr);
+};
+
 // 48-byte TensorView (Section 5.1).
 struct UnitTensorView {
     std::uint32_t tensor_id = 0;
@@ -292,7 +395,7 @@ struct UnitTensorView {
     static UnitTensorView deserialize(UnitByteReader& r);
 };
 
-bool unit_is_valid_public_sentinel(std::uint32_t tid) noexcept;
+bool unit_is_valid_public_sentinel(std::uint32_t tid, bool allow_v11 = false) noexcept;
 
 // Ergonomic TensorView constructors.
 UnitTensorView view_direct(std::uint32_t tid, bool transpose = false) noexcept;
@@ -316,6 +419,8 @@ struct UnitProofHeader {
 
     void serialize(UnitByteWriter& w) const;
     static UnitProofHeader deserialize(UnitByteReader& r);
+    void serialize_v11(UnitByteWriter& w) const;
+    static UnitProofHeader deserialize_v11(UnitByteReader& r);
 };
 
 struct UnitRecordFrameHeader {
@@ -333,15 +438,45 @@ struct UnitProofFooter {
 
     void serialize(UnitByteWriter& w) const;
     static UnitProofFooter deserialize(UnitByteReader& r);
+    void serialize_v11(UnitByteWriter& w) const;
+    static UnitProofFooter deserialize_v11(UnitByteReader& r);
 };
 
-// Frozen Section 5.2 public tables with mandatory startup SHA-256 self-check.
+// Parameterized deterministic RoPE tables for general (S, HD, theta).
+struct UnitRopeTables {
+    std::uint32_t seq_len = 0;
+    std::uint32_t head_dim = 0;
+    std::uint32_t rope_theta_num = kUnitS2RopeThetaNum;
+    std::vector<std::int32_t> cos_i32;
+    std::vector<std::int32_t> sin_i32;
+    std::vector<UnitFr> cos_fr;
+    std::vector<UnitFr> sin_fr;
+
+    static UnitRopeTables build(std::uint32_t seq_len,
+                                std::uint32_t head_dim,
+                                std::uint32_t rope_theta_num = kUnitS2RopeThetaNum);
+};
+
+// Frozen v1.0 Section 5.2 + S2 NUMERIC_SPEC Section 2 public tables with
+// mandatory startup SHA-256 self-check.
 struct UnitPublicTables {
+    // v1.0 tables (table_id 1..3) + S1 64x64 RoPE.
     std::vector<std::int32_t> exp_table;       // N = 8192, low = -8191
     std::vector<std::int32_t> silu_table;      // N = 524288, low = -262144
     std::vector<std::int32_t> silu_grad_table; // N = 524288, low = -262144
     std::vector<std::int32_t> rope_cos_64x64;  // 4096 entries [pos*64 + lane]
     std::vector<std::int32_t> rope_sin_64x64;  // 4096 entries [pos*64 + lane]
+
+    // S2 (v1.1) tables (table_id 4..12, all table_low = 0).
+    std::vector<std::int32_t> exp_lo_4096;          // id=4,  N=4096
+    std::vector<std::int32_t> exp_hi_4096;          // id=5,  N=4096
+    std::vector<std::int32_t> exp_hi_16384;         // id=6,  N=16384
+    std::vector<std::int32_t> silu_mid_128;         // id=7,  N=32768
+    std::vector<std::int32_t> silu_grad_mid_128;    // id=8,  N=32768
+    std::vector<std::int32_t> silu_hess_mid_128;    // id=9,  N=32768
+    std::vector<std::int32_t> log_exp_16;           // id=10, N=16
+    std::vector<std::int32_t> log_mant_mid_32768;   // id=11, N=32768
+    std::vector<std::int32_t> pow2_16;              // id=12, N=16
 
     // Pre-converted canonical Fr representations for fast CPU MLE evaluation.
     std::vector<UnitFr> exp_fr;
@@ -350,13 +485,45 @@ struct UnitPublicTables {
     std::vector<UnitFr> rope_cos_fr;
     std::vector<UnitFr> rope_sin_fr;
 
+    std::vector<UnitFr> exp_lo_4096_fr;
+    std::vector<UnitFr> exp_hi_4096_fr;
+    std::vector<UnitFr> exp_hi_16384_fr;
+    std::vector<UnitFr> silu_mid_128_fr;
+    std::vector<UnitFr> silu_grad_mid_128_fr;
+    std::vector<UnitFr> silu_hess_mid_128_fr;
+    std::vector<UnitFr> log_exp_16_fr;
+    std::vector<UnitFr> log_mant_mid_32768_fr;
+    std::vector<UnitFr> pow2_16_fr;
+
     static const UnitPublicTables& get();
     static UnitPublicTables build_and_verify();
 
+    bool is_valid_table_id(std::uint16_t table_id, bool allow_v11 = false) const noexcept;
     std::int32_t table_low(std::uint16_t table_id) const;
     std::uint32_t table_size(std::uint16_t table_id) const;
     std::int32_t table_output_at0(std::uint16_t table_id) const;
+    const std::vector<std::int32_t>& table_output_i32(std::uint16_t table_id) const;
     const std::vector<UnitFr>& table_output_fr(std::uint16_t table_id) const;
+};
+
+// Context for parameterized public sentinel evaluation & view resolution.
+struct UnitEvalContext {
+    std::uint32_t batch_size = 1U;
+    std::uint32_t seq_len = kUnitS1SeqLen;
+    std::uint32_t hidden_dim = kUnitS1HiddenDim;
+    std::uint32_t ffn_dim = kUnitS1FfnDim;
+    std::uint32_t num_heads = kUnitS1NumHeads;
+    std::uint32_t head_dim = kUnitS1HeadDim;
+    std::uint32_t vocab_size = 0U;
+    std::uint32_t rope_theta_num = kUnitS2RopeThetaNum;
+    bool is_v11 = false;
+    const UnitRopeTables* rope = nullptr;
+    const std::vector<std::uint32_t>* targets = nullptr;
+
+    static UnitEvalContext for_v10(std::uint32_t batch_size) noexcept;
+    static UnitEvalContext for_v11(const UnitS2Config& cfg,
+                                   const UnitRopeTables* rope,
+                                   const std::vector<std::uint32_t>* targets) noexcept;
 };
 
 // Helper signed/unsigned integer -> canonical Fr conversions.
@@ -369,15 +536,21 @@ UnitFr unit_eval_eq(const std::vector<UnitFr>& u, const std::vector<UnitFr>& v);
 UnitFr unit_eval_eq_zero(const std::vector<UnitFr>& u);
 UnitFr unit_eval_mle_table(const std::vector<UnitFr>& table, const std::vector<UnitFr>& u);
 
-// Exact evaluation of the 8 frozen public sentinels (Section 5.1).
-// `req_rows`/`req_cols` are the logical dimensions requested by the relation;
-// `u_col`/`u_row` are LSB-first coordinates (empty vector if axis physical size is 1).
+// Exact evaluation of public sentinels (v1.0 + parameterized v1.1).
 UnitFr unit_eval_public_sentinel(const UnitPublicTables& tables,
                                  std::uint32_t sentinel_tid,
                                  std::uint32_t req_rows,
                                  std::uint32_t req_cols,
                                  const std::vector<UnitFr>& u_col,
                                  const std::vector<UnitFr>& u_row);
+
+UnitFr unit_eval_public_sentinel_ctx(const UnitPublicTables& tables,
+                                     const UnitEvalContext& ctx,
+                                     std::uint32_t sentinel_tid,
+                                     std::uint32_t req_rows,
+                                     std::uint32_t req_cols,
+                                     const std::vector<UnitFr>& u_col,
+                                     const std::vector<UnitFr>& u_row);
 
 // Lookup public table evaluations + zero-denominator guard (Section 6.3 0x08/0x09).
 struct UnitLookupTableEval {
@@ -417,6 +590,21 @@ UnitResolvedViewOpening unit_resolve_view_opening(
     const std::vector<UnitFr>& u_col,
     const std::vector<UnitFr>& u_row,
     std::uint32_t batch_size = 1);
+
+UnitResolvedViewOpening unit_resolve_view_opening_ctx(
+    const UnitTensorView& view,
+    const UnitTensorMeta& meta,
+    std::uint32_t req_rows,
+    std::uint32_t req_cols,
+    const std::vector<UnitFr>& u_col,
+    const std::vector<UnitFr>& u_row,
+    const UnitEvalContext& ctx);
+
+UnitResolvedViewOpening unit_resolve_flat_view_opening_ctx(
+    const UnitTensorView& view,
+    const UnitTensorMeta& meta,
+    const std::vector<UnitFr>& flat_v,
+    const UnitEvalContext& ctx);
 
 // Convenience resolver for flat lookup query vectors `flat_v` of length K
 // (supports VIEW_DIRECT and VIEW_CONST_PAD on committed tensors).

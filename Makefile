@@ -39,6 +39,7 @@ LOOKUP_FILE_OBJ := $(BUILD_DIR)/lookup-file.o
 OPENING_TRACE_OBJ := $(BUILD_DIR)/opening-trace.o
 UNIT_CRYPTO_CPU_TARGET := $(BUILD_DIR)/test-unit-crypto-cpu
 UNIT_FORMAT_CPU_TARGET := $(BUILD_DIR)/test-unit-format-cpu
+UNIT_S2_CPU_TARGET := $(BUILD_DIR)/test-unit-s2-cpu
 UNIT_IPA_GPU_TARGET := $(BUILD_DIR)/test-unit-ipa-gpu
 UNIT_IPA_GPU_OBJ := $(BUILD_DIR)/test-unit-ipa-gpu.o
 UNIT_REGISTRY_GPU_TARGET := $(BUILD_DIR)/test-unit-registry-gpu
@@ -50,24 +51,28 @@ UNIT_PROVE_OBJ := $(BUILD_DIR)/verilora-prove-unit.o
 UNIT_VERIFY_TARGET := $(BUILD_DIR)/verilora-verify-unit
 .DEFAULT_GOAL := all
 
-UNIT_CPU_NAMES := unit-bls12-381 unit-transcript unit-ipa unit-format unit-schedule unit-verifier-core
+UNIT_CPU_NAMES := unit-bls12-381 unit-transcript unit-ipa unit-format unit-schedule unit-s2-schedule unit-verifier-core
 UNIT_CPU_OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(UNIT_CPU_NAMES)))
 
 COMMON_NAMES := bls12-381 ioutils commitment fr-tensor g1-tensor proof \
                 polynomial zkfc tlookup rescaling zk-relations verify-timing \
                 proof-transcript multilinear-opening safe-generators unit-ipa-gpu \
-                unit-prover-registry unit-layer-driver unit-relation-prover
+                unit-prover-registry unit-layer-driver unit-relation-prover \
+                unit-s2-driver
 COMMON_OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(COMMON_NAMES))) $(LEGACY_CPU_OBJ) $(UNIT_CPU_OBJS)
 TRAIN_OBJ := $(BUILD_DIR)/verilora-zk-training.o
 
 $(TRAIN_OBJ): src/tlookup.cuh src/zk-relations.cuh
 $(BUILD_DIR)/tlookup.o: src/tlookup.cuh src/unit-bls12-381.hpp
 $(BUILD_DIR)/proof-transcript.o: src/sha256.hpp
-$(BUILD_DIR)/unit-bls12-381.o: src/unit-bls12-381.hpp src/sha256.hpp
+$(BUILD_DIR)/unit-bls12-381.o: src/unit-bls12-381.cpp src/unit-bls12-381.hpp src/sha256.hpp
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CPP_STD) -O3 -funroll-loops -Wall -Wextra -pthread $(INCLUDES) -c src/unit-bls12-381.cpp -o $@
 $(BUILD_DIR)/unit-transcript.o: src/unit-transcript.hpp src/unit-bls12-381.hpp src/sha256.hpp
 $(BUILD_DIR)/unit-ipa.o: src/unit-ipa.hpp src/unit-transcript.hpp src/unit-bls12-381.hpp src/sha256.hpp
 $(BUILD_DIR)/unit-format.o: src/unit-format.hpp src/unit-ipa.hpp src/unit-bls12-381.hpp src/sha256.hpp
 $(BUILD_DIR)/unit-schedule.o: src/unit-schedule.hpp src/unit-format.hpp src/unit-ipa.hpp src/unit-bls12-381.hpp
+$(BUILD_DIR)/unit-s2-schedule.o: src/unit-schedule.hpp src/unit-format.hpp src/unit-ipa.hpp src/unit-bls12-381.hpp
 $(BUILD_DIR)/unit-verifier-core.o: src/unit-verifier-core.hpp src/unit-schedule.hpp src/unit-format.hpp src/unit-ipa.hpp src/unit-transcript.hpp src/unit-bls12-381.hpp
 $(LEGACY_CPU_OBJ): src/legacy-opening-cpu.hpp src/unit-bls12-381.hpp src/unit-ipa.hpp src/sha256.hpp
 $(BUILD_DIR)/safe-generators.o: src/safe-generators.cuh src/unit-bls12-381.hpp
@@ -75,7 +80,8 @@ $(BUILD_DIR)/unit-ipa-gpu.o: src/unit-ipa-gpu.cuh src/safe-generators.cuh src/un
 $(BUILD_DIR)/unit-prover-registry.o: src/unit-prover-registry.cuh src/unit-format.hpp src/unit-schedule.hpp src/unit-transcript.hpp src/unit-ipa-gpu.cuh src/safe-generators.cuh
 $(BUILD_DIR)/unit-layer-driver.o: src/unit-layer-driver.cuh src/unit-prover-registry.cuh src/unit-format.hpp src/unit-schedule.hpp src/unit-transcript.hpp src/safe-generators.cuh
 $(BUILD_DIR)/unit-relation-prover.o: src/unit-relation-prover.cuh src/unit-layer-driver.cuh src/unit-prover-registry.cuh src/unit-format.hpp src/unit-schedule.hpp src/unit-transcript.hpp src/unit-ipa-gpu.cuh src/safe-generators.cuh
-$(UNIT_PROVE_OBJ): src/unit-relation-prover.cuh src/unit-layer-driver.cuh src/unit-prover-registry.cuh src/unit-format.hpp src/unit-schedule.hpp src/unit-transcript.hpp src/unit-ipa-gpu.cuh src/safe-generators.cuh
+$(BUILD_DIR)/unit-s2-driver.o: src/unit-s2-driver.cuh src/unit-relation-prover.cuh src/unit-prover-registry.cuh src/unit-format.hpp src/unit-schedule.hpp src/unit-transcript.hpp src/unit-ipa-gpu.cuh src/safe-generators.cuh
+$(UNIT_PROVE_OBJ): src/unit-s2-driver.cuh src/unit-relation-prover.cuh src/unit-layer-driver.cuh src/unit-prover-registry.cuh src/unit-format.hpp src/unit-schedule.hpp src/unit-transcript.hpp src/unit-ipa-gpu.cuh src/safe-generators.cuh
 $(BUILD_DIR)/commitment.o: src/commitment.cuh src/safe-generators.cuh
 $(BUILD_DIR)/g1-tensor.o: src/g1-tensor.cuh src/proof-file-validation.cuh src/unit-bls12-381.hpp
 $(BUILD_DIR)/multilinear-opening.o: src/multilinear-opening.cuh src/legacy-opening-cpu.hpp src/proof-file-validation.cuh src/unit-bls12-381.hpp
@@ -163,6 +169,10 @@ $(UNIT_CRYPTO_CPU_TARGET): scripts/test-unit-crypto-cpu.cpp $(UNIT_CPU_OBJS)
 	$(CXX) $(CPU_FLAGS) $(INCLUDES) $^ -o $@
 
 $(UNIT_FORMAT_CPU_TARGET): scripts/test-unit-format-cpu.cpp $(UNIT_CPU_OBJS)
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CPU_FLAGS) $(INCLUDES) $^ -o $@
+
+$(UNIT_S2_CPU_TARGET): scripts/test-unit-s2-cpu.cpp $(UNIT_CPU_OBJS)
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CPU_FLAGS) $(INCLUDES) $^ -o $@
 
@@ -265,6 +275,10 @@ test-unit-crypto-cpu: $(UNIT_CRYPTO_CPU_TARGET)
 .PHONY: test-unit-format-cpu
 test-unit-format-cpu: $(UNIT_FORMAT_CPU_TARGET)
 	$(UNIT_FORMAT_CPU_TARGET)
+
+.PHONY: test-unit-s2-cpu
+test-unit-s2-cpu: $(UNIT_S2_CPU_TARGET)
+	$(UNIT_S2_CPU_TARGET)
 
 .PHONY: test-unit-ipa-gpu
 test-unit-ipa-gpu: $(UNIT_IPA_GPU_TARGET)

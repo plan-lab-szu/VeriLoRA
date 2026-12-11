@@ -25,8 +25,20 @@ struct UnitProverContext {
     FrTensor pub_silu_grad_vals;
     FrTensor pub_rope_cos;
     FrTensor pub_rope_sin;
+    // Stage S2 (VLUNIT v1.1) public lookup tables (table_id = 4..12).
+    FrTensor pub_exp_lo_4096;
+    FrTensor pub_exp_hi_4096;
+    FrTensor pub_exp_hi_16384;
+    FrTensor pub_silu_mid_128;
+    FrTensor pub_silu_grad_mid_128;
+    FrTensor pub_silu_hess_mid_128;
+    FrTensor pub_log_exp_16;
+    FrTensor pub_log_mant_mid_32768;
+    FrTensor pub_pow2_16;
 
     explicit UnitProverContext(uint max_cols = verilora_unit::kUnitMaxPhysCols);
+
+    const FrTensor& pub_table_gpu(std::uint16_t table_id) const;
 };
 
 // Checked GPU copy helper (never discards cudaMalloc/cudaMemcpy errors).

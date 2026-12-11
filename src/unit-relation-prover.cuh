@@ -25,6 +25,11 @@ class UnitProverBackend {
     virtual ~UnitProverBackend() = default;
     virtual const UnitProverContext& ctx() const = 0;
     virtual std::uint32_t batch_size() const = 0;
+    virtual const verilora_unit::UnitEvalContext& eval_ctx() const;
+    virtual const FrTensor& rope_cos_gpu() const { return ctx().pub_rope_cos; }
+    virtual const FrTensor& rope_sin_gpu() const { return ctx().pub_rope_sin; }
+    virtual const std::uint32_t* targets_gpu() const { return nullptr; }
+    virtual const std::vector<std::uint32_t>* token_ids_host() const { return nullptr; }
     virtual const verilora_unit::UnitTensorMeta& meta(std::uint32_t tid) const = 0;
     virtual const FrTensor& witness(std::uint32_t tid) const = 0;
     virtual void absorb(const std::string& tag,
@@ -53,6 +58,13 @@ class UnitProverBackend {
         uint phys_cols,
         const std::vector<verilora_unit::UnitFr>& p_col,
         const std::vector<verilora_unit::UnitFr>& p_row) = 0;
+    virtual verilora_unit::UnitIpaProof prove_ipa_registered_bytes(
+        const std::string& prefix,
+        const std::uint8_t* target_bytes,
+        std::size_t target_len,
+        std::uint32_t tid,
+        const std::vector<verilora_unit::UnitFr>& p_col,
+        const std::vector<verilora_unit::UnitFr>& p_row);
 };
 
 // Standalone fixture backend (for KAT A/B and T1.4a per-record unit tests).
@@ -226,6 +238,58 @@ void unit_prove_rescale_record_gpu(
     const verilora_unit::UnitTensorView& ql_query_view,
     std::uint32_t ql_query_D,
     std::uint32_t ql_mult_tid,
+    std::vector<std::uint8_t>& record_stream);
+
+// VLUNIT v1.1 two-limb remainder REC_RESCALE (scale_s = 1048576 = 2^20).
+void unit_prove_rescale_2limb_record_gpu(
+    UnitProverBackend& backend,
+    std::uint32_t seq_idx,
+    std::uint32_t logical_rows,
+    std::uint32_t logical_cols,
+    std::uint32_t scale_s,
+    std::uint16_t quotient_limbs,
+    const verilora_unit::UnitTensorView& input_view,
+    const verilora_unit::UnitTensorView& quotient_view,
+    const verilora_unit::UnitTensorView& remainder_view,
+    const verilora_unit::UnitTensorView& r_lo_view,
+    const verilora_unit::UnitTensorView& r_hi_view,
+    const verilora_unit::UnitTensorView& q_limbs_view,
+    const verilora_unit::UnitTensorView& r_lo_query_view,
+    std::uint32_t r_lo_query_D,
+    std::uint32_t r_lo_mult_tid,
+    const verilora_unit::UnitTensorView& r_hi_query_view,
+    std::uint32_t r_hi_query_D,
+    std::uint32_t r_hi_mult_tid,
+    const verilora_unit::UnitTensorView& ql_query_view,
+    std::uint32_t ql_query_D,
+    std::uint32_t ql_mult_tid,
+    std::vector<std::uint8_t>& record_stream);
+
+// VLUNIT v1.1 REC_LAYER_BOUNDARY (0x0B).
+void unit_prove_layer_boundary_record_gpu(
+    UnitProverBackend& backend,
+    std::uint32_t seq_idx,
+    std::uint32_t left_layer,
+    std::uint32_t right_layer,
+    std::uint32_t fwd_tid,
+    std::uint32_t bwd_tid,
+    std::vector<std::uint8_t>& record_stream);
+
+// VLUNIT v1.1 REC_EMBED_ROW_SELECT (0x0D).
+void unit_prove_embed_row_select_record_gpu(
+    UnitProverBackend& backend,
+    std::uint32_t seq_idx,
+    std::uint32_t embed_tid,
+    std::uint32_t out_tid,
+    std::uint32_t T,
+    std::uint32_t D,
+    std::uint32_t V,
+    std::vector<std::uint8_t>& record_stream);
+
+// Unified dispatcher for any scheduled relation record (0x02..0x0D).
+void unit_prove_scheduled_relation_gpu(
+    UnitProverBackend& backend,
+    const verilora_unit::UnitScheduledRecord& srec,
     std::vector<std::uint8_t>& record_stream);
 
 // Full single-layer UnitRelationSink implementation (T1.4a / T1.4b) that emits

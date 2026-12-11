@@ -565,32 +565,41 @@ __global__ void rp_materialize_head_slice_kernel(const Fr_t* parent,
                                                  Fr_t* dst,
                                                  uint b,
                                                  uint h,
+                                                 uint S,
+                                                 uint HD,
+                                                 uint D,
                                                  bool transpose) {
-    const uint gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid >= 64U * 128U) return;
-    const uint out_cols = transpose ? 64U : 128U;
-    const uint r = gid / out_cols;
-    const uint c = gid % out_cols;
+    const std::size_t gid =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(S) * HD;
+    if (gid >= total) return;
+    const uint out_cols = transpose ? S : HD;
+    const uint r = static_cast<uint>(gid / out_cols);
+    const uint c = static_cast<uint>(gid % out_cols);
     const uint s = transpose ? c : r;
     const uint hd = transpose ? r : c;
-    const std::size_t tok = static_cast<std::size_t>(b) * 64U + s;
-    const std::size_t col = static_cast<std::size_t>(h) * 128U + hd;
-    dst[gid] = parent[tok * 4096U + col];
+    const std::size_t tok = static_cast<std::size_t>(b) * S + s;
+    const std::size_t col = static_cast<std::size_t>(h) * HD + hd;
+    dst[gid] = parent[tok * D + col];
 }
 
 __global__ void rp_materialize_bhs_slice_kernel(const Fr_t* parent,
                                                 Fr_t* dst,
                                                 uint b,
                                                 uint h,
+                                                uint S,
+                                                uint H,
                                                 bool transpose) {
-    const uint gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid >= 64U * 64U) return;
-    const uint r = gid / 64U;
-    const uint c = gid % 64U;
+    const std::size_t gid =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(S) * S;
+    if (gid >= total) return;
+    const uint r = static_cast<uint>(gid / S);
+    const uint c = static_cast<uint>(gid % S);
     const uint sr = transpose ? c : r;
     const uint sc = transpose ? r : c;
-    const std::size_t base_row = (static_cast<std::size_t>(b) * 32U + h) * 64U;
-    dst[gid] = parent[(base_row + sr) * 64U + sc];
+    const std::size_t base_row = (static_cast<std::size_t>(b) * H + h) * S;
+    dst[gid] = parent[(base_row + sr) * S + sc];
 }
 
 __global__ void rp_materialize_row_select_kernel(const Fr_t* src,
@@ -654,8 +663,13 @@ __global__ void rp_materialize_public_kernel(Fr_t* dst,
                                              uint req_c,
                                              uint phys_r,
                                              uint phys_c,
+                                             uint seq_len,
+                                             uint half_hd,
+                                             uint vocab_size,
+                                             Fr_t rms_target,
                                              const Fr_t* rope_cos,
-                                             const Fr_t* rope_sin) {
+                                             const Fr_t* rope_sin,
+                                             const uint* targets) {
     const std::size_t gid =
         static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::size_t total = static_cast<std::size_t>(phys_r) * phys_c;
@@ -668,22 +682,54 @@ __global__ void rp_materialize_public_kernel(Fr_t* dst,
     }
     if (sentinel_tid == kPubZero) {
         dst[gid] = rp_fr_zero();
-    } else if (sentinel_tid == kPubOnes || sentinel_tid == kPubOnesS) {
+    } else if (sentinel_tid == kPubOnes || sentinel_tid == kPubOnesS ||
+               sentinel_tid == kPubOnesT) {
         dst[gid] = rp_fr_one();
+    } else if (sentinel_tid == kPubOnesV) {
+        const bool live = (req_c == 1U) ? (r < vocab_size) : (c < vocab_size);
+        dst[gid] = live ? rp_fr_one() : rp_fr_zero();
+    } else if (sentinel_tid == kPubVocabMask) {
+        dst[gid] = (c < vocab_size) ? rp_fr_one() : rp_fr_zero();
+    } else if (sentinel_tid == kPubOneHotTargets) {
+        dst[gid] = (c < vocab_size && targets != nullptr && c == targets[r])
+                       ? rp_fr_one()
+                       : rp_fr_zero();
+    } else if (sentinel_tid == kPubOneCol0 || sentinel_tid == kPubOnesTCol0) {
+        dst[gid] = (c == 0U) ? rp_fr_one() : rp_fr_zero();
     } else if (sentinel_tid == kPubCausalMask) {
         dst[gid] = (r >= c) ? rp_fr_one() : rp_fr_zero();
     } else if (sentinel_tid == kPubRopeCos) {
-        dst[gid] = rope_cos[(r & 63U) * 64U + (c & 63U)];
+        const uint pos = r & (seq_len - 1U);
+        const uint lane = c & (half_hd - 1U);
+        dst[gid] = rope_cos[pos * half_hd + lane];
     } else if (sentinel_tid == kPubRopeSinFwd || sentinel_tid == kPubRopeSinInv) {
-        const Fr_t s = rope_sin[(r & 63U) * 64U + (c & 63U)];
-        const bool second_half = ((c >> 6) & 1U) != 0U;
+        const uint pos = r & (seq_len - 1U);
+        const uint lane = c & (half_hd - 1U);
+        const Fr_t s = rope_sin[pos * half_hd + lane];
+        const bool second_half = ((c / half_hd) & 1U) != 0U;
         const bool pos_sign = (sentinel_tid == kPubRopeSinFwd) ? second_half : !second_half;
         dst[gid] = pos_sign ? s : rp_fr_neg(s);
     } else if (sentinel_tid == kPubRmsTarget) {
-        dst[gid] = Fr_t{0, 0, 16384U, 0, 0, 0, 0, 0};
+        dst[gid] = rms_target;
     } else {
         dst[gid] = rp_fr_zero();
     }
+}
+
+__global__ void rp_embed_agg_row_kernel(const Fr_t* w_embed,
+                                        const uint* token_ids,
+                                        const Fr_t* w_pos,
+                                        Fr_t* agg_row,
+                                        uint T,
+                                        uint D) {
+    const uint c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= D) return;
+    Fr_t acc = rp_fr_zero();
+    for (uint t = 0; t < T; ++t) {
+        const std::size_t row = static_cast<std::size_t>(token_ids[t]);
+        acc = rp_fr_add(acc, rp_fr_mul(w_pos[t], w_embed[row * D + c]));
+    }
+    agg_row[c] = acc;
 }
 
 __global__ void rp_materialize_mask_indicator_kernel(Fr_t* dst,
@@ -786,45 +832,96 @@ std::unique_ptr<FrTensor> materialize_view_2d_gpu(const UnitProverBackend& backe
         throw UnitProofError("ERR_BOUNDS", "materialize_view_2d_gpu total exceeds limit");
     }
 
+    const UnitEvalContext& ectx = backend.eval_ctx();
+    const std::uint32_t B = ectx.batch_size;
+    const std::uint32_t S = ectx.seq_len;
+    const std::uint32_t D = ectx.hidden_dim;
+    const std::uint32_t H = ectx.num_heads;
+    const std::uint32_t HD = ectx.head_dim;
+    const std::uint32_t V = ectx.vocab_size;
+    const std::uint32_t T = B * S;
+
     if (view.is_public_sentinel()) {
         const std::uint32_t sid = view.tensor_id;
         if (sid == kPubZero) {
             // Valid for any positive requested extent.
         } else if (sid == kPubOnes) {
-            if (!((req_rows == kUnitS1HiddenDim && req_cols == 1U) ||
-                  (req_rows == 1U && req_cols == kUnitS1HiddenDim))) {
+            if (!((req_rows == D && req_cols == 1U) ||
+                  (req_rows == 1U && req_cols == D))) {
                 throw UnitProofError("ERR_VIEW_MISMATCH",
-                                     "PUB_ONES requires (4096,1) or (1,4096)");
+                                     "PUB_ONES requires (D,1) or (1,D)");
             }
         } else if (sid == kPubOnesS) {
-            if (!((req_rows == kUnitS1SeqLen && req_cols == 1U) ||
-                  (req_rows == 1U && req_cols == kUnitS1SeqLen))) {
+            if (!((req_rows == S && req_cols == 1U) ||
+                  (req_rows == 1U && req_cols == S))) {
                 throw UnitProofError("ERR_VIEW_MISMATCH",
-                                     "PUB_ONES_S requires (64,1) or (1,64)");
+                                     "PUB_ONES_S requires (S,1) or (1,S)");
             }
         } else if (sid == kPubCausalMask) {
-            if (req_rows != kUnitS1SeqLen || req_cols != kUnitS1SeqLen) {
+            if (req_rows != S || req_cols != S) {
                 throw UnitProofError("ERR_VIEW_MISMATCH",
-                                     "PUB_CAUSAL_MASK requires (64,64)");
+                                     "PUB_CAUSAL_MASK requires (S,S)");
             }
         } else if (sid == kPubRopeCos || sid == kPubRopeSinFwd || sid == kPubRopeSinInv) {
-            if ((req_rows != 64U && req_rows != 128U) || req_cols != kUnitS1HiddenDim) {
+            const bool valid_r = ectx.is_v11 ? (req_rows == T) : (req_rows == 64U || req_rows == 128U);
+            if (!valid_r || req_cols != D) {
                 throw UnitProofError("ERR_VIEW_MISMATCH",
-                                     "PUB_ROPE_* requires (64|128,4096)");
+                                     "PUB_ROPE_* requires (T,D)");
             }
         } else if (sid == kPubRmsTarget) {
-            if (req_rows != 1U || (req_cols != 64U && req_cols != 128U)) {
+            const bool valid_c = ectx.is_v11 ? (req_cols == T) : (req_cols == 64U || req_cols == 128U);
+            if (req_rows != 1U || !valid_c) {
                 throw UnitProofError("ERR_VIEW_MISMATCH",
-                                     "PUB_RMS_TARGET requires (1,64|128)");
+                                     "PUB_RMS_TARGET requires (1,T)");
+            }
+        } else if (ectx.is_v11 && sid == kPubOneHotTargets) {
+            const std::uint32_t Vp = unit_next_pow2_u32(V);
+            if (req_rows != T || (req_cols != V && req_cols != Vp) ||
+                backend.targets_gpu() == nullptr) {
+                throw UnitProofError("ERR_VIEW_MISMATCH",
+                                     "PUB_ONE_HOT_TARGETS shape or GPU targets missing");
+            }
+        } else if (ectx.is_v11 && sid == kPubOnesV) {
+            const std::uint32_t Vp = unit_next_pow2_u32(V);
+            if (!(((req_rows == V || req_rows == Vp) && req_cols == 1U) ||
+                  (req_rows == 1U && (req_cols == V || req_cols == Vp)))) {
+                throw UnitProofError("ERR_VIEW_MISMATCH",
+                                     "PUB_ONES_V requires (V,1) or (1,V)");
+            }
+        } else if (ectx.is_v11 && sid == kPubOnesT) {
+            if (!((req_rows == T && req_cols == 1U) ||
+                  (req_rows == 1U && req_cols == T))) {
+                throw UnitProofError("ERR_VIEW_MISMATCH",
+                                     "PUB_ONES_T requires (T,1) or (1,T)");
+            }
+        } else if (ectx.is_v11 && sid == kPubVocabMask) {
+            const std::uint32_t Vp = unit_next_pow2_u32(V);
+            if (req_rows != T || (req_cols != V && req_cols != Vp)) {
+                throw UnitProofError("ERR_VIEW_MISMATCH",
+                                     "PUB_VOCAB_MASK requires (T,V)");
+            }
+        } else if (ectx.is_v11 && sid == kPubOneCol0) {
+            if (req_rows != 1U || req_cols != 2U) {
+                throw UnitProofError("ERR_VIEW_MISMATCH",
+                                     "PUB_ONE_COL0 requires (1,2)");
+            }
+        } else if (ectx.is_v11 && sid == kPubOnesTCol0) {
+            if (req_rows != T || req_cols != 2U) {
+                throw UnitProofError("ERR_VIEW_MISMATCH",
+                                     "PUB_ONES_T_COL0 requires (T,2)");
             }
         } else {
             throw UnitProofError("ERR_UNKNOWN_TENSOR_ID",
                                  "unknown public sentinel in materialize_view_2d_gpu");
         }
+        const Fr_t rms_target_fr =
+            unit_fr_to_fr(unit_fr_from_u128(static_cast<unsigned __int128>(D) << 66));
         std::unique_ptr<FrTensor> out(new FrTensor(static_cast<uint>(total)));
         rp_materialize_public_kernel<<<rp_grid(total), 256>>>(
             out->gpu_data, view.tensor_id, req_rows, req_cols, Mp, Np,
-            backend.ctx().pub_rope_cos.gpu_data, backend.ctx().pub_rope_sin.gpu_data);
+            S, HD / 2U, V, rms_target_fr,
+            backend.rope_cos_gpu().gpu_data, backend.rope_sin_gpu().gpu_data,
+            backend.targets_gpu());
         check_rp_cuda(cudaGetLastError(), "rp_materialize_public launch");
         check_rp_cuda(cudaDeviceSynchronize(), "rp_materialize_public sync");
         return out;
@@ -887,39 +984,40 @@ std::unique_ptr<FrTensor> materialize_view_2d_gpu(const UnitProverBackend& backe
         return out;
     }
     if (view.view_mode == kViewHeadSlice) {
-        const std::uint32_t B = backend.batch_size();
-        if ((B != 1U && B != 2U) || layout != UnitLayoutKind::Padded2D ||
-            m.logical_rows != B * kUnitS1SeqLen || m.logical_cols != kUnitS1HiddenDim ||
-            m.phys_rows != B * kUnitS1SeqLen || m.phys_cols != kUnitS1HiddenDim ||
-            view.param0 >= B || view.param1 >= kUnitS1NumHeads ||
-            eff_rows != kUnitS1SeqLen || eff_cols != kUnitS1HeadDim ||
-            Mp != req_rows || Np != req_cols || total != 64ULL * 128ULL) {
+        if ((!ectx.is_v11 && B != 1U && B != 2U) || layout != UnitLayoutKind::Padded2D ||
+            m.logical_rows != T || m.logical_cols != D ||
+            m.phys_rows != T || m.phys_cols != D ||
+            view.param0 >= B || view.param1 >= H ||
+            eff_rows != S || eff_cols != HD ||
+            Mp != req_rows || Np != req_cols ||
+            total != static_cast<std::uint64_t>(S) * HD) {
             throw UnitProofError("ERR_VIEW_MISMATCH",
                                  "VIEW_HEAD_SLICE shape, target extent, or (b,h) mismatch");
         }
         std::unique_ptr<FrTensor> out(new FrTensor(static_cast<uint>(total)));
         rp_materialize_head_slice_kernel<<<rp_grid(total), 256>>>(
-            src.gpu_data, out->gpu_data, view.param0, view.param1, view.is_transposed());
+            src.gpu_data, out->gpu_data, view.param0, view.param1,
+            S, HD, D, view.is_transposed());
         check_rp_cuda(cudaGetLastError(), "rp_materialize_head_slice launch");
         check_rp_cuda(cudaDeviceSynchronize(), "rp_materialize_head_slice sync");
         return out;
     }
     if (view.view_mode == kViewBhsSlice) {
-        const std::uint32_t B = backend.batch_size();
-        if ((B != 1U && B != 2U) || layout != UnitLayoutKind::Padded2D ||
-            m.logical_rows != B * kUnitS1NumHeads * kUnitS1SeqLen ||
-            m.logical_cols != kUnitS1SeqLen ||
-            m.phys_rows != B * kUnitS1NumHeads * kUnitS1SeqLen ||
-            m.phys_cols != kUnitS1SeqLen ||
-            view.param0 >= B || view.param1 >= kUnitS1NumHeads ||
-            eff_rows != kUnitS1SeqLen || eff_cols != kUnitS1SeqLen ||
-            Mp != kUnitS1SeqLen || Np != kUnitS1SeqLen || total != 64ULL * 64ULL) {
+        if ((!ectx.is_v11 && B != 1U && B != 2U) || layout != UnitLayoutKind::Padded2D ||
+            m.logical_rows != B * H * S ||
+            m.logical_cols != S ||
+            m.phys_rows != B * H * S ||
+            m.phys_cols != S ||
+            view.param0 >= B || view.param1 >= H ||
+            eff_rows != S || eff_cols != S ||
+            Mp != S || Np != S || total != static_cast<std::uint64_t>(S) * S) {
             throw UnitProofError("ERR_VIEW_MISMATCH",
                                  "VIEW_BHS_SLICE shape, target extent, or (b,h) mismatch");
         }
         std::unique_ptr<FrTensor> out(new FrTensor(static_cast<uint>(total)));
         rp_materialize_bhs_slice_kernel<<<rp_grid(total), 256>>>(
-            src.gpu_data, out->gpu_data, view.param0, view.param1, view.is_transposed());
+            src.gpu_data, out->gpu_data, view.param0, view.param1,
+            S, H, view.is_transposed());
         check_rp_cuda(cudaGetLastError(), "rp_materialize_bhs_slice launch");
         check_rp_cuda(cudaDeviceSynchronize(), "rp_materialize_bhs_slice sync");
         return out;
@@ -1099,15 +1197,17 @@ void prove_affine_body_gpu(UnitProverBackend& backend,
     const std::vector<UnitFr> u_r(u.begin() + static_cast<std::ptrdiff_t>(d_c), u.end());
 
     const UnitPublicTables& tables = UnitPublicTables::get();
+    const UnitEvalContext& ectx = backend.eval_ctx();
     UnitFr acc = fr_zero();
     for (std::uint16_t i = 0; i < tc; ++i) {
         UnitFr v_i{};
         if (terms[i].view.is_public_sentinel()) {
-            v_i = unit_eval_public_sentinel(tables, terms[i].view.tensor_id, M, N, u_c, u_r);
+            v_i = unit_eval_public_sentinel_ctx(
+                tables, ectx, terms[i].view.tensor_id, M, N, u_c, u_r);
         } else {
             const UnitTensorMeta& m = backend.meta(terms[i].view.tensor_id);
-            const UnitResolvedViewOpening res = unit_resolve_view_opening(
-                terms[i].view, m, M, N, u_c, u_r, backend.batch_size());
+            const UnitResolvedViewOpening res = unit_resolve_view_opening_ctx(
+                terms[i].view, m, M, N, u_c, u_r, ectx);
             const UnitIpaProof open = backend.prove_ipa_registered(
                 prefix + "aff.t." + std::to_string(i), terms[i].view, res.p_col, res.p_row);
             append_ipa_bytes(payload_w, open);
@@ -1455,16 +1555,17 @@ void prove_lookup_range_body_gpu(UnitProverBackend& backend,
     for (int k = 0; k < 5; ++k) payload_w.write_fr(sc.terminal[k]);
 
     // Prove 3 IPA openings in exact Section 7.3 order.
+    const UnitEvalContext& ectx = backend.eval_ctx();
     const UnitTensorMeta& q_meta = backend.meta(query_view.tensor_id);
     const UnitTensorMeta& m_meta = backend.meta(mult_view.tensor_id);
     const UnitResolvedViewOpening res_q =
-        unit_resolve_flat_view_opening(query_view, q_meta, sc.v_full, backend.batch_size());
+        unit_resolve_flat_view_opening_ctx(query_view, q_meta, sc.v_full, ectx);
     const std::vector<UnitFr> p_inv_col(
         sc.v_full.begin(), sc.v_full.begin() + static_cast<std::ptrdiff_t>(d_inv_c));
     const std::vector<UnitFr> p_inv_row(
         sc.v_full.begin() + static_cast<std::ptrdiff_t>(d_inv_c), sc.v_full.end());
     const UnitResolvedViewOpening res_m =
-        unit_resolve_flat_view_opening(mult_view, m_meta, sc.v2, backend.batch_size());
+        unit_resolve_flat_view_opening_ctx(mult_view, m_meta, sc.v2, ectx);
 
     const UnitIpaProof open_q = backend.prove_ipa_registered(
         prefix + "lu.open.q", query_view, res_q.p_col, res_q.p_row);
@@ -1626,6 +1727,27 @@ class UnitRegistryProverAdapter : public UnitProverBackend {
 
 }  // namespace
 
+// ---- UnitProverBackend Defaults ----
+
+const verilora_unit::UnitEvalContext& UnitProverBackend::eval_ctx() const {
+    static thread_local verilora_unit::UnitEvalContext v10_ctx;
+    v10_ctx = verilora_unit::UnitEvalContext::for_v10(batch_size());
+    return v10_ctx;
+}
+
+verilora_unit::UnitIpaProof UnitProverBackend::prove_ipa_registered_bytes(
+    const std::string& prefix,
+    const std::uint8_t* target_bytes,
+    std::size_t target_len,
+    std::uint32_t tid,
+    const std::vector<verilora_unit::UnitFr>& p_col,
+    const std::vector<verilora_unit::UnitFr>& p_row) {
+    const UnitTensorMeta& m = meta(tid);
+    const FrTensor& w = witness(tid);
+    return prove_ipa_inline(prefix, target_bytes, target_len, w,
+                            m.phys_rows, m.phys_cols, p_col, p_row);
+}
+
 // ---- UnitStandaloneProverBackend ----
 
 UnitStandaloneProverBackend::UnitStandaloneProverBackend(
@@ -1772,6 +1894,7 @@ void unit_prove_opening_record_gpu(UnitProverBackend& backend,
     if (view.is_public_sentinel()) {
         throw UnitProofError("ERR_VIEW_MISMATCH", "REC_OPENING requires non-sentinel view");
     }
+    const UnitEvalContext& ectx = backend.eval_ctx();
     const UnitTensorMeta& m = backend.meta(view.tensor_id);
     std::uint32_t req_r = 0, req_c = 0, d_c = 0, d_r = 0;
     bool is_flat_cp = false;
@@ -1800,16 +1923,16 @@ void unit_prove_opening_record_gpu(UnitProverBackend& backend,
             d_r = 0U;
             break;
         case kViewHeadSlice:
-            req_r = view.is_transposed() ? kUnitS1HeadDim : kUnitS1SeqLen;
-            req_c = view.is_transposed() ? kUnitS1SeqLen : kUnitS1HeadDim;
+            req_r = view.is_transposed() ? ectx.head_dim : ectx.seq_len;
+            req_c = view.is_transposed() ? ectx.seq_len : ectx.head_dim;
             d_c = unit_log2_pow2(req_c);
             d_r = unit_log2_pow2(req_r);
             break;
         case kViewBhsSlice:
-            req_r = kUnitS1SeqLen;
-            req_c = kUnitS1SeqLen;
-            d_c = unit_log2_pow2(kUnitS1SeqLen);
-            d_r = unit_log2_pow2(kUnitS1SeqLen);
+            req_r = ectx.seq_len;
+            req_c = ectx.seq_len;
+            d_c = unit_log2_pow2(ectx.seq_len);
+            d_r = unit_log2_pow2(ectx.seq_len);
             break;
         case kViewRowSelect:
             req_r = view.is_transposed() ? m.logical_cols : view.param1;
@@ -1833,11 +1956,11 @@ void unit_prove_opening_record_gpu(UnitProverBackend& backend,
     const std::vector<UnitFr> u = backend.challenge("open.u", point_len);
     UnitResolvedViewOpening res{};
     if (is_flat_cp) {
-        res = unit_resolve_flat_view_opening(view, m, u, backend.batch_size());
+        res = unit_resolve_flat_view_opening_ctx(view, m, u, ectx);
     } else {
         const std::vector<UnitFr> u_c(u.begin(), u.begin() + static_cast<std::ptrdiff_t>(d_c));
         const std::vector<UnitFr> u_r(u.begin() + static_cast<std::ptrdiff_t>(d_c), u.end());
-        res = unit_resolve_view_opening(view, m, req_r, req_c, u_c, u_r, backend.batch_size());
+        res = unit_resolve_view_opening_ctx(view, m, req_r, req_c, u_c, u_r, ectx);
     }
     const UnitIpaProof open = backend.prove_ipa_registered("open", view, res.p_col, res.p_row);
 
@@ -1891,10 +2014,11 @@ void unit_prove_transpose_record_gpu(UnitProverBackend& backend,
     const std::vector<UnitFr> u_c = backend.challenge("tr.uc", d_c);
     const std::vector<UnitFr> u_r = backend.challenge("tr.ur", d_r);
 
-    const UnitResolvedViewOpening res_a = unit_resolve_view_opening(
-        a_view, backend.meta(a_view.tensor_id), rows, cols, u_c, u_r, backend.batch_size());
-    const UnitResolvedViewOpening res_b = unit_resolve_view_opening(
-        b_view, backend.meta(b_view.tensor_id), cols, rows, u_r, u_c, backend.batch_size());
+    const UnitEvalContext& ectx = backend.eval_ctx();
+    const UnitResolvedViewOpening res_a = unit_resolve_view_opening_ctx(
+        a_view, backend.meta(a_view.tensor_id), rows, cols, u_c, u_r, ectx);
+    const UnitResolvedViewOpening res_b = unit_resolve_view_opening_ctx(
+        b_view, backend.meta(b_view.tensor_id), cols, rows, u_r, u_c, ectx);
     const UnitIpaProof open_a =
         backend.prove_ipa_registered("tr.a", a_view, res_a.p_col, res_a.p_row);
     const UnitIpaProof open_b =
@@ -2028,10 +2152,11 @@ void unit_prove_hadamard_record_gpu(UnitProverBackend& backend,
         static_cast<std::uint64_t>(R_mat->size) != expected_elems) {
         throw UnitProofError("ERR_BOUNDS", "REC_HADAMARD L/R materialized extent mismatch");
     }
+    const UnitEvalContext& ectx = backend.eval_ctx();
     UnitFr init_claim{};
     if (out_view.is_public_sentinel()) {
-        init_claim = unit_eval_public_sentinel(
-            UnitPublicTables::get(), out_view.tensor_id, M, N, u_c, u_r);
+        init_claim = unit_eval_public_sentinel_ctx(
+            UnitPublicTables::get(), ectx, out_view.tensor_id, M, N, u_c, u_r);
     } else {
         auto O_mat = materialize_view_2d_gpu(backend, out_view, M, N, Mp, Np);
         const FrTensor eq_u = build_eq_vec_gpu(u);
@@ -2061,8 +2186,8 @@ void unit_prove_hadamard_record_gpu(UnitProverBackend& backend,
     pw.write_fr(sc.final_claim);
 
     if (!out_view.is_public_sentinel()) {
-        const UnitResolvedViewOpening res_o = unit_resolve_view_opening(
-            out_view, backend.meta(out_view.tensor_id), M, N, u_c, u_r, backend.batch_size());
+        const UnitResolvedViewOpening res_o = unit_resolve_view_opening_ctx(
+            out_view, backend.meta(out_view.tensor_id), M, N, u_c, u_r, ectx);
         const UnitIpaProof open_o =
             backend.prove_ipa_registered("had.open.out", out_view, res_o.p_col, res_o.p_row);
         if (fr_add(fr_mul(res_o.scale, open_o.claim), res_o.addend) != init_claim) {
@@ -2072,15 +2197,15 @@ void unit_prove_hadamard_record_gpu(UnitProverBackend& backend,
         append_ipa_bytes(pw, open_o);
     }
     if (!left_view.is_public_sentinel()) {
-        const UnitResolvedViewOpening res_l = unit_resolve_view_opening(
-            left_view, backend.meta(left_view.tensor_id), M, N, v_c, v_r, backend.batch_size());
+        const UnitResolvedViewOpening res_l = unit_resolve_view_opening_ctx(
+            left_view, backend.meta(left_view.tensor_id), M, N, v_c, v_r, ectx);
         const UnitIpaProof open_l =
             backend.prove_ipa_registered("had.open.left", left_view, res_l.p_col, res_l.p_row);
         append_ipa_bytes(pw, open_l);
     }
     if (!right_view.is_public_sentinel()) {
-        const UnitResolvedViewOpening res_r = unit_resolve_view_opening(
-            right_view, backend.meta(right_view.tensor_id), M, N, v_c, v_r, backend.batch_size());
+        const UnitResolvedViewOpening res_r = unit_resolve_view_opening_ctx(
+            right_view, backend.meta(right_view.tensor_id), M, N, v_c, v_r, ectx);
         const UnitIpaProof open_r =
             backend.prove_ipa_registered("had.open.right", right_view, res_r.p_col, res_r.p_row);
         append_ipa_bytes(pw, open_r);
@@ -2141,11 +2266,12 @@ void unit_prove_mask_zero_record_gpu(UnitProverBackend& backend,
     const std::vector<UnitFr> v_c(sc.v.begin(), sc.v.begin() + static_cast<std::ptrdiff_t>(d_c));
     const std::vector<UnitFr> v_r(sc.v.begin() + static_cast<std::ptrdiff_t>(d_c), sc.v.end());
 
+    const UnitEvalContext& ectx = backend.eval_ctx();
     const UnitTensorMeta& tm = backend.meta(target_view.tensor_id);
     const UnitResolvedViewOpening res_out =
-        unit_resolve_view_opening(target_view, tm, M, N, u_c, u_r, backend.batch_size());
+        unit_resolve_view_opening_ctx(target_view, tm, M, N, u_c, u_r, ectx);
     const UnitResolvedViewOpening res_in =
-        unit_resolve_view_opening(target_view, tm, M, N, v_c, v_r, backend.batch_size());
+        unit_resolve_view_opening_ctx(target_view, tm, M, N, v_c, v_r, ectx);
 
     const UnitIpaProof open_out =
         backend.prove_ipa_registered("mz.open.out", target_view, res_out.p_col, res_out.p_row);
@@ -2324,14 +2450,15 @@ void unit_prove_matmul_record_gpu(UnitProverBackend& backend,
     }
     pw.write_fr(final_claim);
 
+    const UnitEvalContext& ectx = backend.eval_ctx();
     const std::vector<UnitFr> empty_u;
     if (!c_view.is_public_sentinel()) {
         const std::uint32_t c_r = (n == 1U) ? 1U : m;
         const std::uint32_t c_c = (n == 1U) ? m : n;
         const auto& c_uc = (n == 1U) ? u_batch : u_out;
         const auto& c_ur = (n == 1U) ? empty_u : u_batch;
-        const UnitResolvedViewOpening res_c = unit_resolve_view_opening(
-            c_view, backend.meta(c_view.tensor_id), c_r, c_c, c_uc, c_ur, backend.batch_size());
+        const UnitResolvedViewOpening res_c = unit_resolve_view_opening_ctx(
+            c_view, backend.meta(c_view.tensor_id), c_r, c_c, c_uc, c_ur, ectx);
         const UnitIpaProof open_c =
             backend.prove_ipa_registered("mm.open.c", c_view, res_c.p_col, res_c.p_row);
         if (fr_add(fr_mul(res_c.scale, open_c.claim), res_c.addend) != init_claim) {
@@ -2340,8 +2467,8 @@ void unit_prove_matmul_record_gpu(UnitProverBackend& backend,
         append_ipa_bytes(pw, open_c);
     }
 
-    const UnitResolvedViewOpening res_a = unit_resolve_view_opening(
-        a_view, backend.meta(a_view.tensor_id), m, k, u_k, u_batch, backend.batch_size());
+    const UnitResolvedViewOpening res_a = unit_resolve_view_opening_ctx(
+        a_view, backend.meta(a_view.tensor_id), m, k, u_k, u_batch, ectx);
     const UnitIpaProof open_a =
         backend.prove_ipa_registered("mm.open.a", a_view, res_a.p_col, res_a.p_row);
     append_ipa_bytes(pw, open_a);
@@ -2349,10 +2476,10 @@ void unit_prove_matmul_record_gpu(UnitProverBackend& backend,
     if (!b_view.is_public_sentinel()) {
         const UnitResolvedViewOpening res_b =
             (n == 1U)
-                ? unit_resolve_view_opening(b_view, backend.meta(b_view.tensor_id),
-                                            1U, k, u_k, empty_u, backend.batch_size())
-                : unit_resolve_view_opening(b_view, backend.meta(b_view.tensor_id),
-                                            k, n, u_out, u_k, backend.batch_size());
+                ? unit_resolve_view_opening_ctx(b_view, backend.meta(b_view.tensor_id),
+                                                1U, k, u_k, empty_u, ectx)
+                : unit_resolve_view_opening_ctx(b_view, backend.meta(b_view.tensor_id),
+                                                k, n, u_out, u_k, ectx);
         const UnitIpaProof open_b =
             backend.prove_ipa_registered("mm.open.b", b_view, res_b.p_col, res_b.p_row);
         append_ipa_bytes(pw, open_b);
@@ -2385,10 +2512,11 @@ void unit_prove_lookup_mapping_record_gpu(UnitProverBackend& backend,
                                           const UnitTensorView& mult_view,
                                           std::vector<std::uint8_t>& record_stream) {
     const UnitPublicTables& tables = UnitPublicTables::get();
+    const UnitEvalContext& ectx = backend.eval_ctx();
     query_in_view.validate_syntax();
     query_out_view.validate_syntax();
     mult_view.validate_syntax();
-    if (table_id != kTableExp && table_id != kTableSilu && table_id != kTableSiluGrad) {
+    if (!tables.is_valid_table_id(table_id, ectx.is_v11)) {
         throw UnitProofError("ERR_LOOKUP_TABLE_EVAL",
                              "invalid table_id in unit_prove_lookup_mapping_record_gpu");
     }
@@ -2434,11 +2562,7 @@ void unit_prove_lookup_mapping_record_gpu(UnitProverBackend& backend,
     const UnitFr r_c = backend.challenge_one("lum.rc");
     const UnitFr beta = backend.challenge_one("lum.beta");
 
-    const FrTensor& dev_M =
-        (table_id == kTableExp)
-            ? backend.ctx().pub_exp_vals
-            : ((table_id == kTableSilu) ? backend.ctx().pub_silu_vals
-                                        : backend.ctx().pub_silu_grad_vals);
+    const FrTensor& dev_M = backend.ctx().pub_table_gpu(table_id);
 
     FrTensor T_com(table_N);
     rp_combine_mapping_table_kernel<<<rp_grid(table_N), 256>>>(
@@ -2487,16 +2611,16 @@ void unit_prove_lookup_mapping_record_gpu(UnitProverBackend& backend,
     pw.write_fr(sc.final_claim);
     for (int k = 0; k < 5; ++k) pw.write_fr(sc.terminal[k]);
 
-    const UnitResolvedViewOpening res_in = unit_resolve_flat_view_opening(
-        query_in_view, backend.meta(query_in_view.tensor_id), sc.v_full, backend.batch_size());
-    const UnitResolvedViewOpening res_out = unit_resolve_flat_view_opening(
-        query_out_view, backend.meta(query_out_view.tensor_id), sc.v_full, backend.batch_size());
+    const UnitResolvedViewOpening res_in = unit_resolve_flat_view_opening_ctx(
+        query_in_view, backend.meta(query_in_view.tensor_id), sc.v_full, ectx);
+    const UnitResolvedViewOpening res_out = unit_resolve_flat_view_opening_ctx(
+        query_out_view, backend.meta(query_out_view.tensor_id), sc.v_full, ectx);
     const std::vector<UnitFr> p_inv_col(
         sc.v_full.begin(), sc.v_full.begin() + static_cast<std::ptrdiff_t>(d_inv_c));
     const std::vector<UnitFr> p_inv_row(
         sc.v_full.begin() + static_cast<std::ptrdiff_t>(d_inv_c), sc.v_full.end());
-    const UnitResolvedViewOpening res_m = unit_resolve_flat_view_opening(
-        mult_view, backend.meta(mult_view.tensor_id), sc.v2, backend.batch_size());
+    const UnitResolvedViewOpening res_m = unit_resolve_flat_view_opening_ctx(
+        mult_view, backend.meta(mult_view.tensor_id), sc.v2, ectx);
 
     const UnitIpaProof open_in =
         backend.prove_ipa_registered("lum.open.in", query_in_view, res_in.p_col, res_in.p_row);
@@ -2598,61 +2722,312 @@ void unit_prove_rescale_record_gpu(UnitProverBackend& backend,
     emit_framed_record(kRecRescale, seq_idx, pw.buf, record_stream);
 }
 
+void unit_prove_rescale_2limb_record_gpu(UnitProverBackend& backend,
+                                         std::uint32_t seq_idx,
+                                         std::uint32_t M,
+                                         std::uint32_t N,
+                                         std::uint32_t scale_s,
+                                         std::uint16_t quotient_limbs,
+                                         const UnitTensorView& input_view,
+                                         const UnitTensorView& quotient_view,
+                                         const UnitTensorView& remainder_view,
+                                         const UnitTensorView& r_lo_view,
+                                         const UnitTensorView& r_hi_view,
+                                         const UnitTensorView& q_limbs_view,
+                                         const UnitTensorView& r_lo_query_view,
+                                         std::uint32_t r_lo_query_D,
+                                         std::uint32_t r_lo_mult_tid,
+                                         const UnitTensorView& r_hi_query_view,
+                                         std::uint32_t r_hi_query_D,
+                                         std::uint32_t r_hi_mult_tid,
+                                         const UnitTensorView& ql_query_view,
+                                         std::uint32_t ql_query_D,
+                                         std::uint32_t ql_mult_tid,
+                                         std::vector<std::uint8_t>& record_stream) {
+    if (!backend.eval_ctx().is_v11 || M == 0U || N == 0U ||
+        scale_s != kUnitS2ProbScaleP || quotient_limbs != 4U) {
+        throw UnitProofError("ERR_VIEW_MISMATCH", "invalid two-limb REC_RESCALE parameters");
+    }
+    const std::uint32_t Mp = (M == 1U) ? 1U : unit_next_pow2_u32(M);
+    absorb_rec_hdr(backend, kRecRescale, seq_idx);
+
+    const auto vin48 = input_view.encode48();
+    const auto vq48 = quotient_view.encode48();
+    const auto vrem48 = remainder_view.encode48();
+    const auto vrlo48 = r_lo_view.encode48();
+    const auto vrhi48 = r_hi_view.encode48();
+    const auto vql48 = q_limbs_view.encode48();
+    UnitByteWriter mw;
+    mw.write_u32(M);
+    mw.write_u32(N);
+    mw.write_u32(scale_s);
+    mw.write_u16(quotient_limbs);
+    mw.write_u16(0U);
+    mw.write_bytes(vin48.data(), vin48.size());
+    mw.write_bytes(vq48.data(), vq48.size());
+    mw.write_bytes(vrem48.data(), vrem48.size());
+    mw.write_bytes(vrlo48.data(), vrlo48.size());
+    mw.write_bytes(vrhi48.data(), vrhi48.size());
+    mw.write_bytes(vql48.data(), vql48.size());
+    backend.absorb("rescale.meta", mw.buf.data(), mw.buf.size());
+
+    UnitByteWriter pw;
+    pw.write_u32(M);
+    pw.write_u32(N);
+    pw.write_u32(scale_s);
+    pw.write_u16(quotient_limbs);
+    pw.write_u16(0U);
+    input_view.serialize(pw);
+    quotient_view.serialize(pw);
+    remainder_view.serialize(pw);
+    r_lo_view.serialize(pw);
+    r_hi_view.serialize(pw);
+    q_limbs_view.serialize(pw);
+
+    const std::vector<UnitAffineTermSpec> eq_terms = {
+        {fr_one(), input_view},
+        {fr_neg(fr_from_u64(scale_s)), quotient_view},
+        {fr_neg(fr_one()), remainder_view},
+    };
+    prove_affine_body_gpu(backend, "rescale.eq.", M, N, fr_zero(), eq_terms, pw);
+
+    const std::vector<UnitAffineTermSpec> rem_terms = {
+        {fr_one(), remainder_view},
+        {fr_neg(fr_one()), r_lo_view},
+        {fr_neg(fr_from_u64(65536ULL)), r_hi_view},
+    };
+    prove_affine_body_gpu(backend, "rescale.rem_decomp.", M, N,
+                          fr_from_u64(524288ULL), rem_terms, pw);
+
+    prove_lookup_range_body_gpu(backend, "rescale.rem_lo.", r_lo_query_D, 65536U, 0,
+                                r_lo_query_view, view_direct(r_lo_mult_tid), pw);
+
+    prove_lookup_range_body_gpu(backend, "rescale.rem_hi.", r_hi_query_D, 16U, 0,
+                                r_hi_query_view, view_direct(r_hi_mult_tid), pw);
+
+    std::vector<UnitAffineTermSpec> qrec_terms;
+    qrec_terms.reserve(1U + quotient_limbs);
+    qrec_terms.push_back({fr_one(), quotient_view});
+    const UnitFr base16 = fr_from_u64(65536ULL);
+    UnitFr pow_val = fr_one();
+    for (std::uint16_t l = 0; l < quotient_limbs; ++l) {
+        qrec_terms.push_back({fr_neg(pow_val), view_row_select(q_limbs_view.tensor_id, l, Mp)});
+        pow_val = fr_mul(pow_val, base16);
+    }
+    prove_affine_body_gpu(backend, "rescale.ql_eq.", M, N,
+                          fr_from_u64(1ULL << 63), qrec_terms, pw);
+
+    prove_lookup_range_body_gpu(backend, "rescale.ql_range.", ql_query_D, 65536U, 0,
+                                ql_query_view, view_direct(ql_mult_tid), pw);
+
+    emit_framed_record(kRecRescale, seq_idx, pw.buf, record_stream);
+}
+
+void unit_prove_layer_boundary_record_gpu(UnitProverBackend& backend,
+                                          std::uint32_t seq_idx,
+                                          std::uint32_t left_layer,
+                                          std::uint32_t right_layer,
+                                          std::uint32_t fwd_tid,
+                                          std::uint32_t bwd_tid,
+                                          std::vector<std::uint8_t>& record_stream) {
+    if (!backend.eval_ctx().is_v11 || right_layer != left_layer + 1U) {
+        throw UnitProofError("ERR_UNEXPECTED_RECORD", "invalid REC_LAYER_BOUNDARY");
+    }
+    absorb_rec_hdr(backend, kRecLayerBoundary, seq_idx);
+    UnitByteWriter pw;
+    pw.write_u32(left_layer);
+    pw.write_u32(right_layer);
+    pw.write_u32(fwd_tid);
+    pw.write_u32(fwd_tid);
+    pw.write_u32(bwd_tid);
+    pw.write_u32(bwd_tid);
+    backend.absorb("boundary.link", pw.buf.data(), pw.buf.size());
+    emit_framed_record(kRecLayerBoundary, seq_idx, pw.buf, record_stream);
+}
+
+void unit_prove_embed_row_select_record_gpu(UnitProverBackend& backend,
+                                            std::uint32_t seq_idx,
+                                            std::uint32_t embed_tid,
+                                            std::uint32_t out_tid,
+                                            std::uint32_t T,
+                                            std::uint32_t D,
+                                            std::uint32_t V,
+                                            std::vector<std::uint8_t>& record_stream) {
+    const UnitEvalContext& ectx = backend.eval_ctx();
+    const std::vector<std::uint32_t>* tok_ptr = backend.token_ids_host();
+    if (!ectx.is_v11 || tok_ptr == nullptr || tok_ptr->size() != T ||
+        embed_tid != 0U || out_tid != 3U ||
+        T != ectx.batch_size * ectx.seq_len || D != ectx.hidden_dim ||
+        V != ectx.vocab_size) {
+        throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                             "invalid REC_EMBED_ROW_SELECT metadata or token_ids");
+    }
+    const UnitTensorMeta& m_emb = backend.meta(embed_tid);
+    const UnitTensorMeta& m_out = backend.meta(out_tid);
+    if (m_emb.logical_rows != V || m_emb.logical_cols != D || m_emb.phys_cols != D ||
+        m_out.logical_rows != T || m_out.logical_cols != D ||
+        m_out.phys_rows != T || m_out.phys_cols != D) {
+        throw UnitProofError("ERR_VIEW_MISMATCH",
+                             "REC_EMBED_ROW_SELECT tensor shape mismatch");
+    }
+
+    absorb_rec_hdr(backend, kRecEmbedRowSelect, seq_idx);
+
+    UnitByteWriter mw;
+    mw.write_u32(embed_tid);
+    mw.write_u32(out_tid);
+    mw.write_u32(T);
+    mw.write_u32(D);
+    mw.write_u32(V);
+    backend.absorb("embed.meta", mw.buf.data(), mw.buf.size());
+
+    UnitByteWriter tw;
+    tw.buf.reserve(static_cast<std::size_t>(T) * 4U);
+    for (std::uint32_t tok : *tok_ptr) {
+        if (tok >= V) {
+            throw UnitProofError("ERR_STATEMENT_SCHEMA",
+                                 "REC_EMBED_ROW_SELECT token_id >= vocab_size");
+        }
+        tw.write_u32(tok);
+    }
+    const std::array<std::uint8_t, 32> tok_sha =
+        unit_sha256_bytes(tw.buf.data(), tw.buf.size());
+    backend.absorb("embed.tokens_sha256", tok_sha.data(), tok_sha.size());
+
+    const std::uint32_t d_t = unit_log2_pow2(T);
+    const std::uint32_t d_d = unit_log2_pow2(D);
+    const std::vector<UnitFr> r_pos = backend.challenge("embed.r_pos", d_t);
+    const std::vector<UnitFr> r_col = backend.challenge("embed.r_col", d_d);
+    const std::vector<UnitFr> w_pos = unit_mle_weights(r_pos);
+
+    std::vector<Fr_t> h_wpos(T);
+    for (std::uint32_t t = 0; t < T; ++t) h_wpos[t] = unit_fr_to_fr(w_pos[t]);
+
+    FrTensor d_wpos(T, h_wpos.data());
+    RpDevMemGuard g_toks;
+    check_rp_cuda(cudaMalloc(&g_toks.ptr, static_cast<std::size_t>(T) * sizeof(uint)),
+                  "embed token_ids malloc");
+    check_rp_cuda(cudaMemcpy(g_toks.ptr, tok_ptr->data(),
+                             static_cast<std::size_t>(T) * sizeof(uint),
+                             cudaMemcpyHostToDevice),
+                  "embed token_ids upload");
+
+    FrTensor agg_row(D);
+    const FrTensor& w_embed = backend.witness(embed_tid);
+    rp_embed_agg_row_kernel<<<rp_grid(D), 256>>>(
+        w_embed.gpu_data, static_cast<const uint*>(g_toks.ptr),
+        d_wpos.gpu_data, agg_row.gpu_data, T, D);
+    check_rp_cuda(cudaGetLastError(), "embed agg_row launch");
+    check_rp_cuda(cudaDeviceSynchronize(), "embed agg_row sync");
+
+    UnitByteWriter out_tgt;
+    out_tgt.write_u32(out_tid);
+    const UnitIpaProof open_out = backend.prove_ipa_registered_bytes(
+        "embed.open_out", out_tgt.buf.data(), out_tgt.buf.size(), out_tid, r_col, r_pos);
+
+    UnitByteWriter emb_tgt;
+    static const char kAggPrefix[] = "embed.agg";
+    emb_tgt.write_bytes(kAggPrefix, sizeof(kAggPrefix) - 1U);
+    emb_tgt.write_u32(embed_tid);
+    const UnitIpaProof open_emb = backend.prove_ipa_inline(
+        "embed.open_emb", emb_tgt.buf.data(), emb_tgt.buf.size(),
+        agg_row, 1U, D, r_col, {});
+
+    if (open_out.claim != open_emb.claim) {
+        throw UnitProofError("ERR_PERM_MISMATCH",
+                             "REC_EMBED_ROW_SELECT prover self-check y_out != y_emb");
+    }
+
+    UnitByteWriter pw;
+    pw.write_bytes(mw.buf.data(), mw.buf.size());
+    append_ipa_bytes(pw, open_out);
+    append_ipa_bytes(pw, open_emb);
+    emit_framed_record(kRecEmbedRowSelect, seq_idx, pw.buf, record_stream);
+}
+
+void unit_prove_scheduled_relation_gpu(UnitProverBackend& backend,
+                                       const UnitScheduledRecord& srec,
+                                       std::vector<std::uint8_t>& record_stream) {
+    switch (srec.record_type) {
+        case kRecMaskZero:
+            unit_prove_mask_zero_record_gpu(
+                backend, srec.seq_idx, srec.rows, srec.cols, srec.had_out, record_stream);
+            break;
+        case kRecAffineEqual:
+            unit_prove_affine_equal_record_gpu(
+                backend, srec.seq_idx, srec.rows, srec.cols,
+                srec.const_term, srec.affine_terms, record_stream);
+            break;
+        case kRecRopePairPerm:
+            unit_prove_rope_pair_perm_record_gpu(
+                backend, srec.seq_idx, srec.num_tokens_heads, srec.half_hd,
+                srec.perm_in, srec.perm_paired, record_stream);
+            break;
+        case kRecHadamard:
+            unit_prove_hadamard_record_gpu(
+                backend, srec.seq_idx, srec.rows, srec.cols,
+                srec.had_out, srec.had_left, srec.had_right, record_stream);
+            break;
+        case kRecMatmul:
+            unit_prove_matmul_record_gpu(
+                backend, srec.seq_idx, srec.mm_m, srec.mm_k, srec.mm_n,
+                srec.mm_a, srec.mm_b, srec.mm_c, record_stream);
+            break;
+        case kRecLookupRange:
+            unit_prove_lookup_range_record_gpu(
+                backend, srec.seq_idx, srec.lu_query_D, srec.lu_table_N,
+                srec.lu_table_low, srec.lu_query_in, srec.lu_mult, record_stream);
+            break;
+        case kRecLookupMapping:
+            unit_prove_lookup_mapping_record_gpu(
+                backend, srec.seq_idx, srec.lu_query_D, srec.lu_table_N,
+                srec.lu_table_id, srec.lu_query_in, srec.lu_query_out,
+                srec.lu_mult, record_stream);
+            break;
+        case kRecRescale:
+            if (srec.rs_scale_s == kUnitS2ProbScaleP) {
+                unit_prove_rescale_2limb_record_gpu(
+                    backend, srec.seq_idx, srec.rows, srec.cols,
+                    srec.rs_scale_s, srec.rs_quotient_limbs,
+                    srec.rs_input, srec.rs_quotient, srec.rs_remainder,
+                    srec.rs_r_lo, srec.rs_r_hi, srec.rs_q_limbs,
+                    srec.rs_r_lo_query_view, srec.rs_r_lo_query_D, srec.rs_r_lo_mult_tid,
+                    srec.rs_r_hi_query_view, srec.rs_r_hi_query_D, srec.rs_r_hi_mult_tid,
+                    srec.rs_ql_query_view, srec.rs_ql_query_D, srec.rs_ql_mult_tid,
+                    record_stream);
+            } else {
+                unit_prove_rescale_record_gpu(
+                    backend, srec.seq_idx, srec.rows, srec.cols,
+                    srec.rs_scale_s, srec.rs_quotient_limbs,
+                    srec.rs_input, srec.rs_quotient, srec.rs_remainder, srec.rs_q_limbs,
+                    srec.rs_rem_query_view, srec.rs_rem_query_D, srec.rs_rem_mult_tid,
+                    srec.rs_ql_query_view, srec.rs_ql_query_D, srec.rs_ql_mult_tid,
+                    record_stream);
+            }
+            break;
+        case kRecLayerBoundary:
+            unit_prove_layer_boundary_record_gpu(
+                backend, srec.seq_idx, srec.lb_left_layer, srec.lb_right_layer,
+                srec.lb_fwd_tid, srec.lb_bwd_tid, record_stream);
+            break;
+        case kRecEmbedRowSelect:
+            unit_prove_embed_row_select_record_gpu(
+                backend, srec.seq_idx, srec.emb_tid, srec.emb_out_tid,
+                srec.emb_T, srec.emb_D, srec.emb_V, record_stream);
+            break;
+        default:
+            throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                                 "unsupported record_type in unit_prove_scheduled_relation_gpu");
+    }
+}
+
 // ---- Full Single-Layer Prover Relation Sink ----
 
 void UnitProverRelationSink::on_relation(UnitTensorRegistry& reg,
                                          const UnitScheduledRecord& srec,
                                          std::vector<std::uint8_t>& record_stream) {
     UnitRegistryProverAdapter adapter(reg);
-    switch (srec.record_type) {
-        case kRecMaskZero:
-            unit_prove_mask_zero_record_gpu(
-                adapter, srec.seq_idx, srec.rows, srec.cols, srec.had_out, record_stream);
-            break;
-        case kRecAffineEqual:
-            unit_prove_affine_equal_record_gpu(
-                adapter, srec.seq_idx, srec.rows, srec.cols,
-                srec.const_term, srec.affine_terms, record_stream);
-            break;
-        case kRecRopePairPerm:
-            unit_prove_rope_pair_perm_record_gpu(
-                adapter, srec.seq_idx, srec.num_tokens_heads, srec.half_hd,
-                srec.perm_in, srec.perm_paired, record_stream);
-            break;
-        case kRecHadamard:
-            unit_prove_hadamard_record_gpu(
-                adapter, srec.seq_idx, srec.rows, srec.cols,
-                srec.had_out, srec.had_left, srec.had_right, record_stream);
-            break;
-        case kRecMatmul:
-            unit_prove_matmul_record_gpu(
-                adapter, srec.seq_idx, srec.mm_m, srec.mm_k, srec.mm_n,
-                srec.mm_a, srec.mm_b, srec.mm_c, record_stream);
-            break;
-        case kRecLookupRange:
-            unit_prove_lookup_range_record_gpu(
-                adapter, srec.seq_idx, srec.lu_query_D, srec.lu_table_N,
-                srec.lu_table_low, srec.lu_query_in, srec.lu_mult, record_stream);
-            break;
-        case kRecLookupMapping:
-            unit_prove_lookup_mapping_record_gpu(
-                adapter, srec.seq_idx, srec.lu_query_D, srec.lu_table_N,
-                srec.lu_table_id, srec.lu_query_in, srec.lu_query_out,
-                srec.lu_mult, record_stream);
-            break;
-        case kRecRescale:
-            unit_prove_rescale_record_gpu(
-                adapter, srec.seq_idx, srec.rows, srec.cols,
-                srec.rs_scale_s, srec.rs_quotient_limbs,
-                srec.rs_input, srec.rs_quotient, srec.rs_remainder, srec.rs_q_limbs,
-                srec.rs_rem_query_view, srec.rs_rem_query_D, srec.rs_rem_mult_tid,
-                srec.rs_ql_query_view, srec.rs_ql_query_D, srec.rs_ql_mult_tid,
-                record_stream);
-            break;
-        default:
-            throw UnitProofError("ERR_UNEXPECTED_RECORD",
-                                 "unsupported record_type in UnitProverRelationSink");
-    }
+    unit_prove_scheduled_relation_gpu(adapter, srec, record_stream);
     ++proved_relations;
 }
 
