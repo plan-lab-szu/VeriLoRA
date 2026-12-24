@@ -109,6 +109,46 @@ UNIT_PROOF_ACCEPT verify_s=... records=4591 transcript_digest=0x...
 
 验证器默认启用 IPA 合并批量验证，可附加 `--no-batch-ipa` 切换为逐条立即验证；任何编码、曲线/子群、帧结构、transcript 或关系校验失败均输出单行 `UNIT_PROOF_REJECT <ERR_CODE> ...` 并返回状态码 2。
 
+### 导出真实 LLaMA 权重
+
+证明器读取 Q16 整数权重。`scripts/export-q16-weights.py` 把本地的 Hugging Face LLaMA 检查点（单文件或分片，`.safetensors` 或 `.bin`）转换成该格式，并打印对应的证明器参数（含 `--model-digest`）：
+
+```bash
+python3 scripts/export-q16-weights.py \
+  --model-dir models/Sheared-LLaMA-1.3B \
+  --out-dir weights/sheared-1.3b-q16
+```
+
+想快速试跑，可以只导出前几层。`--text-file` 会同时写出 token 和 target 文件：
+
+```bash
+# 前 2 层，token 取自你自己的文本
+python3 scripts/export-q16-weights.py \
+  --model-dir models/Sheared-LLaMA-1.3B --out-dir weights/sheared-1.3b-2l \
+  --num-layers 2 --text-file my-text.txt --seq-len 64
+```
+
+然后对这 2 层做零知识出证（`v1.3`）并验证。盲化密钥必须保密，每次运行都要换新的：
+
+```bash
+mkdir -p results/trial
+head -c 32 /dev/urandom | xxd -p -c 64 > results/trial/sk.key
+W=weights/sheared-1.3b-2l
+MODEL_DIGEST=<导出脚本打印的 64 位十六进制摘要>
+./build/verilora-prove-unit --v13 \
+  --num-layers 2 --batch-size 1 --seq-len 64 \
+  --hidden-dim 2048 --ffn-dim 5504 --num-heads 16 --head-dim 128 --lora-rank 8 --vocab-size 32000 \
+  --weight-dir $W --model-digest "$MODEL_DIGEST" --model-revision sheared-1.3b-first2 \
+  --tokens-file $W/tokens.txt --targets-file $W/targets.txt \
+  --step-id 1 --unit-id 0 --blinding-key-file results/trial/sk.key \
+  --statement results/trial/unit.vlustm --proof results/trial/unit.vluprf
+CUDA_VISIBLE_DEVICES="" ./build/verilora-verify-unit results/trial/unit.vlustm results/trial/unit.vluprf
+```
+
+- **支持的模型**：LLaMA 架构，且 `rms_norm_eps=1e-5`、`rope_theta=10000`、无 RoPE 缩放、无分组查询注意力、词嵌入与输出头不共享。`Sheared-LLaMA-1.3B` 和 `LLaMA-2-7B` 符合要求；LLaMA 3 系列会被拒绝。
+- **LoRA**：基础检查点里没有 LoRA 矩阵，脚本会写入确定性的演示矩阵。要证明自己的 LoRA 状态，请覆盖 `layer-<l>-lora_a-int.bin`（R × D）和 `layer-<l>-lora_b-int.bin`（D × R）。
+- **已测**：`Sheared-LLaMA-1.3B` 的两种检查点格式，以及用其真实权重导出 2 层后完成 `v1.3` 出证与纯 CPU 验证。`LLaMA-2-7B` 形状只用 2 层随机权重检查点测过本脚本。
+
 ### 多层端到端单元证明与纯 CPU 独立验证（`VLUNIT v1.1`，S2）
 
 ```bash
@@ -178,7 +218,7 @@ python3 scripts/test-unit-ext-e2e.py --v12 --work-dir results/unit-ext-e2e-v12
 CUDA_VISIBLE_DEVICES="" ./build/verilora-verify-unit results/s4-7b/unit-7b.vlustm results/s4-7b/unit-7b.vluprf
 ```
 
-脚本 `test-unit-s2-e2e.py` 和 `verify-s2-real-e2e.py` 需要 NumPy；真实权重脚本还需要 PyTorch 和 Hugging Face `transformers`。
+脚本 `test-unit-s2-e2e.py` 和 `verify-s2-real-e2e.py` 需要 NumPy；真实权重脚本还需要 PyTorch 和 Hugging Face `transformers`。`export-q16-weights.py` 需要 NumPy 和 PyTorch，读取 `.safetensors` 时需要 `safetensors`，只有用 `--text-file` 时才需要 `transformers`。
 
 ### 旧单层训练步入口（含 C4 SGD 更新）
 

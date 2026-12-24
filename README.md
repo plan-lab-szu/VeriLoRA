@@ -111,6 +111,46 @@ UNIT_PROOF_ACCEPT verify_s=... records=4591 transcript_digest=0x...
 
 The verifier batches IPA checks by default; pass `--no-batch-ipa` to verify each one immediately. Any encoding, curve/subgroup, framing, transcript, or relation failure prints a single line `UNIT_PROOF_REJECT <ERR_CODE> ...` and returns exit code 2.
 
+### Export real LLaMA weights
+
+The prover reads weights as Q16 integers. `scripts/export-q16-weights.py` converts a local Hugging Face LLaMA checkpoint (single-file or sharded, `.safetensors` or `.bin`) and prints the matching prover flags, including `--model-digest`:
+
+```bash
+python3 scripts/export-q16-weights.py \
+  --model-dir models/Sheared-LLaMA-1.3B \
+  --out-dir weights/sheared-1.3b-q16
+```
+
+For a quick trial, export only the first layers. `--text-file` also writes the token and target files:
+
+```bash
+# First 2 layers, with tokens taken from your own text
+python3 scripts/export-q16-weights.py \
+  --model-dir models/Sheared-LLaMA-1.3B --out-dir weights/sheared-1.3b-2l \
+  --num-layers 2 --text-file my-text.txt --seq-len 64
+```
+
+Then prove and verify this 2-layer trial with zero knowledge (`v1.3`). The blinding key is secret; use a fresh one for every run:
+
+```bash
+mkdir -p results/trial
+head -c 32 /dev/urandom | xxd -p -c 64 > results/trial/sk.key
+W=weights/sheared-1.3b-2l
+MODEL_DIGEST=<64-hex-digest printed by the export script>
+./build/verilora-prove-unit --v13 \
+  --num-layers 2 --batch-size 1 --seq-len 64 \
+  --hidden-dim 2048 --ffn-dim 5504 --num-heads 16 --head-dim 128 --lora-rank 8 --vocab-size 32000 \
+  --weight-dir $W --model-digest "$MODEL_DIGEST" --model-revision sheared-1.3b-first2 \
+  --tokens-file $W/tokens.txt --targets-file $W/targets.txt \
+  --step-id 1 --unit-id 0 --blinding-key-file results/trial/sk.key \
+  --statement results/trial/unit.vlustm --proof results/trial/unit.vluprf
+CUDA_VISIBLE_DEVICES="" ./build/verilora-verify-unit results/trial/unit.vlustm results/trial/unit.vluprf
+```
+
+- **Supported models**: LLaMA-architecture models with `rms_norm_eps=1e-5`, `rope_theta=10000`, no RoPE scaling, no grouped-query attention, and untied embeddings. This covers `Sheared-LLaMA-1.3B` and `LLaMA-2-7B`; LLaMA 3 models are rejected.
+- **LoRA**: a base checkpoint has no LoRA matrices, so the script writes deterministic demo matrices. To prove your own LoRA state, overwrite the `layer-<l>-lora_a-int.bin` (R × D) and `layer-<l>-lora_b-int.bin` (D × R) files.
+- **Tested**: `Sheared-LLaMA-1.3B` from both checkpoint formats, and a 2-layer export of its real weights through `v1.3` proving and CPU-only verification. For the `LLaMA-2-7B` shape, this script was tested only on a 2-layer checkpoint with random weights.
+
 ### Multi-layer end-to-end unit proof and CPU-only verification (`VLUNIT v1.1`, S2)
 
 ```bash
@@ -180,7 +220,7 @@ python3 scripts/test-unit-ext-e2e.py --v12 --work-dir results/unit-ext-e2e-v12
 CUDA_VISIBLE_DEVICES="" ./build/verilora-verify-unit results/s4-7b/unit-7b.vlustm results/s4-7b/unit-7b.vluprf
 ```
 
-The scripts `test-unit-s2-e2e.py` and `verify-s2-real-e2e.py` need NumPy; the real-weight scripts also need PyTorch and Hugging Face `transformers`.
+The scripts `test-unit-s2-e2e.py` and `verify-s2-real-e2e.py` need NumPy; the real-weight scripts also need PyTorch and Hugging Face `transformers`. `export-q16-weights.py` needs NumPy and PyTorch, `safetensors` for `.safetensors` checkpoints, and `transformers` only with `--text-file`.
 
 ### Legacy single-layer training step (with the C4 SGD update)
 
