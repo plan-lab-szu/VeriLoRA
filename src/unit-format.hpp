@@ -22,8 +22,27 @@ extern const std::array<std::uint8_t, 8> kUnitStatementMagicV11;  // "VLUSTM\x01
 extern const std::array<std::uint8_t, 8> kUnitProofMagicV11;      // "VLUPRF\x01\x01"
 extern const std::array<std::uint8_t, 8> kUnitEofMagicV11;        // "VLUEOF\x01\x01"
 
-// Frozen S1 parameter constants (Section 4.1).
+// VLUNIT v1.2 binary magic headers (docs/UNIT_PROOF_FORMAT_V1_2.md Section 1).
+extern const std::array<std::uint8_t, 8> kUnitStatementMagicV12;  // "VLUSTM\x01\x02"
+extern const std::array<std::uint8_t, 8> kUnitProofMagicV12;      // "VLUPRF\x01\x02"
+extern const std::array<std::uint8_t, 8> kUnitEofMagicV12;        // "VLUEOF\x01\x02"
+
+// VLUNIT v1.3 binary magic headers (docs/UNIT_PROOF_FORMAT_V1_3.md Section 1).
+extern const std::array<std::uint8_t, 8> kUnitStatementMagicV13;  // "VLUSTM\x01\x03"
+extern const std::array<std::uint8_t, 8> kUnitProofMagicV13;      // "VLUPRF\x01\x03"
+extern const std::array<std::uint8_t, 8> kUnitEofMagicV13;        // "VLUEOF\x01\x03"
+
+// Frozen S1 parameter constants (Section 4.1) & v1.2 / v1.3 capability flags.
 constexpr std::uint32_t kUnitFlagsV1 = 0U;
+constexpr std::uint32_t kUnitFlagBlindedCommitments = 0x00000001U;
+constexpr std::uint32_t kUnitFlagExternalBindings = 0x00000002U;
+constexpr std::uint32_t kUnitFlagZkMasked = 0x00000004U;
+constexpr std::uint32_t kUnitFlagVocabSharded2 = 0x00000008U;
+// v1.3 only: boundary LORA_A/LORA_B hold the Q(16+e) state S; the circuit uses
+// centered_div(S, 2^e) (statement carries u32 state_shift e in [1,16]).
+constexpr std::uint32_t kUnitFlagStateRescale = 0x00000010U;
+constexpr std::uint32_t kUnitMaxStateShift = 16U;
+constexpr std::uint32_t kUnitVocabShard0Rows = 16384U;
 constexpr std::uint16_t kUnitScopeSingleLayer = 1U;
 constexpr std::uint16_t kUnitScopeMultiLayer = 2U;
 constexpr std::uint16_t kUnitLayerGlobal = 0xFFFFU;
@@ -75,6 +94,12 @@ enum UnitRoleId : std::uint16_t {
     kRoleBoundaryH = 0x0043U,
     kRoleBoundaryGH = 0x0044U,
     kRoleLossMean = 0x0045U,
+
+    // VLUNIT v1.3 ZK private index & 2-shard vocab boundary role IDs.
+    kRoleOneHotTokens = 0x0046U,
+    kRoleOneHotTargets = 0x0047U,
+    kRoleWEmbedShard1 = 0x0048U,
+    kRoleWLmHeadShard1 = 0x0049U,
 
     // Intermediate role IDs (Section 8.1).
     kRoleRaw = 0x1001U,
@@ -128,9 +153,11 @@ enum UnitPublicSentinel : std::uint32_t {
     kPubVocabMask = 0xFFFF000CU,
     kPubOneCol0 = 0xFFFF000DU,
     kPubOnesTCol0 = 0xFFFF000EU,
+    // VLUNIT v1.3 public column-index vector [0, 1, ..., V-1] (0-padded to V_p).
+    kPubColIndexV = 0xFFFF000FU,
 };
 
-// TensorView modes & flags (Section 5.1).
+// TensorView modes & flags (Section 5.1 + v1.3 Section 2.4).
 enum UnitViewMode : std::uint8_t {
     kViewDirect = 0U,
     kViewRowBroadcast = 1U,
@@ -139,6 +166,7 @@ enum UnitViewMode : std::uint8_t {
     kViewHeadSlice = 4U,
     kViewBhsSlice = 5U,
     kViewRowSelect = 6U,
+    kViewColSelect = 7U,
 };
 constexpr std::uint8_t kViewFlagTranspose = 0x01U;
 
@@ -175,6 +203,7 @@ enum UnitRecordType : std::uint16_t {
     kRecLayerBoundary = 0x0BU,
     kRecMaskZero = 0x0CU,
     kRecEmbedRowSelect = 0x0DU,
+    kRecDatasetRowSelect = 0x0EU,
 };
 
 // Low-level little-endian binary writer/reader with fail-closed error codes.
@@ -193,6 +222,7 @@ class UnitByteWriter {
     void write_len_string(const std::string& text, std::uint32_t max_len);
     void write_fr(const UnitFr& v);
     void write_g1(const UnitG1Affine& pt);
+    void write_g1_batch(const std::vector<UnitG1Affine>& points);
 };
 
 class UnitByteReader {
@@ -324,19 +354,52 @@ struct UnitS2Config {
     std::uint64_t rms_eps_den_raw = 87960930ULL;
     std::uint32_t attn_scale_q = 5793U;
     std::uint32_t rope_theta_num = kUnitS2RopeThetaNum;
+    bool is_v13 = false;
+    std::uint32_t state_shift = 0U;  // e; 0 = legacy (no state rescale)
 
     void validate_bounds() const;
 
+    bool vocab_sharded2() const noexcept {
+        if (!is_v13 || vocab_size <= kUnitVocabShard0Rows) return false;
+        std::uint64_t vp = 1ULL;
+        while (vp < static_cast<std::uint64_t>(vocab_size)) vp <<= 1;
+        return vp * static_cast<std::uint64_t>(hidden_dim) > kUnitMaxPhysElems;
+    }
+    std::uint32_t vocab_shard0_rows() const noexcept {
+        return vocab_sharded2() ? kUnitVocabShard0Rows : vocab_size;
+    }
+    std::uint32_t vocab_shard1_rows() const noexcept {
+        return vocab_sharded2() ? (vocab_size - kUnitVocabShard0Rows) : 0U;
+    }
+
     std::uint32_t total_tokens() const noexcept { return batch_size * seq_len; }
-    std::uint32_t boundary_count() const noexcept { return 15U * num_layers + 6U; }
+    std::uint32_t boundary_count() const noexcept {
+        const std::uint32_t extra_v13 = is_v13 ? (vocab_sharded2() ? 4U : 2U) : 0U;
+        return 15U * num_layers + 6U + extra_v13;
+    }
     std::uint32_t tid_w_embed() const noexcept { return 0U; }
-    std::uint32_t tid_w_gamma_final() const noexcept { return 1U; }
-    std::uint32_t tid_w_lm_head() const noexcept { return 2U; }
-    std::uint32_t tid_h(std::uint32_t l) const noexcept { return 3U + l; }
-    std::uint32_t tid_gh(std::uint32_t l) const noexcept { return 4U + num_layers + l; }
-    std::uint32_t tid_loss_mean() const noexcept { return 5U + 2U * num_layers; }
+    std::uint32_t tid_w_embed_s1() const noexcept { return 1U; }
+    std::uint32_t tid_w_gamma_final() const noexcept { return vocab_sharded2() ? 2U : 1U; }
+    std::uint32_t tid_w_lm_head() const noexcept { return vocab_sharded2() ? 3U : 2U; }
+    std::uint32_t tid_w_lm_head_s1() const noexcept { return 4U; }
+    std::uint32_t tid_h(std::uint32_t l) const noexcept {
+        return (vocab_sharded2() ? 5U : 3U) + l;
+    }
+    std::uint32_t tid_gh(std::uint32_t l) const noexcept {
+        return (vocab_sharded2() ? 6U : 4U) + num_layers + l;
+    }
+    std::uint32_t tid_loss_mean() const noexcept {
+        return (vocab_sharded2() ? 7U : 5U) + 2U * num_layers;
+    }
+    std::uint32_t tid_onehot_tokens() const noexcept {
+        return (vocab_sharded2() ? 8U : 6U) + 2U * num_layers;
+    }
+    std::uint32_t tid_onehot_targets() const noexcept {
+        return (vocab_sharded2() ? 9U : 7U) + 2U * num_layers;
+    }
     std::uint32_t layer_base_tid(std::uint32_t l) const noexcept {
-        return 6U + 2U * num_layers + 13U * l;
+        const std::uint32_t base0 = is_v13 ? (vocab_sharded2() ? 10U : 8U) : 6U;
+        return base0 + 2U * num_layers + 13U * l;
     }
 
     static std::uint32_t expected_attn_scale_q(std::uint32_t head_dim);
@@ -346,8 +409,28 @@ struct UnitS2Config {
 // Fixed 15*L + 6 boundary TensorMeta entries for VLUNIT v1.1 (Section 2.1).
 std::vector<UnitTensorMeta> unit_expected_v11_boundaries(const UnitS2Config& cfg);
 
-// Public Statement VLUSTM\x01\x01 (docs/UNIT_PROOF_FORMAT_V1_1.md Section 2).
+// External commitment binding extension carried in VLUSTM\x01\x02 when
+// (flags & kUnitFlagExternalBindings) != 0 (docs/UNIT_PROOF_FORMAT_V1_2.md Section 4.1).
+struct UnitExternalBindingExt {
+    std::uint64_t step_id = 1ULL;
+    std::uint32_t unit_id = 0U;
+    std::uint64_t kappa = 1ULL;
+    std::array<std::uint8_t, 32> sigma_id{};
+    std::array<std::uint8_t, 32> seal_chain_root{};
+    std::array<std::uint8_t, 32> base_archive_sha256{};
+    std::array<std::uint8_t, 32> dataset_commit_sha256{};
+    std::vector<std::uint32_t> sample_indices;
+
+    void validate(std::uint32_t expected_batch_size) const;
+    void serialize(UnitByteWriter& w) const;
+    static UnitExternalBindingExt deserialize(UnitByteReader& r,
+                                              std::uint32_t expected_batch_size);
+};
+
+// Public Statement VLUSTM\x01\x01 / VLUSTM\x01\x02 / VLUSTM\x01\x03.
 struct UnitStatementV11 {
+    bool is_v12 = false;
+    bool is_v13 = false;
     std::uint32_t flags = kUnitFlagsV1;
     std::uint16_t scope_kind = kUnitScopeMultiLayer;
     std::uint16_t generator_suite_id = kGeneratorSuiteSha256TaiCofactorV1;
@@ -359,7 +442,19 @@ struct UnitStatementV11 {
     std::vector<std::uint32_t> token_ids;
     std::vector<std::uint32_t> targets;
     std::int64_t loss_mean_q = 0;
+    bool has_external_ext = false;
+    UnitExternalBindingExt external_ext{};
     std::vector<UnitTensorDecl> boundaries;
+
+    bool is_blinded() const noexcept {
+        return (is_v12 || is_v13) && ((flags & kUnitFlagBlindedCommitments) != 0U);
+    }
+    bool is_zk_masked() const noexcept {
+        return is_v13 && ((flags & kUnitFlagZkMasked) != 0U);
+    }
+    bool has_external_bindings() const noexcept {
+        return (is_v12 || is_v13) && ((flags & kUnitFlagExternalBindings) != 0U);
+    }
 
     void validate(bool verify_points = true) const;
     std::vector<std::uint8_t> serialize() const;
@@ -395,7 +490,9 @@ struct UnitTensorView {
     static UnitTensorView deserialize(UnitByteReader& r);
 };
 
-bool unit_is_valid_public_sentinel(std::uint32_t tid, bool allow_v11 = false) noexcept;
+bool unit_is_valid_public_sentinel(std::uint32_t tid,
+                                   bool allow_v11 = false,
+                                   bool is_v13 = false) noexcept;
 
 // Ergonomic TensorView constructors.
 UnitTensorView view_direct(std::uint32_t tid, bool transpose = false) noexcept;
@@ -408,6 +505,8 @@ UnitTensorView view_bhs_slice(std::uint32_t tid, std::uint32_t b, std::uint32_t 
                               bool transpose = false) noexcept;
 UnitTensorView view_row_select(std::uint32_t tid, std::uint32_t block_idx,
                                std::uint32_t block_rows) noexcept;
+UnitTensorView view_col_select(std::uint32_t tid, std::uint32_t block_idx,
+                               std::uint32_t block_cols, bool transpose = false) noexcept;
 UnitTensorView view_public(std::uint32_t sentinel_tid) noexcept;
 
 // Proof file header, record frame header, and footer (Section 6.1).
@@ -421,6 +520,10 @@ struct UnitProofHeader {
     static UnitProofHeader deserialize(UnitByteReader& r);
     void serialize_v11(UnitByteWriter& w) const;
     static UnitProofHeader deserialize_v11(UnitByteReader& r);
+    void serialize_v12(UnitByteWriter& w) const;
+    static UnitProofHeader deserialize_v12(UnitByteReader& r);
+    void serialize_v13(UnitByteWriter& w) const;
+    static UnitProofHeader deserialize_v13(UnitByteReader& r);
 };
 
 struct UnitRecordFrameHeader {
@@ -440,6 +543,10 @@ struct UnitProofFooter {
     static UnitProofFooter deserialize(UnitByteReader& r);
     void serialize_v11(UnitByteWriter& w) const;
     static UnitProofFooter deserialize_v11(UnitByteReader& r);
+    void serialize_v12(UnitByteWriter& w) const;
+    static UnitProofFooter deserialize_v12(UnitByteReader& r);
+    void serialize_v13(UnitByteWriter& w) const;
+    static UnitProofFooter deserialize_v13(UnitByteReader& r);
 };
 
 // Parameterized deterministic RoPE tables for general (S, HD, theta).
@@ -517,6 +624,7 @@ struct UnitEvalContext {
     std::uint32_t vocab_size = 0U;
     std::uint32_t rope_theta_num = kUnitS2RopeThetaNum;
     bool is_v11 = false;
+    bool is_v13 = false;
     const UnitRopeTables* rope = nullptr;
     const std::vector<std::uint32_t>* targets = nullptr;
 
@@ -616,6 +724,7 @@ UnitResolvedViewOpening unit_resolve_flat_view_opening(
 
 // File I/O helpers (pure CPU).
 std::vector<std::uint8_t> unit_read_file_bytes(const std::string& path);
+std::vector<std::uint8_t> unit_read_file_bytes(const std::string& path, std::uint64_t max_bytes);
 void unit_write_file_bytes(const std::string& path,
                            const std::uint8_t* data,
                            std::size_t len);

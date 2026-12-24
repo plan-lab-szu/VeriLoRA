@@ -14,19 +14,6 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-UnitIpaProof read_ipa_proof(UnitByteReader& r, std::size_t d) {
-    if (d == 0 || d > kUnitMaxIpaRounds) {
-        throw UnitProofError("ERR_BOUNDS", "invalid IPA round dimension");
-    }
-    const std::size_t bytes_needed = 64U + 192U * d;
-    if (r.remaining() < bytes_needed) {
-        throw UnitProofError("ERR_RECORD_FRAMING", "truncated IPA opening proof");
-    }
-    std::vector<std::uint8_t> raw(bytes_needed);
-    r.read_bytes(raw.data(), bytes_needed, "ERR_RECORD_FRAMING");
-    return unit_ipa_deserialize(raw.data(), raw.size(), d);
-}
-
 UnitFr eval_poly_deg2(const UnitFr c[3], const UnitFr& x) noexcept {
     return fr_add(c[0], fr_mul(x, fr_add(c[1], fr_mul(x, c[2]))));
 }
@@ -215,7 +202,9 @@ UnitRecordVerifierSession::UnitRecordVerifierSession(
     const UnitStatementV11& stmt,
     const std::vector<UnitG1Affine>& G_col,
     const UnitG1Affine& U_ipa,
-    bool batch_ipa)
+    bool batch_ipa,
+    const UnitG1Affine* H_blind_opt,
+    const UnitExternalVerifyInputs* ext_opt)
     : statement_sha256_(statement_sha256),
       batch_size_(stmt.cfg.batch_size),
       layer_start_(stmt.cfg.layer_start),
@@ -225,7 +214,7 @@ UnitRecordVerifierSession::UnitRecordVerifierSession(
       G_col_(G_col),
       U_ipa_(U_ipa),
       batch_ipa_(batch_ipa) {
-    init_session_v11(stmt, false);
+    init_session_v11(stmt, false, H_blind_opt, ext_opt);
 }
 
 UnitRecordVerifierSession::UnitRecordVerifierSession(
@@ -234,7 +223,9 @@ UnitRecordVerifierSession::UnitRecordVerifierSession(
     const UnitStatementV11& stmt,
     const std::vector<UnitG1Affine>& G_col,
     const UnitG1Affine& U_ipa,
-    bool batch_ipa)
+    bool batch_ipa,
+    const UnitG1Affine* H_blind_opt,
+    const UnitExternalVerifyInputs* ext_opt)
     : statement_sha256_(statement_sha256),
       batch_size_(stmt.cfg.batch_size),
       layer_start_(stmt.cfg.layer_start),
@@ -244,7 +235,22 @@ UnitRecordVerifierSession::UnitRecordVerifierSession(
       G_col_(G_col),
       U_ipa_(U_ipa),
       batch_ipa_(batch_ipa) {
-    init_session_v11(stmt, true);
+    init_session_v11(stmt, true, H_blind_opt, ext_opt);
+}
+
+UnitIpaProof UnitRecordVerifierSession::read_ipa_proof(
+    UnitByteReader& r,
+    std::size_t d) const {
+    if (d == 0 || d > kUnitMaxIpaRounds) {
+        throw UnitProofError("ERR_BOUNDS", "invalid IPA round dimension");
+    }
+    const std::size_t bytes_needed = (blinded_mode_ ? 192U : 64U) + 192U * d;
+    if (r.remaining() < bytes_needed) {
+        throw UnitProofError("ERR_RECORD_FRAMING", "truncated IPA opening proof");
+    }
+    std::vector<std::uint8_t> raw(bytes_needed);
+    r.read_bytes(raw.data(), bytes_needed, "ERR_RECORD_FRAMING");
+    return unit_ipa_deserialize(raw.data(), raw.size(), d, blinded_mode_);
 }
 
 void UnitRecordVerifierSession::init_session(
@@ -273,17 +279,46 @@ void UnitRecordVerifierSession::init_session(
 
 void UnitRecordVerifierSession::init_session_v11(
     const UnitStatementV11& stmt,
-    bool initial_decls_prevalidated) {
+    bool initial_decls_prevalidated,
+    const UnitG1Affine* H_blind_opt,
+    const UnitExternalVerifyInputs* ext_opt) {
     g1_validate_or_throw(U_ipa_);
     if (U_ipa_.infinity) {
         throw UnitProofError("ERR_POINT_NOT_IN_SUBGROUP", "U_ipa cannot be infinity");
     }
     stmt.validate(!initial_decls_prevalidated);
+    blinded_mode_ = stmt.is_blinded();
+    zk_masked_mode_ = stmt.is_zk_masked();
+    has_external_bindings_ = stmt.has_external_bindings();
+    if (blinded_mode_) {
+        if (H_blind_opt == nullptr) {
+            throw UnitProofError("ERR_UNSUPPORTED_FLAGS",
+                                 "VLUNIT v1.2/v1.3 blinded session requires H_blind");
+        }
+        g1_validate_or_throw(*H_blind_opt);
+        if (H_blind_opt->infinity) {
+            throw UnitProofError("ERR_POINT_NOT_IN_SUBGROUP", "H_blind cannot be infinity");
+        }
+        H_blind_ = *H_blind_opt;
+    }
+    if (has_external_bindings_) {
+        if (ext_opt == nullptr) {
+            throw UnitProofError(
+                "ERR_UNSUPPORTED_FLAGS",
+                "VLUNIT v1.2/v1.3 external-bindings session requires external commitment inputs");
+        }
+        ext_opt->verify_all_against_statement(stmt);
+        dataset_commit_ = &ext_opt->dataset_commit;
+        dataset_commit_sha256_ = ext_opt->dataset_commit_sha256;
+        external_sample_indices_ = stmt.external_ext.sample_indices;
+    } else if (ext_opt != nullptr) {
+        ext_opt->verify_all_against_statement(stmt);
+    }
     rope_v11_ = UnitRopeTables::build(stmt.cfg.seq_len, stmt.cfg.head_dim,
                                       stmt.cfg.rope_theta_num);
     token_ids_ = stmt.token_ids;
     targets_ = stmt.targets;
-    eval_ctx_ = UnitEvalContext::for_v11(stmt.cfg, &rope_v11_, &targets_);
+    eval_ctx_ = UnitEvalContext::for_v11(stmt.cfg, &rope_v11_, zk_masked_mode_ ? nullptr : &targets_);
     boundary_count_ = static_cast<std::uint32_t>(stmt.boundaries.size());
 
     decls_.reserve(stmt.boundaries.size());
@@ -295,7 +330,12 @@ void UnitRecordVerifierSession::init_session_v11(
         registered_rows_.push_back(stmt.boundaries[i].row_commitments);
     }
     evict_from_tid_ = decls_.size();
-    fs_.absorb("statement.sha256", statement_sha256_.data(), statement_sha256_.size());
+    if (zk_masked_mode_) {
+        fs_.absorb("VeriLoRA-Unit-v1.3|statement", statement_sha256_.data(),
+                   statement_sha256_.size());
+    } else {
+        fs_.absorb("statement.sha256", statement_sha256_.data(), statement_sha256_.size());
+    }
 }
 
 const UnitTensorDecl& UnitRecordVerifierSession::require_decl(std::uint32_t tid) const {
@@ -323,7 +363,8 @@ void UnitRecordVerifierSession::verify_ipa_registered_bytes(
                                         p_col, p_row, proof);
     } else {
         unit_ipa_verify(fs_, prefix, target_bytes, target_len,
-                        decl.row_commitments, p_col, p_row, proof, G_col_, U_ipa_);
+                        decl.row_commitments, p_col, p_row, proof, G_col_, U_ipa_,
+                        blinded_mode_ ? &H_blind_ : nullptr);
     }
 }
 
@@ -354,7 +395,8 @@ void UnitRecordVerifierSession::verify_ipa_inline_bytes(
                                         p_col, p_row, proof);
     } else {
         unit_ipa_verify(fs_, prefix, target_bytes, target_len,
-                        rows, p_col, p_row, proof, G_col_, U_ipa_);
+                        rows, p_col, p_row, proof, G_col_, U_ipa_,
+                        blinded_mode_ ? &H_blind_ : nullptr);
     }
 }
 
@@ -379,8 +421,14 @@ void UnitRecordVerifierSession::flush_v11_stage_and_evict(std::uint32_t stage_id
     if (batch_ipa_ && ipa_batch_.size() > 0U) {
         ipa_batch_.verify_all_stage_prevalidated(
             statement_sha256_, stage_idx, fs_.state(),
-            registered_rows_, inline_rows_, G_col_, U_ipa_);
+            registered_rows_, inline_rows_, G_col_, U_ipa_,
+            blinded_mode_ ? &H_blind_ : nullptr);
         ipa_batch_.clear();
+    }
+    if (batch_ipa_ && zk_eq_batch_.size() > 0U) {
+        zk_eq_batch_.verify_all_stage(
+            statement_sha256_, stage_idx, fs_.state(), U_ipa_, H_blind_);
+        zk_eq_batch_.clear();
     }
     std::vector<std::vector<UnitG1Affine>>().swap(inline_rows_);
     for (std::size_t tid = evict_from_tid_; tid < decls_.size(); ++tid) {
@@ -438,10 +486,18 @@ void UnitRecordVerifierSession::verify_next_frame_from_parts(
             verify_commit_tensor(pr, expected_srec);
             break;
         case kRecOpening:
-            verify_opening(pr, expected_srec);
+            if (zk_masked_mode_) verify_opening_v13(pr, expected_srec);
+            else verify_opening(pr, expected_srec);
             break;
         case kRecAffineEqual:
-            if (expected_srec != nullptr) {
+            if (zk_masked_mode_) {
+                if (expected_srec != nullptr) {
+                    verify_affine_body_v13(pr, "", &expected_srec->rows, &expected_srec->cols,
+                                           &expected_srec->const_term, &expected_srec->affine_terms);
+                } else {
+                    verify_affine_body_v13(pr, "", nullptr, nullptr, nullptr, nullptr);
+                }
+            } else if (expected_srec != nullptr) {
                 verify_affine_body(pr, "", &expected_srec->rows, &expected_srec->cols,
                                    &expected_srec->const_term, &expected_srec->affine_terms);
             } else {
@@ -449,19 +505,33 @@ void UnitRecordVerifierSession::verify_next_frame_from_parts(
             }
             break;
         case kRecTranspose:
-            verify_transpose(pr, expected_srec);
+            if (zk_masked_mode_) verify_transpose_v13(pr, expected_srec);
+            else verify_transpose(pr, expected_srec);
             break;
         case kRecRopePairPerm:
-            verify_rope_pair_perm(pr, expected_srec);
+            if (zk_masked_mode_) verify_rope_pair_perm_v13(pr, expected_srec);
+            else verify_rope_pair_perm(pr, expected_srec);
             break;
         case kRecHadamard:
-            verify_hadamard(pr, expected_srec);
+            if (zk_masked_mode_) verify_hadamard_v13(pr, expected_srec);
+            else verify_hadamard(pr, expected_srec);
             break;
         case kRecMatmul:
-            verify_matmul(pr, expected_srec);
+            if (zk_masked_mode_) verify_matmul_v13(pr, expected_srec);
+            else verify_matmul(pr, expected_srec);
             break;
         case kRecLookupRange:
-            if (expected_srec != nullptr) {
+            if (zk_masked_mode_) {
+                if (expected_srec != nullptr) {
+                    verify_lookup_range_body_v13(pr, "", &expected_srec->lu_query_D,
+                                                 &expected_srec->lu_table_N,
+                                                 &expected_srec->lu_table_low,
+                                                 &expected_srec->lu_query_in,
+                                                 &expected_srec->lu_mult);
+                } else {
+                    verify_lookup_range_body_v13(pr, "", nullptr, nullptr, nullptr, nullptr, nullptr);
+                }
+            } else if (expected_srec != nullptr) {
                 verify_lookup_range_body(pr, "", &expected_srec->lu_query_D,
                                          &expected_srec->lu_table_N,
                                          &expected_srec->lu_table_low,
@@ -472,19 +542,29 @@ void UnitRecordVerifierSession::verify_next_frame_from_parts(
             }
             break;
         case kRecLookupMapping:
-            verify_lookup_mapping(pr, expected_srec);
+            if (zk_masked_mode_) verify_lookup_mapping_v13(pr, expected_srec);
+            else verify_lookup_mapping(pr, expected_srec);
             break;
         case kRecRescale:
             verify_rescale(pr, expected_srec);
             break;
         case kRecMaskZero:
-            verify_mask_zero(pr, expected_srec);
+            if (zk_masked_mode_) verify_mask_zero_v13(pr, expected_srec);
+            else verify_mask_zero(pr, expected_srec);
             break;
         case kRecLayerBoundary:
             verify_layer_boundary(pr, expected_srec);
             break;
         case kRecEmbedRowSelect:
+            if (zk_masked_mode_) {
+                throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                                     "REC_EMBED_ROW_SELECT is forbidden in VLUNIT v1.3");
+            }
             verify_embed_row_select(pr, expected_srec);
+            break;
+        case kRecDatasetRowSelect:
+            if (zk_masked_mode_) verify_dataset_row_select_v13(pr, expected_srec);
+            else verify_dataset_row_select(pr, expected_srec);
             break;
         default:
             throw UnitProofError("ERR_UNEXPECTED_RECORD",
@@ -596,6 +676,10 @@ void UnitRecordVerifierSession::verify_affine_body(
     const std::uint32_t* exp_cols,
     const UnitFr* exp_const,
     const std::vector<UnitAffineTermSpec>* exp_terms) {
+    if (zk_masked_mode_) {
+        verify_affine_body_v13(pr, prefix, exp_rows, exp_cols, exp_const, exp_terms);
+        return;
+    }
     const std::uint32_t M = pr.read_u32();
     const std::uint32_t N = pr.read_u32();
     const std::uint16_t term_count = pr.read_u16();
@@ -1204,6 +1288,11 @@ void UnitRecordVerifierSession::verify_lookup_range_body(
     const std::int32_t* exp_table_low,
     const UnitTensorView* exp_query,
     const UnitTensorView* exp_mult) {
+    if (zk_masked_mode_) {
+        verify_lookup_range_body_v13(pr, prefix, exp_query_D, exp_table_N,
+                                     exp_table_low, exp_query, exp_mult);
+        return;
+    }
     const std::uint32_t query_D = pr.read_u32();
     const std::uint32_t table_N = pr.read_u32();
     const std::int32_t table_low = pr.read_i32();
@@ -2009,6 +2098,104 @@ void UnitRecordVerifierSession::verify_embed_row_select(
     }
 }
 
+void UnitRecordVerifierSession::verify_dataset_row_select(
+    UnitByteReader& pr,
+    const UnitScheduledRecord* srec) {
+    if (!has_external_bindings_ || dataset_commit_ == nullptr) {
+        throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                             "REC_DATASET_ROW_SELECT requires VLUNIT v1.2 external bindings");
+    }
+    const std::uint32_t num_samples = pr.read_u32();
+    const std::uint32_t phys_rows = pr.read_u32();
+    const std::uint32_t B = pr.read_u32();
+    const std::uint32_t S = pr.read_u32();
+    std::array<std::uint8_t, 32> ds_sha{};
+    pr.read_bytes(ds_sha.data(), ds_sha.size());
+
+    if (B != eval_ctx_.batch_size || S != eval_ctx_.seq_len) {
+        throw UnitProofError("ERR_EXT_DATA_MISMATCH",
+                             "REC_DATASET_ROW_SELECT batch_size/seq_len mismatch");
+    }
+    if (srec != nullptr && (B != srec->ds_batch_size || S != srec->ds_seq_len)) {
+        throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                             "REC_DATASET_ROW_SELECT schedule mismatch");
+    }
+    std::vector<std::uint32_t> indices(B);
+    for (std::uint32_t b = 0; b < B; ++b) {
+        indices[b] = pr.read_u32();
+    }
+    if (num_samples != dataset_commit_->num_samples ||
+        phys_rows != dataset_commit_->phys_rows ||
+        ds_sha != dataset_commit_sha256_ ||
+        indices != external_sample_indices_) {
+        throw UnitProofError("ERR_EXT_DATA_MISMATCH",
+                             "REC_DATASET_ROW_SELECT header or sample_indices mismatch");
+    }
+    for (std::uint32_t idx : indices) {
+        if (idx >= num_samples || idx >= dataset_commit_->row_commitments.size()) {
+            throw UnitProofError("ERR_EXT_DATA_MISMATCH",
+                                 "REC_DATASET_ROW_SELECT sample index out of dataset bounds");
+        }
+    }
+
+    UnitByteWriter meta_w;
+    meta_w.write_u32(num_samples);
+    meta_w.write_u32(phys_rows);
+    meta_w.write_u32(B);
+    meta_w.write_u32(S);
+    meta_w.write_bytes(ds_sha.data(), ds_sha.size());
+    for (std::uint32_t idx : indices) meta_w.write_u32(idx);
+    fs_.absorb("dataset.meta", meta_w.buf.data(), meta_w.buf.size());
+
+    const std::uint32_t d_b = unit_log2_pow2(B);
+    const std::uint32_t d_c = unit_log2_pow2(2U * S);
+    const std::vector<UnitFr> r_b = (d_b > 0U) ? fs_.challenge("dataset.r_b", d_b)
+                                               : std::vector<UnitFr>{};
+    const std::vector<UnitFr> r_c = fs_.challenge("dataset.r_c", d_c);
+    const std::vector<UnitFr> w_b =
+        (B == 1U) ? std::vector<UnitFr>{fr_one()} : unit_mle_weights(r_b);
+    const std::vector<UnitFr> w_c = unit_mle_weights(r_c);
+
+    // Aggregate selected rows of C_D and compute expected MLE of (token_ids, targets).
+    std::vector<UnitG1Affine> agg_pts;
+    std::vector<UnitFr> agg_scalars;
+    agg_pts.reserve(B);
+    agg_scalars.reserve(B);
+    UnitFr y_expected = fr_zero();
+    for (std::uint32_t b = 0; b < B; ++b) {
+        if (!fr_is_zero(w_b[b])) {
+            agg_pts.push_back(dataset_commit_->row_commitments[indices[b]]);
+            agg_scalars.push_back(w_b[b]);
+        }
+        UnitFr row_val = fr_zero();
+        for (std::uint32_t t = 0; t < S; ++t) {
+            const std::size_t off = static_cast<std::size_t>(b) * S + t;
+            row_val = fr_add(row_val, fr_mul(w_c[t], fr_from_u64(token_ids_[off])));
+            row_val = fr_add(row_val, fr_mul(w_c[S + t], fr_from_u64(targets_[off])));
+        }
+        y_expected = fr_add(y_expected, fr_mul(w_b[b], row_val));
+    }
+    const UnitG1Affine C_d_agg =
+        agg_pts.empty() ? g1_infinity() : g1_msm(agg_pts, agg_scalars);
+
+    const UnitIpaProof open_data = read_ipa_proof(pr, d_c);
+    const std::uint32_t inline_id = static_cast<std::uint32_t>(inline_rows_.size());
+    inline_rows_.push_back(std::vector<UnitG1Affine>{C_d_agg});
+
+    UnitByteWriter target_w;
+    static const char kDsTag[] = "dataset.row";
+    target_w.write_bytes(kDsTag, sizeof(kDsTag) - 1U);
+    target_w.write_bytes(ds_sha.data(), ds_sha.size());
+    verify_ipa_inline_bytes("dataset.open",
+                            target_w.buf.data(), target_w.buf.size(),
+                            inline_id, r_c, {}, open_data);
+
+    if (open_data.claim != y_expected) {
+        throw UnitProofError("ERR_EXT_DATA_MISMATCH",
+                             "REC_DATASET_ROW_SELECT opened dataset MLE != statement tokens/targets");
+    }
+}
+
 void UnitRecordVerifierSession::finalize_and_check_v11(
     std::uint32_t record_count,
     const std::array<std::uint8_t, 32>& expected_transcript_digest) {
@@ -2023,8 +2210,14 @@ void UnitRecordVerifierSession::finalize_and_check_v11(
     if (batch_ipa_ && ipa_batch_.size() > 0U) {
         ipa_batch_.verify_all_stage_prevalidated(
             statement_sha256_, num_layers_ + 2U, fs_.state(),
-            registered_rows_, inline_rows_, G_col_, U_ipa_);
+            registered_rows_, inline_rows_, G_col_, U_ipa_,
+            blinded_mode_ ? &H_blind_ : nullptr);
         ipa_batch_.clear();
+    }
+    if (batch_ipa_ && zk_eq_batch_.size() > 0U) {
+        zk_eq_batch_.verify_all_stage(
+            statement_sha256_, num_layers_ + 2U, fs_.state(), U_ipa_, H_blind_);
+        zk_eq_batch_.clear();
     }
     UnitByteWriter rc_w;
     rc_w.write_u32(record_count);
@@ -2164,9 +2357,11 @@ UnitVerifyResult UnitRecordVerifierSession::verify_unit_proof_bytes_internal(
 
 namespace {
 
-bool is_v11_statement_magic(const std::uint8_t* data, std::size_t len) noexcept {
+bool is_v11_or_v12_statement_magic(const std::uint8_t* data, std::size_t len) noexcept {
     return len >= 8U &&
-           std::memcmp(data, kUnitStatementMagicV11.data(), 8U) == 0;
+           (std::memcmp(data, kUnitStatementMagicV11.data(), 8U) == 0 ||
+            std::memcmp(data, kUnitStatementMagicV12.data(), 8U) == 0 ||
+            std::memcmp(data, kUnitStatementMagicV13.data(), 8U) == 0);
 }
 
 void read_exact_fd(int fd, std::uint8_t* dst, std::size_t n, const char* err_code) {
@@ -2208,6 +2403,8 @@ UnitVerifyResult UnitRecordVerifierSession::verify_v11_proof_bytes_internal(
     const std::vector<std::uint8_t>& proof_bytes,
     const std::vector<UnitG1Affine>* G_col_opt,
     const UnitG1Affine* U_ipa_opt,
+    const UnitG1Affine* H_blind_opt,
+    const UnitExternalVerifyInputs* ext_opt,
     bool batch_ipa,
     std::int64_t t0_ns) {
     const UnitStatementV11 stmt =
@@ -2215,8 +2412,23 @@ UnitVerifyResult UnitRecordVerifierSession::verify_v11_proof_bytes_internal(
     const std::array<std::uint8_t, 32> stmt_sha =
         unit_sha256_bytes(statement_bytes.data(), statement_bytes.size());
 
+    if (stmt.has_external_bindings()) {
+        if (ext_opt == nullptr) {
+            throw UnitProofError(
+                "ERR_UNSUPPORTED_FLAGS",
+                "VLUNIT v1.2 external-bindings proof requires --base-commit, "
+                "--dataset-commit, and --audit-bundle");
+        }
+        ext_opt->verify_all_against_statement(stmt);
+    } else if (ext_opt != nullptr) {
+        ext_opt->verify_all_against_statement(stmt);
+    }
+
     UnitByteReader pr(proof_bytes.data(), proof_bytes.size());
-    const UnitProofHeader hdr = UnitProofHeader::deserialize_v11(pr);
+    const UnitProofHeader hdr =
+        stmt.is_v13 ? UnitProofHeader::deserialize_v13(pr)
+                    : (stmt.is_v12 ? UnitProofHeader::deserialize_v12(pr)
+                                   : UnitProofHeader::deserialize_v11(pr));
     if (hdr.flags != stmt.flags) {
         throw UnitProofError("ERR_UNSUPPORTED_FLAGS", "proof flags != statement flags");
     }
@@ -2224,10 +2436,11 @@ UnitVerifyResult UnitRecordVerifierSession::verify_v11_proof_bytes_internal(
         throw UnitProofError("ERR_STATEMENT_HASH_MISMATCH",
                              "proof statement_sha256 != SHA256(statement)");
     }
-    const std::uint32_t expected_records = count_s2_unit_records(stmt.cfg);
+    const bool has_ds_rec = stmt.has_external_bindings();
+    const std::uint32_t expected_records = count_s2_unit_records(stmt.cfg, has_ds_rec);
     if (hdr.record_count != expected_records) {
         throw UnitProofError("ERR_UNEXPECTED_RECORD",
-                             "v1.1 proof record_count != deterministic schedule count");
+                             "v1.1/v1.2 proof record_count != deterministic schedule count");
     }
 
     const std::size_t body_start = pr.pos();
@@ -2237,11 +2450,11 @@ UnitVerifyResult UnitRecordVerifierSession::verify_v11_proof_bytes_internal(
     const std::size_t after_body =
         pr.remaining() - static_cast<std::size_t>(hdr.body_byte_length);
     if (after_body < 40U) {
-        throw UnitProofError("ERR_RECORD_FRAMING", "proof truncated before VLUEOF v1.1 footer");
+        throw UnitProofError("ERR_RECORD_FRAMING", "proof truncated before VLUEOF footer");
     }
     if (after_body > 40U) {
         throw UnitProofError("ERR_TRAILING_BYTES",
-                             "unexpected trailing bytes after VLUEOF v1.1 footer: " +
+                             "unexpected trailing bytes after VLUEOF footer: " +
                                  std::to_string(after_body - 40U));
     }
     UnitProofFooter footer{};
@@ -2249,14 +2462,18 @@ UnitVerifyResult UnitRecordVerifierSession::verify_v11_proof_bytes_internal(
         UnitByteReader footer_peek(
             proof_bytes.data() + body_start + static_cast<std::size_t>(hdr.body_byte_length),
             40U);
-        footer = UnitProofFooter::deserialize_v11(footer_peek);
+        footer = stmt.is_v13 ? UnitProofFooter::deserialize_v13(footer_peek)
+                             : (stmt.is_v12 ? UnitProofFooter::deserialize_v12(footer_peek)
+                                            : UnitProofFooter::deserialize_v11(footer_peek));
         footer_peek.expect_eof();
     }
 
     std::vector<UnitG1Affine> derived_G_col;
     UnitG1Affine derived_U_ipa{};
+    UnitG1Affine derived_H_blind{};
     const std::vector<UnitG1Affine>* G_col_use = G_col_opt;
     const UnitG1Affine* U_ipa_use = U_ipa_opt;
+    const UnitG1Affine* H_blind_use = H_blind_opt;
     if (G_col_use == nullptr || U_ipa_use == nullptr) {
         derived_G_col = derive_safe_generators(
             stmt.generator_suite_id, "hyrax-col", kUnitMaxPhysCols);
@@ -2265,9 +2482,15 @@ UnitVerifyResult UnitRecordVerifierSession::verify_v11_proof_bytes_internal(
         G_col_use = &derived_G_col;
         U_ipa_use = &derived_U_ipa;
     }
+    if (stmt.is_blinded() && H_blind_use == nullptr) {
+        derived_H_blind = derive_safe_generator(
+            stmt.generator_suite_id, "hyrax-blind", 0ULL);
+        H_blind_use = &derived_H_blind;
+    }
 
     UnitRecordVerifierSession session(
-        PrevalidatedStatementTag{}, stmt_sha, stmt, *G_col_use, *U_ipa_use, batch_ipa);
+        PrevalidatedStatementTag{}, stmt_sha, stmt, *G_col_use, *U_ipa_use, batch_ipa,
+        H_blind_use, ext_opt);
     UnitByteReader body_reader(
         proof_bytes.data() + body_start,
         static_cast<std::size_t>(hdr.body_byte_length));
@@ -2281,7 +2504,7 @@ UnitVerifyResult UnitRecordVerifierSession::verify_v11_proof_bytes_internal(
         session.flush_v11_stage_and_evict(stg.stage_idx);
     };
 
-    run_stage(build_s2_embed_schedule(stmt.cfg, next_tid, next_seq));
+    run_stage(build_s2_embed_schedule(stmt.cfg, next_tid, next_seq, has_ds_rec));
     for (std::uint32_t l = 0; l < stmt.cfg.num_layers; ++l) {
         run_stage(build_s2_layer_schedule(stmt.cfg, l, next_tid, next_seq));
     }
@@ -2289,7 +2512,7 @@ UnitVerifyResult UnitRecordVerifierSession::verify_v11_proof_bytes_internal(
 
     if (body_reader.remaining() != 0U) {
         throw UnitProofError("ERR_RECORD_FRAMING",
-                             "v1.1 record stream byte length != header.body_byte_length");
+                             "v1.1/v1.2 record stream byte length != header.body_byte_length");
     }
     session.finalize_and_check_v11(hdr.record_count, footer.transcript_digest);
 
@@ -2309,12 +2532,26 @@ UnitVerifyResult UnitRecordVerifierSession::verify_v11_proof_files_internal(
     const std::string& proof_path,
     const std::vector<UnitG1Affine>* G_col_opt,
     const UnitG1Affine* U_ipa_opt,
+    const UnitG1Affine* H_blind_opt,
+    const UnitExternalVerifyInputs* ext_opt,
     bool batch_ipa,
     std::int64_t t0_ns) {
     const UnitStatementV11 stmt =
         UnitStatementV11::deserialize(stmt_bytes.data(), stmt_bytes.size());
     const std::array<std::uint8_t, 32> stmt_sha =
         unit_sha256_bytes(stmt_bytes.data(), stmt_bytes.size());
+
+    if (stmt.has_external_bindings()) {
+        if (ext_opt == nullptr) {
+            throw UnitProofError(
+                "ERR_UNSUPPORTED_FLAGS",
+                "VLUNIT v1.2 external-bindings proof requires --base-commit, "
+                "--dataset-commit, and --audit-bundle");
+        }
+        ext_opt->verify_all_against_statement(stmt);
+    } else if (ext_opt != nullptr) {
+        ext_opt->verify_all_against_statement(stmt);
+    }
 
     if (proof_path.empty()) {
         throw UnitProofError("ERR_IO", "empty proof file path");
@@ -2342,20 +2579,22 @@ UnitVerifyResult UnitRecordVerifierSession::verify_v11_proof_files_internal(
     if (!S_ISREG(st.st_mode)) {
         throw UnitProofError("ERR_IO", "proof path is not a regular file: " + proof_path);
     }
-    constexpr std::uint64_t kMaxStreamProofBytes = 16ULL << 30;
+    constexpr std::uint64_t kMaxStreamProofBytes = 64ULL << 30;
     if (st.st_size < 0 || static_cast<std::uint64_t>(st.st_size) > kMaxStreamProofBytes) {
-        throw UnitProofError("ERR_BOUNDS", "proof file size exceeds 16 GiB limit");
+        throw UnitProofError("ERR_BOUNDS", "proof file size exceeds 64 GiB limit");
     }
     const std::uint64_t file_size = static_cast<std::uint64_t>(st.st_size);
 
-    // Read & validate 56-byte VLUPRF\x01\x01 header first.
     if (file_size < 56ULL) {
         throw UnitProofError("ERR_MAGIC_OR_VERSION", "proof file shorter than 56-byte header");
     }
     std::uint8_t hdr_raw[56];
     read_exact_fd(guard.fd, hdr_raw, 56U, "ERR_MAGIC_OR_VERSION");
     UnitByteReader hdr_r(hdr_raw, 56U);
-    const UnitProofHeader hdr = UnitProofHeader::deserialize_v11(hdr_r);
+    const UnitProofHeader hdr =
+        stmt.is_v13 ? UnitProofHeader::deserialize_v13(hdr_r)
+                    : (stmt.is_v12 ? UnitProofHeader::deserialize_v12(hdr_r)
+                                   : UnitProofHeader::deserialize_v11(hdr_r));
     if (hdr.flags != stmt.flags) {
         throw UnitProofError("ERR_UNSUPPORTED_FLAGS", "proof flags != statement flags");
     }
@@ -2363,36 +2602,44 @@ UnitVerifyResult UnitRecordVerifierSession::verify_v11_proof_files_internal(
         throw UnitProofError("ERR_STATEMENT_HASH_MISMATCH",
                              "proof statement_sha256 != SHA256(statement)");
     }
-    const std::uint32_t expected_records = count_s2_unit_records(stmt.cfg);
+    const bool has_ds_rec = stmt.has_external_bindings();
+    const std::uint32_t expected_records = count_s2_unit_records(stmt.cfg, has_ds_rec);
     if (hdr.record_count != expected_records) {
         throw UnitProofError("ERR_UNEXPECTED_RECORD",
-                             "v1.1 proof record_count != deterministic schedule count");
+                             "v1.1/v1.2 proof record_count != deterministic schedule count");
     }
     if (hdr.body_byte_length > file_size - 56ULL) {
         throw UnitProofError("ERR_RECORD_FRAMING", "proof truncated before body_byte_length");
     }
     const std::uint64_t after_body = (file_size - 56ULL) - hdr.body_byte_length;
     if (after_body < 40ULL) {
-        throw UnitProofError("ERR_RECORD_FRAMING", "proof truncated before VLUEOF v1.1 footer");
+        throw UnitProofError("ERR_RECORD_FRAMING", "proof truncated before VLUEOF footer");
     }
     if (after_body > 40ULL) {
         throw UnitProofError("ERR_TRAILING_BYTES",
-                             "unexpected trailing bytes after VLUEOF v1.1 footer: " +
+                             "unexpected trailing bytes after VLUEOF footer: " +
                                  std::to_string(after_body - 40ULL));
     }
-    // Fail-closed peek of 40-byte VLUEOF\x01\x01 footer BEFORE deriving suite-1 generators.
     std::uint8_t ftr_peek_raw[40];
     pread_exact_fd(guard.fd, ftr_peek_raw, 40U, 56ULL + hdr.body_byte_length,
                    "ERR_RECORD_FRAMING");
     {
         UnitByteReader ftr_r(ftr_peek_raw, 40U);
-        (void)UnitProofFooter::deserialize_v11(ftr_r);
+        if (stmt.is_v13) {
+            (void)UnitProofFooter::deserialize_v13(ftr_r);
+        } else if (stmt.is_v12) {
+            (void)UnitProofFooter::deserialize_v12(ftr_r);
+        } else {
+            (void)UnitProofFooter::deserialize_v11(ftr_r);
+        }
     }
 
     std::vector<UnitG1Affine> derived_G_col;
     UnitG1Affine derived_U_ipa{};
+    UnitG1Affine derived_H_blind{};
     const std::vector<UnitG1Affine>* G_col_use = G_col_opt;
     const UnitG1Affine* U_ipa_use = U_ipa_opt;
+    const UnitG1Affine* H_blind_use = H_blind_opt;
     if (G_col_use == nullptr || U_ipa_use == nullptr) {
         derived_G_col = derive_safe_generators(
             stmt.generator_suite_id, "hyrax-col", kUnitMaxPhysCols);
@@ -2401,9 +2648,15 @@ UnitVerifyResult UnitRecordVerifierSession::verify_v11_proof_files_internal(
         G_col_use = &derived_G_col;
         U_ipa_use = &derived_U_ipa;
     }
+    if (stmt.is_blinded() && H_blind_use == nullptr) {
+        derived_H_blind = derive_safe_generator(
+            stmt.generator_suite_id, "hyrax-blind", 0ULL);
+        H_blind_use = &derived_H_blind;
+    }
 
     UnitRecordVerifierSession session(
-        PrevalidatedStatementTag{}, stmt_sha, stmt, *G_col_use, *U_ipa_use, batch_ipa);
+        PrevalidatedStatementTag{}, stmt_sha, stmt, *G_col_use, *U_ipa_use, batch_ipa,
+        H_blind_use, ext_opt);
 
     constexpr std::uint32_t kMaxSingleFramePayload = 256U << 20;  // 256 MiB
     std::uint64_t body_remaining = hdr.body_byte_length;
@@ -2439,7 +2692,7 @@ UnitVerifyResult UnitRecordVerifierSession::verify_v11_proof_files_internal(
         session.flush_v11_stage_and_evict(stg.stage_idx);
     };
 
-    run_stage_stream(build_s2_embed_schedule(stmt.cfg, next_tid, next_seq));
+    run_stage_stream(build_s2_embed_schedule(stmt.cfg, next_tid, next_seq, has_ds_rec));
     for (std::uint32_t l = 0; l < stmt.cfg.num_layers; ++l) {
         run_stage_stream(build_s2_layer_schedule(stmt.cfg, l, next_tid, next_seq));
     }
@@ -2447,7 +2700,7 @@ UnitVerifyResult UnitRecordVerifierSession::verify_v11_proof_files_internal(
 
     if (body_remaining != 0ULL) {
         throw UnitProofError("ERR_RECORD_FRAMING",
-                             "v1.1 stream record byte length != header.body_byte_length");
+                             "v1.1/v1.2 stream record byte length != header.body_byte_length");
     }
     std::uint8_t ftr_raw[40];
     read_exact_fd(guard.fd, ftr_raw, 40U, "ERR_RECORD_FRAMING");
@@ -2461,10 +2714,13 @@ UnitVerifyResult UnitRecordVerifierSession::verify_v11_proof_files_internal(
     }
     if (tail_r > 0) {
         throw UnitProofError("ERR_TRAILING_BYTES",
-                             "unexpected trailing bytes after VLUEOF v1.1 footer");
+                             "unexpected trailing bytes after VLUEOF footer");
     }
     UnitByteReader ftr_r(ftr_raw, 40U);
-    const UnitProofFooter footer = UnitProofFooter::deserialize_v11(ftr_r);
+    const UnitProofFooter footer =
+        stmt.is_v13 ? UnitProofFooter::deserialize_v13(ftr_r)
+                    : (stmt.is_v12 ? UnitProofFooter::deserialize_v12(ftr_r)
+                                   : UnitProofFooter::deserialize_v11(ftr_r));
     ftr_r.expect_eof();
 
     session.finalize_and_check_v11(hdr.record_count, footer.transcript_digest);
@@ -2489,9 +2745,9 @@ UnitVerifyResult unit_verify_unit_proof_bytes(
     const std::int64_t t0_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             Clock::now().time_since_epoch()).count();
-    if (is_v11_statement_magic(statement_bytes.data(), statement_bytes.size())) {
+    if (is_v11_or_v12_statement_magic(statement_bytes.data(), statement_bytes.size())) {
         return UnitRecordVerifierSession::verify_v11_proof_bytes_internal(
-            statement_bytes, proof_bytes, &G_col, &U_ipa, batch_ipa, t0_ns);
+            statement_bytes, proof_bytes, &G_col, &U_ipa, nullptr, nullptr, batch_ipa, t0_ns);
     }
     return UnitRecordVerifierSession::verify_unit_proof_bytes_internal(
         statement_bytes, proof_bytes, &G_col, &U_ipa, batch_ipa, t0_ns);
@@ -2507,9 +2763,9 @@ UnitVerifyResult unit_verify_unit_proof_files(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             Clock::now().time_since_epoch()).count();
     const std::vector<std::uint8_t> stmt_bytes = unit_read_file_bytes(statement_path);
-    if (is_v11_statement_magic(stmt_bytes.data(), stmt_bytes.size())) {
+    if (is_v11_or_v12_statement_magic(stmt_bytes.data(), stmt_bytes.size())) {
         return UnitRecordVerifierSession::verify_v11_proof_files_internal(
-            stmt_bytes, proof_path, &G_col, &U_ipa, batch_ipa, t0_ns);
+            stmt_bytes, proof_path, &G_col, &U_ipa, nullptr, nullptr, batch_ipa, t0_ns);
     }
     const std::vector<std::uint8_t> proof_bytes = unit_read_file_bytes(proof_path);
     return UnitRecordVerifierSession::verify_unit_proof_bytes_internal(
@@ -2519,13 +2775,18 @@ UnitVerifyResult unit_verify_unit_proof_files(
 UnitVerifyResult unit_verify_unit_proof_bytes_auto_suite(
     const std::vector<std::uint8_t>& statement_bytes,
     const std::vector<std::uint8_t>& proof_bytes,
-    bool batch_ipa) {
+    bool batch_ipa,
+    const UnitExternalVerifyInputs* ext_opt) {
     const std::int64_t t0_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             Clock::now().time_since_epoch()).count();
-    if (is_v11_statement_magic(statement_bytes.data(), statement_bytes.size())) {
+    if (is_v11_or_v12_statement_magic(statement_bytes.data(), statement_bytes.size())) {
         return UnitRecordVerifierSession::verify_v11_proof_bytes_internal(
-            statement_bytes, proof_bytes, nullptr, nullptr, batch_ipa, t0_ns);
+            statement_bytes, proof_bytes, nullptr, nullptr, nullptr, ext_opt, batch_ipa, t0_ns);
+    }
+    if (ext_opt != nullptr && (ext_opt->has_base || ext_opt->has_dataset || ext_opt->has_bundle)) {
+        throw UnitProofError("ERR_UNSUPPORTED_FLAGS",
+                             "external commitment flags require VLUNIT v1.2 proof");
     }
     return UnitRecordVerifierSession::verify_unit_proof_bytes_internal(
         statement_bytes, proof_bytes, nullptr, nullptr, batch_ipa, t0_ns);
@@ -2534,14 +2795,19 @@ UnitVerifyResult unit_verify_unit_proof_bytes_auto_suite(
 UnitVerifyResult unit_verify_unit_proof_files_auto_suite(
     const std::string& statement_path,
     const std::string& proof_path,
-    bool batch_ipa) {
+    bool batch_ipa,
+    const UnitExternalVerifyInputs* ext_opt) {
     const std::int64_t t0_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             Clock::now().time_since_epoch()).count();
     const std::vector<std::uint8_t> stmt_bytes = unit_read_file_bytes(statement_path);
-    if (is_v11_statement_magic(stmt_bytes.data(), stmt_bytes.size())) {
+    if (is_v11_or_v12_statement_magic(stmt_bytes.data(), stmt_bytes.size())) {
         return UnitRecordVerifierSession::verify_v11_proof_files_internal(
-            stmt_bytes, proof_path, nullptr, nullptr, batch_ipa, t0_ns);
+            stmt_bytes, proof_path, nullptr, nullptr, nullptr, ext_opt, batch_ipa, t0_ns);
+    }
+    if (ext_opt != nullptr && (ext_opt->has_base || ext_opt->has_dataset || ext_opt->has_bundle)) {
+        throw UnitProofError("ERR_UNSUPPORTED_FLAGS",
+                             "external commitment flags require VLUNIT v1.2 proof");
     }
     const std::vector<std::uint8_t> proof_bytes = unit_read_file_bytes(proof_path);
     return UnitRecordVerifierSession::verify_unit_proof_bytes_internal(

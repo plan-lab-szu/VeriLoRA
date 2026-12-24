@@ -1,5 +1,6 @@
 #include "unit-bls12-381.hpp"
 #include "unit-ipa.hpp"
+#include "unit-prf.hpp"
 #include "unit-transcript.hpp"
 
 #include <array>
@@ -639,12 +640,14 @@ void test_msm_differential() {
         [&]() { (void)g1_msm({G[0]}, {}); },
         "ERR_BOUNDS", "MSM length mismatch");
 
-    for (std::size_t n : {1UL, 2UL, 17UL, 64UL, 96UL}) {
+    for (std::size_t n : {1UL, 2UL, 3UL, 16UL, 17UL, 64UL, 96UL}) {
         std::vector<UnitG1Affine> pts(G.begin(), G.begin() + static_cast<std::ptrdiff_t>(n));
         std::vector<UnitFr> scalars = fs.challenge("msm.test", n);
         if (n >= 4) {
             scalars[0] = fr_zero();
             pts[1] = g1_infinity();
+            scalars[2] = fr_one();
+            scalars[3] = fr_neg(fr_one());
         }
         const UnitG1Affine fast = g1_msm(pts, scalars);
         UnitG1Affine naive = g1_infinity();
@@ -1108,10 +1111,47 @@ void test_mont_jacobian_window_combiner() {
     }
     require_true(got == expected, "window combiner matches exact 2^(3i) linear combination");
 
+    // An identical cache index never authenticates different coordinates.
+    g1_validate_or_throw(G[0]);
+    auto collision = G[0];
+    collision.y.limbs[0] ^= 1U;
+    require_reject_code([&]() { g1_validate_or_throw(collision); },
+                        "ERR_POINT_NOT_ON_CURVE", "validation cache different y");
+    collision = G[0];
+    collision.infinity = true;
+    require_reject_code([&]() { g1_validate_or_throw(collision); },
+                        "ERR_POINT_NOT_ON_CURVE", "validation cache malformed infinity");
+
+    UnitG1Affine left{}, right{};
+    auto finish = [&](const UnitMontJacobian* partials, const UnitFr& r) {
+        g1_finish_ipa_lr_checked(partials, 3, G[4], fr_one(), r, &G[5],
+                                 fr_zero(), fr_neg(fr_one()), left, right);
+    };
+    finish(wins.data(), fr_from_u64(2));
+    require_true(left == g1_add(g1_add(G[0], G[1]), G[4]) &&
+                 right == g1_add(g1_add(G[2], G[3]), g1_add(g1_double(G[4]), g1_neg(G[5]))),
+                 "reduced IPA partial sums with both fixed bases");
+    auto finish_bits = [&](const UnitFr& r) {
+        g1_finish_ipa_lr_checked(wins.data(), 3, G[4], fr_one(), r, nullptr,
+                                 fr_zero(), fr_zero(), left, right, true);
+    };
+    finish_bits(fr_from_u64(2));
+    require_true(left == g1_add(g1_add(G[0], g1_double(g1_double(G[1]))), G[4]) &&
+                 right == g1_add(g1_add(G[2], g1_double(g1_double(G[3]))), g1_double(G[4])),
+                 "binary IPA partial sums with interspersed infinities");
+    UnitFr invalid_fr{};
+    invalid_fr.limbs.fill(0xffffffffU);
+    require_reject_code([&]() { finish(wins.data(), invalid_fr); },
+                        "ERR_NONCANONICAL_FR", "reduced IPA invalid scalar");
+    require_reject_code([&]() { finish_bits(invalid_fr); },
+                        "ERR_NONCANONICAL_FR", "binary IPA invalid scalar");
+
     // Reject non-canonical Fp limb (>= p), malformed Z=0 infinity, off-curve, and non-subgroup.
     {
         std::vector<UnitMontJacobian> bad = wins;
         bad[0].x.fill(0xffffffffU);
+        require_reject_code([&]() { finish(bad.data(), fr_zero()); },
+                            "ERR_NONCANONICAL_FP", "reduced IPA invalid Fp");
         require_reject_code(
             [&]() { (void)g1_combine_mont_jacobian_windows_checked(bad.data(), bad.size(), 3); },
             "ERR_NONCANONICAL_FP", "non-canonical limb in window");
@@ -1119,6 +1159,8 @@ void test_mont_jacobian_window_combiner() {
     {
         std::vector<UnitMontJacobian> bad = wins;
         bad[1].x[0] = 1U;  // Z == 0 with X != 0
+        require_reject_code([&]() { finish(bad.data(), fr_zero()); },
+                            "ERR_POINT_NOT_ON_CURVE", "reduced IPA malformed infinity");
         require_reject_code(
             [&]() { (void)g1_combine_mont_jacobian_windows_checked(bad.data(), bad.size(), 3); },
             "ERR_POINT_NOT_ON_CURVE", "malformed Z=0 infinity window");
@@ -1136,6 +1178,10 @@ void test_mont_jacobian_window_combiner() {
         const UnitG1Affine order3{fp_zero(), two_fp, false};
         UnitMontJacobian bad_sub{};
         g1_to_mont_jacobian(order3, bad_sub.x.data(), bad_sub.y.data(), bad_sub.z.data());
+        auto bad = wins;
+        bad[5] = bad_sub;
+        require_reject_code([&]() { finish(bad.data(), fr_zero()); },
+                            "ERR_POINT_NOT_IN_SUBGROUP", "reduced IPA invalid right subgroup");
         require_reject_code(
             [&]() { (void)g1_combine_mont_jacobian_windows_checked(&bad_sub, 1, 3); },
             "ERR_POINT_NOT_IN_SUBGROUP", "order-3 non-subgroup window");
@@ -1386,6 +1432,218 @@ void test_mont_jacobian_window_combiner() {
     std::cout << "CPU_WINDOW_COMBINER_ACCEPT\n";
 }
 
+void test_t31_prf_and_blinded_zk_ipa() {
+    // 1. RFC 4231 Test Case 2 (HMAC-SHA256("Jefe", "what do ya want for nothing?"))
+    {
+        const std::string key = "Jefe";
+        const std::string msg = "what do ya want for nothing?";
+        const auto mac = unit_hmac_sha256(
+            key, reinterpret_cast<const std::uint8_t*>(msg.data()), msg.size());
+        static const char kHex[] = "0123456789abcdef";
+        std::string hex;
+        hex.reserve(64U);
+        for (std::uint8_t b : mac) {
+            hex.push_back(kHex[b >> 4]);
+            hex.push_back(kHex[b & 0x0FU]);
+        }
+        require_true(
+            hex == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+            "RFC 4231 HMAC-SHA256 KAT #2 mismatch: " + hex);
+    }
+
+    // 2. Domain-separated PRF determinism, distinctness, and rejection of invalid inputs.
+    const std::string sk1 = "verilora-s3-test-secret-key-alpha-001";
+    const std::string sk2 = "verilora-s3-test-secret-key-beta--002";
+    const UnitFr r_a1 = unit_prf_fr(sk1, "ext-state", unit_prf_ctx_ext_state(1ULL, 0U, 0x10U, 0U));
+    const UnitFr r_a2 = unit_prf_fr(sk1, "ext-state", unit_prf_ctx_ext_state(1ULL, 0U, 0x10U, 0U));
+    const UnitFr r_b1 = unit_prf_fr(sk2, "ext-state", unit_prf_ctx_ext_state(1ULL, 0U, 0x10U, 0U));
+    const UnitFr r_diff_tag = unit_prf_fr(sk1, "ext-grad", unit_prf_ctx_ext_state(1ULL, 0U, 0x10U, 0U));
+    require_true(r_a1 == r_a2 && r_a1 != r_b1 && r_a1 != r_diff_tag,
+                 "PRF determinism and key/domain separation");
+    require_reject_code([&]() { (void)unit_prf_fr("", "ext-state", "ctx"); },
+                        "ERR_BOUNDS", "PRF rejects empty key");
+    require_reject_code([&]() { (void)unit_prf_fr(sk1, "bad|tag", "ctx"); },
+                        "ERR_BOUNDS", "PRF rejects pipe in tag");
+
+    // 3. Blinded Hyrax commitments (hiding: same tensor + different keys => different C_rows)
+    //    and Blinded ZK-IPA completeness, serialization, suite wrapper, and batch verifier.
+    const std::vector<UnitG1Affine> G =
+        derive_safe_generators(kGeneratorSuiteSha256TaiCofactorV1, "hyrax-col", 16U);
+    const UnitG1Affine U =
+        derive_safe_generator(kGeneratorSuiteSha256TaiCofactorV1, "hyrax-ipa-u", 0U);
+    const UnitG1Affine H =
+        derive_safe_generator(kGeneratorSuiteSha256TaiCofactorV1, "hyrax-blind", 0U);
+
+    const std::size_t rows = 4U;
+    const std::size_t cols = 16U;
+    std::vector<UnitFr> mat(rows * cols);
+    for (std::size_t i = 0; i < mat.size(); ++i) {
+        mat[i] = fr_from_i64(static_cast<std::int64_t>((i * 41U) % 29U) - 14);
+    }
+    const std::vector<UnitFr> blind1 = unit_derive_inter_blinders(sk1, 1ULL, 0U, 7U, rows);
+    const std::vector<UnitFr> blind2 = unit_derive_inter_blinders(sk2, 1ULL, 0U, 7U, rows);
+    const std::vector<UnitG1Affine> C_unblind = unit_commit_rows_cpu(G, mat, rows, cols);
+    const std::vector<UnitG1Affine> C_b1 =
+        unit_commit_rows_blinded_cpu(G, H, mat, blind1, rows, cols);
+    const std::vector<UnitG1Affine> C_b2 =
+        unit_commit_rows_blinded_cpu(G, H, mat, blind2, rows, cols);
+    for (std::size_t r = 0; r < rows; ++r) {
+        require_true(C_b1[r] != C_unblind[r] && C_b1[r] != C_b2[r],
+                     "Blinded commitment hiding check failed at row " + std::to_string(r));
+    }
+
+    UnitTranscript seed_fs;
+    seed_fs.absorb("t31", "blinded-ipa-4x16");
+    const std::vector<UnitFr> p_col = seed_fs.challenge("p_col", 4U);
+    const std::vector<UnitFr> p_row = seed_fs.challenge("p_row", 2U);
+    const std::string tag = "t31-target";
+
+    UnitTranscript fs_p = seed_fs, fs_p_repeat = seed_fs;
+    const UnitIpaProof pf = unit_ipa_prove_blinded_cpu(
+        fs_p, sk1, "t31.open",
+        reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size(),
+        mat, blind1, rows, cols, p_col, p_row, G, U, H);
+    const UnitIpaProof pf_rep = unit_ipa_prove_blinded_cpu(
+        fs_p_repeat, sk1, "t31.open",
+        reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size(),
+        mat, blind1, rows, cols, p_col, p_row, G, U, H);
+    const std::vector<std::uint8_t> wire = unit_ipa_serialize(pf);
+    require_true(wire.size() == 192U + 192U * 4U, "Blinded IPA wire size mismatch");
+    require_true(wire == unit_ipa_serialize(pf_rep) &&
+                     fs_p.digest_hex() == fs_p_repeat.digest_hex(),
+                 "Blinded IPA determinism check failed");
+
+    const UnitIpaProof decoded = unit_ipa_deserialize(wire.data(), wire.size(), 4U, true);
+    UnitTranscript fs_v = seed_fs;
+    unit_ipa_verify(fs_v, "t31.open",
+                    reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size(),
+                    C_b1, p_col, p_row, decoded, G, U, &H);
+    require_true(fs_v.state() == fs_p.state(), "Blinded IPA immediate verify digest sync");
+
+    UnitTranscript fs_vs = seed_fs;
+    unit_ipa_verify_suite(kGeneratorSuiteSha256TaiCofactorV1, fs_vs, "t31.open",
+                          reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size(),
+                          C_b1, p_col, p_row, decoded);
+    require_true(fs_vs.state() == fs_p.state(), "Blinded IPA suite wrapper digest sync");
+
+    // 4. Batched verification mixing unblinded + blinded openings in one combined MSM.
+    {
+        UnitTranscript fs_m_p = seed_fs, fs_m_v = seed_fs;
+        const UnitIpaProof pf_unb = unit_ipa_prove_cpu(
+            fs_m_p, "mix.unb", reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size(),
+            mat, rows, cols, p_col, p_row, G, U);
+        const UnitIpaProof pf_bld = unit_ipa_prove_blinded_cpu(
+            fs_m_p, sk1, "mix.bld", reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size(),
+            mat, blind1, rows, cols, p_col, p_row, G, U, H);
+        UnitIpaBatchVerifier bv;
+        bv.enqueue(fs_m_v, "mix.unb", reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size(),
+                   false, 0U, C_unblind, p_col, p_row, pf_unb);
+        bv.enqueue(fs_m_v, "mix.bld", reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size(),
+                   false, 1U, C_b1, p_col, p_row, pf_bld);
+        require_true(fs_m_v.state() == fs_m_p.state(), "Mixed batch transcript sync");
+        const std::vector<std::vector<UnitG1Affine>> regs = {C_unblind, C_b1};
+        const std::vector<std::vector<UnitG1Affine>> inls;
+        bv.verify_all(fs_m_v.state(), fs_m_v.state(), fs_m_v.state(), regs, inls, G, U, &H);
+
+        // Missing H_blind must reject blinded batch.
+        require_reject_code(
+            [&]() {
+                bv.verify_all(fs_m_v.state(), fs_m_v.state(), fs_m_v.state(),
+                              regs, inls, G, U, nullptr);
+            },
+            "ERR_UNSUPPORTED_FLAGS", "Batched blinded IPA rejects null H_blind");
+
+        // Tampered z_r must reject in batched MSM.
+        UnitIpaBatchVerifier bv_bad;
+        UnitTranscript fs_bad = seed_fs;
+        UnitIpaProof pf_bad = pf_bld;
+        pf_bad.z_r = fr_add(pf_bad.z_r, fr_one());
+        bv_bad.enqueue(fs_bad, "mix.unb", reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size(),
+                       false, 0U, C_unblind, p_col, p_row, pf_unb);
+        bv_bad.enqueue(fs_bad, "mix.bld", reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size(),
+                       false, 1U, C_b1, p_col, p_row, pf_bad);
+        require_reject_code(
+            [&]() {
+                bv_bad.verify_all(fs_bad.state(), fs_bad.state(), fs_bad.state(),
+                                  regs, inls, G, U, &H);
+            },
+            "ERR_OPENING_REJECTED", "Batched blinded IPA rejects tampered z_r");
+    }
+
+    // 5. Exhaustive blinded IPA tamper rejections.
+    auto check_verify = [&](const std::vector<UnitG1Affine>& C_in,
+                            const UnitIpaProof& pf_in,
+                            const UnitG1Affine* h_in) {
+        UnitTranscript tv = seed_fs;
+        unit_ipa_verify(tv, "t31.open",
+                        reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size(),
+                        C_in, p_col, p_row, pf_in, G, U, h_in);
+    };
+    check_verify(C_b1, decoded, &H);
+    require_reject_code([&]() { check_verify(C_b1, decoded, nullptr); },
+                        "ERR_UNSUPPORTED_FLAGS", "blinded verify rejects null H_blind");
+    require_reject_code([&]() { check_verify(C_b2, decoded, &H); },
+                        "ERR_OPENING_REJECTED", "blinded verify rejects mismatched key C_rows");
+    {
+        UnitIpaProof bad = decoded;
+        bad.claim = fr_add(bad.claim, fr_one());
+        require_reject_code([&]() { check_verify(C_b1, bad, &H); },
+                            "ERR_OPENING_REJECTED", "blinded verify rejects tampered claim");
+    }
+    {
+        UnitIpaProof bad = decoded;
+        bad.L[0] = g1_add(bad.L[0], G[0]);
+        require_reject_code([&]() { check_verify(C_b1, bad, &H); },
+                            "ERR_OPENING_REJECTED", "blinded verify rejects tampered L[0]");
+    }
+    {
+        UnitIpaProof bad = decoded;
+        bad.R[3] = g1_add(bad.R[3], G[1]);
+        require_reject_code([&]() { check_verify(C_b1, bad, &H); },
+                            "ERR_OPENING_REJECTED", "blinded verify rejects tampered R[3]");
+    }
+    {
+        UnitIpaProof bad = decoded;
+        bad.A_zk = g1_add(bad.A_zk, H);
+        require_reject_code([&]() { check_verify(C_b1, bad, &H); },
+                            "ERR_OPENING_REJECTED", "blinded verify rejects tampered A_zk");
+    }
+    {
+        UnitIpaProof bad = decoded;
+        bad.z_a = fr_add(bad.z_a, fr_one());
+        require_reject_code([&]() { check_verify(C_b1, bad, &H); },
+                            "ERR_OPENING_REJECTED", "blinded verify rejects tampered z_a");
+    }
+    {
+        UnitIpaProof bad = decoded;
+        bad.z_r = fr_add(bad.z_r, fr_one());
+        require_reject_code([&]() { check_verify(C_b1, bad, &H); },
+                            "ERR_OPENING_REJECTED", "blinded verify rejects tampered z_r");
+    }
+    {
+        UnitIpaProof bad = decoded;
+        bad.z_r.limbs.fill(0xffffffffU);
+        require_reject_code([&]() { check_verify(C_b1, bad, &H); },
+                            "ERR_NONCANONICAL_FR", "blinded verify rejects non-canonical z_r");
+    }
+    {
+        UnitFp two{};
+        two.limbs[0] = 2U;
+        UnitIpaProof bad = decoded;
+        bad.A_zk = UnitG1Affine{fp_zero(), two, false};
+        require_reject_code([&]() { check_verify(C_b1, bad, &H); },
+                            "ERR_POINT_NOT_IN_SUBGROUP", "blinded verify rejects order-3 A_zk");
+    }
+    require_reject_code(
+        [&]() { (void)unit_ipa_deserialize(wire.data(), wire.size() - 1U, 4U, true); },
+        "ERR_RECORD_FRAMING", "blinded deserialize rejects truncated bytes");
+    require_reject_code(
+        [&]() { (void)unit_ipa_deserialize(wire.data(), wire.size(), 4U, false); },
+        "ERR_RECORD_FRAMING", "unblinded deserialize rejects blinded wire length");
+
+    std::cout << "CPU_T31_PRF_BLINDED_IPA_ACCEPT\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1397,6 +1655,7 @@ int main() {
         test_msm_differential();
         test_ipa_layouts_and_exhaustive_tamper();
         test_mont_jacobian_window_combiner();
+        test_t31_prf_and_blinded_zk_ipa();
         std::cout << "UNIT_CRYPTO_CPU_ACCEPT\n";
         return 0;
     } catch (const std::exception& err) {

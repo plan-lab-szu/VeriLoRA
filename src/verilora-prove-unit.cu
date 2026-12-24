@@ -1,5 +1,6 @@
 #include "unit-format.hpp"
 #include "unit-layer-driver.cuh"
+#include "unit-prf.hpp"
 #include "unit-prover-registry.cuh"
 #include "unit-relation-prover.cuh"
 #include "unit-s2-driver.cuh"
@@ -39,7 +40,30 @@ void print_usage(std::ostream& os) {
        << " [--tokens <csv> | --tokens-file <path>]"
        << " [--targets <csv> | --targets-file <path>]"
        << " [--weight-dir <dir> --model-digest <64hex> --model-revision <str>]"
-       << " [--timing-json <path>] [--dump-oracle-dir <dir>]\n";
+       << " [--timing-json <path>] [--dump-oracle-dir <dir>]\n"
+       << "usage (v1.2): verilora-prove-unit --v12 --blinding-key-file <path>"
+       << " --statement <path.vlustm> --proof <path.vluprf>"
+       << " [--step-id <u64=1>] [--unit-id <u32=0>] [--lora-state-dir <dir>] [--state-shift <e>]"
+       << " [--base-commit <path.vlubase>] [--dataset-commit <path.vludata>]"
+       << " [--dataset-key-file <path>] [--sample-indices <csv>] [--kappa <u64=1>]"
+       << " [--sigma-id <64hex>] [--seal-chain-root <64hex>] [--oracle-only]"
+       << " [plus all --v11 shape/weight/token/timing flags]\n"
+       << "usage (v1.3): verilora-prove-unit --v13 --blinding-key-file <path>"
+       << " --statement <path.vlustm> --proof <path.vluprf>"
+       << " [full zero-knowledge Libra-masked sumchecks, hidden claims, private tokens/loss, 2-shard 7B vocab]\n";
+}
+
+bool parse_u64_strict(const std::string& s, std::uint64_t& out) {
+    if (s.empty()) return false;
+    for (unsigned char c : s) {
+        if (c < '0' || c > '9') return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(s.c_str(), &end, 10);
+    if (errno == ERANGE || !end || *end != '\0') return false;
+    out = static_cast<std::uint64_t>(v);
+    return true;
 }
 
 bool parse_u32_strict(const std::string& s, std::uint32_t& out) {
@@ -223,8 +247,12 @@ std::vector<std::uint32_t> read_u32_list_file(const std::string& path) {
     return parse_u32_list(content);
 }
 
-int run_v11_cli(int argc, char** argv) {
+int run_v11_cli(int argc, char** argv, bool is_v12, bool is_v13 = false) {
     UnitS2RunConfig rcfg{};
+    rcfg.is_v12 = is_v12 || is_v13;
+    rcfg.is_v13 = is_v13;
+    rcfg.cfg.is_v13 = is_v13;
+    const bool allow_v12_flags = is_v12 || is_v13;
     rcfg.cfg.num_layers = 2U;
     rcfg.cfg.layer_start = 0U;
     rcfg.cfg.batch_size = 1U;
@@ -235,12 +263,15 @@ int run_v11_cli(int argc, char** argv) {
     rcfg.cfg.head_dim = 128U;
     rcfg.cfg.lora_rank = 8U;
     rcfg.cfg.vocab_size = 32000U;
-    rcfg.model_revision = "synthetic-s2";
+    rcfg.model_revision = is_v13 ? "synthetic-s4" : (is_v12 ? "synthetic-s3" : "synthetic-s2");
 
     bool has_stmt = false, has_proof = false, has_digest = false, has_rev = false;
     bool has_tokens = false, has_targets = false;
+    bool has_ext_flag = false;
     std::string tokens_file_path;
     std::string targets_file_path;
+    std::string blinding_key_path;
+    std::string dataset_key_path;
 
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -254,6 +285,13 @@ int run_v11_cli(int argc, char** argv) {
             std::uint32_t v = 0U;
             if (!parse_u32_strict(require_val(flag), v)) {
                 throw UnitProofError("ERR_STATEMENT_SCHEMA", "invalid u32 for " + flag);
+            }
+            return v;
+        };
+        auto parse_flag_u64 = [&](const std::string& flag) -> std::uint64_t {
+            std::uint64_t v = 0ULL;
+            if (!parse_u64_strict(require_val(flag), v)) {
+                throw UnitProofError("ERR_STATEMENT_SCHEMA", "invalid u64 for " + flag);
             }
             return v;
         };
@@ -318,24 +356,87 @@ int run_v11_cli(int argc, char** argv) {
             rcfg.timing_json_path = require_val(arg);
         } else if (arg == "--dump-oracle-dir") {
             rcfg.dump_oracle_dir = require_val(arg);
+        } else if (arg == "--lora-state-dir") {
+            rcfg.lora_state_dir = require_val(arg);
+        } else if (arg == "--state-shift") {
+            const unsigned long e = std::stoul(require_val(arg));
+            if (e < 1UL || e > kUnitMaxStateShift) {
+                std::cerr << "--state-shift must be in [1,16]\n";
+                return 2;
+            }
+            rcfg.cfg.state_shift = static_cast<std::uint32_t>(e);
+        } else if (arg == "--oracle-only") {
+            rcfg.oracle_only = true;
+        } else if (allow_v12_flags && arg == "--blinding-key-file") {
+            blinding_key_path = require_val(arg);
+            rcfg.blinding_key = unit_read_blinding_key_file(blinding_key_path);
+        } else if (allow_v12_flags && arg == "--step-id") {
+            rcfg.step_id = parse_flag_u64(arg);
+        } else if (allow_v12_flags && arg == "--unit-id") {
+            rcfg.unit_id = parse_flag_u32(arg);
+        } else if (allow_v12_flags && arg == "--base-commit") {
+            rcfg.base_commit_path = require_val(arg);
+        } else if (allow_v12_flags && arg == "--dataset-commit") {
+            rcfg.dataset_commit_path = require_val(arg);
+            has_ext_flag = true;
+        } else if (allow_v12_flags && arg == "--dataset-key-file") {
+            dataset_key_path = require_val(arg);
+            rcfg.dataset_blinding_key = unit_read_blinding_key_file(dataset_key_path);
+            has_ext_flag = true;
+        } else if (allow_v12_flags && arg == "--sample-indices") {
+            rcfg.sample_indices = parse_u32_list(require_val(arg));
+            has_ext_flag = true;
+        } else if (allow_v12_flags && arg == "--kappa") {
+            rcfg.kappa = parse_flag_u64(arg);
+            has_ext_flag = true;
+        } else if (allow_v12_flags && arg == "--sigma-id") {
+            if (!parse_hex32_strict(require_val(arg), rcfg.sigma_id)) {
+                throw UnitProofError("ERR_STATEMENT_SCHEMA", "invalid 64-hex --sigma-id");
+            }
+            has_ext_flag = true;
+        } else if (allow_v12_flags && arg == "--seal-chain-root") {
+            if (!parse_hex32_strict(require_val(arg), rcfg.seal_chain_root)) {
+                throw UnitProofError("ERR_STATEMENT_SCHEMA", "invalid 64-hex --seal-chain-root");
+            }
+            has_ext_flag = true;
         } else {
-            throw UnitProofError("ERR_IO", "unknown --v11 argument: " + arg);
+            throw UnitProofError("ERR_IO",
+                                 std::string(is_v13 ? "unknown --v13 argument: "
+                                                    : (is_v12 ? "unknown --v12 argument: "
+                                                              : "unknown --v11 argument: ")) +
+                                     arg);
         }
     }
 
-    if (!has_stmt || !has_proof || rcfg.statement_path.empty() || rcfg.proof_path.empty()) {
-        print_usage(std::cerr);
-        throw UnitProofError("ERR_IO", "--statement and --proof are required");
+    if (allow_v12_flags && has_ext_flag) {
+        rcfg.has_external_bindings = true;
     }
-    if (paths_refer_to_same_target(rcfg.statement_path, rcfg.proof_path)) {
-        throw UnitProofError("ERR_IO", "--statement and --proof must resolve to distinct files");
-    }
-    if (!rcfg.timing_json_path.empty()) {
-        if (paths_refer_to_same_target(rcfg.timing_json_path, rcfg.statement_path) ||
-            paths_refer_to_same_target(rcfg.timing_json_path, rcfg.proof_path)) {
-            throw UnitProofError(
-                "ERR_IO",
-                "--timing-json must resolve to a file distinct from --statement and --proof");
+
+    if (rcfg.oracle_only) {
+        if (rcfg.dump_oracle_dir.empty()) {
+            throw UnitProofError("ERR_IO", "--oracle-only requires --dump-oracle-dir");
+        }
+    } else {
+        if (!has_stmt || !has_proof || rcfg.statement_path.empty() || rcfg.proof_path.empty()) {
+            print_usage(std::cerr);
+            throw UnitProofError("ERR_IO", "--statement and --proof are required");
+        }
+        if (paths_refer_to_same_target(rcfg.statement_path, rcfg.proof_path)) {
+            throw UnitProofError("ERR_IO",
+                                 "--statement and --proof must resolve to distinct files");
+        }
+        if (!rcfg.timing_json_path.empty()) {
+            if (paths_refer_to_same_target(rcfg.timing_json_path, rcfg.statement_path) ||
+                paths_refer_to_same_target(rcfg.timing_json_path, rcfg.proof_path)) {
+                throw UnitProofError(
+                    "ERR_IO",
+                    "--timing-json must resolve to a file distinct from --statement and --proof");
+            }
+        }
+        if (allow_v12_flags && rcfg.blinding_key.empty()) {
+            throw UnitProofError("ERR_BOUNDS",
+                                 is_v13 ? "--v13 requires --blinding-key-file"
+                                        : "--v12 requires --blinding-key-file");
         }
     }
     if (rcfg.weight_dir.empty() && has_digest) {
@@ -375,8 +476,12 @@ int run_v11_cli(int argc, char** argv) {
     // Protect all read-only input files (--weight-dir contents, --tokens-file,
     // --targets-file) and sibling outputs against overwrite via path or inode aliasing.
     std::vector<std::pair<std::string, std::string>> output_targets;
-    output_targets.push_back({"--statement", rcfg.statement_path});
-    output_targets.push_back({"--proof", rcfg.proof_path});
+    if (!rcfg.statement_path.empty()) {
+        output_targets.push_back({"--statement", rcfg.statement_path});
+    }
+    if (!rcfg.proof_path.empty()) {
+        output_targets.push_back({"--proof", rcfg.proof_path});
+    }
     if (!rcfg.timing_json_path.empty()) {
         output_targets.push_back({"--timing-json", rcfg.timing_json_path});
     }
@@ -443,6 +548,10 @@ int run_v11_cli(int argc, char** argv) {
     };
     check_no_input_collision(tokens_file_path, "--tokens-file");
     check_no_input_collision(targets_file_path, "--targets-file");
+    check_no_input_collision(blinding_key_path, "--blinding-key-file");
+    check_no_input_collision(dataset_key_path, "--dataset-key-file");
+    check_no_input_collision(rcfg.base_commit_path, "--base-commit");
+    check_no_input_collision(rcfg.dataset_commit_path, "--dataset-commit");
     if (!rcfg.weight_dir.empty()) {
         const std::string wdir_canon = canonicalize_output_path(rcfg.weight_dir);
         const std::string wdir_prefix = (wdir_canon == "/") ? "/" : (wdir_canon + "/");
@@ -498,23 +607,41 @@ int run_v11_cli(int argc, char** argv) {
     }
 
     const auto t_setup0 = Clock::now();
-    UnitProverContext ctx(kUnitMaxPhysCols);
+    UnitProverContext ctx(rcfg.oracle_only ? 1U : kUnitMaxPhysCols);
     const double setup_s =
         std::chrono::duration<double>(Clock::now() - t_setup0).count();
 
+    FrTensorScratchScope scratch(!rcfg.oracle_only);
     const UnitS2RunResult res = unit_run_s2_multilayer_proof(ctx, rcfg);
 
+    if (rcfg.oracle_only) {
+        std::cout << std::fixed << std::setprecision(6)
+                  << "UNIT_ORACLE_ACCEPT"
+                  << " num_layers=" << rcfg.cfg.num_layers
+                  << " batch_size=" << rcfg.cfg.batch_size
+                  << " seq_len=" << rcfg.cfg.seq_len
+                  << " hidden_dim=" << rcfg.cfg.hidden_dim
+                  << " vocab_size=" << rcfg.cfg.vocab_size
+                  << " loss_mean_q=" << res.loss_mean_q
+                  << " setup_s=" << setup_s
+                  << " total_s=" << res.total_s << '\n';
+        return 0;
+    }
+
     std::cout << std::fixed << std::setprecision(6)
-              << "UNIT_PROVE_V11_ACCEPT"
+              << (is_v13 ? "UNIT_PROVE_V13_ACCEPT"
+                         : (is_v12 ? "UNIT_PROVE_V12_ACCEPT" : "UNIT_PROVE_V11_ACCEPT"))
               << " num_layers=" << rcfg.cfg.num_layers
               << " batch_size=" << rcfg.cfg.batch_size
               << " seq_len=" << rcfg.cfg.seq_len
               << " hidden_dim=" << rcfg.cfg.hidden_dim
               << " vocab_size=" << rcfg.cfg.vocab_size
               << " records=" << res.total_records
-              << " tensors=" << res.total_tensors
-              << " loss_mean_q=" << res.loss_mean_q
-              << " stmt_bytes=" << res.stmt_bytes
+              << " tensors=" << res.total_tensors;
+    if (!is_v13) {
+        std::cout << " loss_mean_q=" << res.loss_mean_q;
+    }
+    std::cout << " stmt_bytes=" << res.stmt_bytes
               << " proof_bytes=" << res.proof_bytes
               << " setup_s=" << setup_s
               << " pass1_s="
@@ -538,7 +665,13 @@ int run_v11_cli(int argc, char** argv) {
 int main(int argc, char** argv) {
     try {
         if (argc >= 2 && std::string(argv[1]) == "--v11") {
-            return run_v11_cli(argc, argv);
+            return run_v11_cli(argc, argv, false);
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--v12") {
+            return run_v11_cli(argc, argv, true, false);
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--v13") {
+            return run_v11_cli(argc, argv, true, true);
         }
         if (argc < 7) {
             print_usage(std::cerr);
@@ -659,6 +792,7 @@ int main(int argc, char** argv) {
         const double setup_s =
             std::chrono::duration<double>(Clock::now() - t_setup0).count();
 
+        FrTensorScratchScope scratch;
         UnitProverRelationSink sink;
         const UnitLayerRunResult res = unit_run_single_layer_schedule(ctx, cfg, sink);
 

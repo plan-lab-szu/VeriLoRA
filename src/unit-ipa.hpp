@@ -17,13 +17,20 @@ enum class UnitLayoutKind : std::uint8_t {
     FlatFolded = 1,
 };
 
-// Bulletproofs/Hyrax IPA opening payload (VLUNIT v1.0 Section 6.2):
-// Wire layout: Fr claim | G1 L[d] | G1 R[d] | Fr a_final (64 + 192*d bytes).
+// Bulletproofs/Hyrax IPA opening payload:
+// - Unblinded (VLUNIT v1.0 / v1.1): Fr claim | G1 L[d] | G1 R[d] | Fr a_final (64 + 192*d B).
+// - Blinded ZK (VLUNIT v1.2):       Fr claim | G1 L[d] | G1 R[d] | G1 A_zk | Fr z_a | Fr z_r (192 + 192*d B).
+// - Hidden-Claim ZK (VLUNIT v1.3):  G1 L[d] | G1 R[d] | G1 A_zk | Fr z_a | Fr z_r (160 + 192*d B; binds external C_v).
 struct UnitIpaProof {
+    bool blinded = false;
+    bool hidden_claim = false;
     UnitFr claim{};
     std::vector<UnitG1Affine> L;
     std::vector<UnitG1Affine> R;
     UnitFr a_final{};
+    UnitG1Affine A_zk{};
+    UnitFr z_a{};
+    UnitFr z_r{};
 };
 
 // Frozen VLUNIT v1.0 Section 2 & 4.2 tensor/IPA bounds.
@@ -50,16 +57,26 @@ void unit_split_layout_point(UnitLayoutKind layout,
 std::vector<std::uint8_t> unit_ipa_serialize(const UnitIpaProof& proof);
 UnitIpaProof unit_ipa_deserialize(const std::uint8_t* data,
                                   std::size_t len,
-                                  std::size_t d);
+                                  std::size_t d,
+                                  bool blinded = false,
+                                  bool hidden_claim = false);
 
-// Pure-CPU row commitment helper (primarily for small fixtures & CPU cross-checks).
+// Pure-CPU row commitment helpers (unblinded v1.0/v1.1 and PRF-blinded v1.2).
 std::vector<UnitG1Affine> unit_commit_rows_cpu(
     const std::vector<UnitG1Affine>& G_col,
     const std::vector<UnitFr>& matrix,
     std::size_t rows,
     std::size_t cols);
 
-// Pure-CPU honest Bulletproofs/Hyrax IPA prover (VLUNIT v1.0 Section 6.2 & 7.3).
+std::vector<UnitG1Affine> unit_commit_rows_blinded_cpu(
+    const std::vector<UnitG1Affine>& G_col,
+    const UnitG1Affine& H_blind,
+    const std::vector<UnitFr>& matrix,
+    const std::vector<UnitFr>& row_blinders,
+    std::size_t rows,
+    std::size_t cols);
+
+// Pure-CPU honest Bulletproofs/Hyrax IPA prover (VLUNIT v1.0 / v1.1 unblinded).
 UnitIpaProof unit_ipa_prove_cpu(UnitTranscript& fs,
                                 const std::string& prefix,
                                 const std::uint8_t* target_bytes,
@@ -72,19 +89,86 @@ UnitIpaProof unit_ipa_prove_cpu(UnitTranscript& fs,
                                 const std::vector<UnitG1Affine>& G_col,
                                 const UnitG1Affine& U_ipa);
 
+// Pure-CPU honest Blinded ZK Bulletproofs/Hyrax IPA prover (VLUNIT v1.2 Section 3).
+UnitIpaProof unit_ipa_prove_blinded_cpu(UnitTranscript& fs,
+                                        const std::string& sk,
+                                        const std::string& prefix,
+                                        const std::uint8_t* target_bytes,
+                                        std::size_t target_len,
+                                        const std::vector<UnitFr>& matrix,
+                                        const std::vector<UnitFr>& row_blinders,
+                                        std::size_t rows,
+                                        std::size_t cols,
+                                        const std::vector<UnitFr>& p_col,
+                                        const std::vector<UnitFr>& p_row,
+                                        const std::vector<UnitG1Affine>& G_col,
+                                        const UnitG1Affine& U_ipa,
+                                        const UnitG1Affine& H_blind);
+
+// Pure-CPU honest Hidden-Claim Blinded ZK IPA prover (VLUNIT v1.3 Section 3.4):
+// binds C_claim = [claim]U_ipa + [claim_blinder]H_blind without revealing `claim`.
+UnitIpaProof unit_ipa_prove_blind_claim_cpu(UnitTranscript& fs,
+                                            const std::string& sk,
+                                            const std::string& prefix,
+                                            const std::uint8_t* target_bytes,
+                                            std::size_t target_len,
+                                            const std::vector<UnitFr>& matrix,
+                                            const std::vector<UnitFr>& row_blinders,
+                                            std::size_t rows,
+                                            std::size_t cols,
+                                            const std::vector<UnitFr>& p_col,
+                                            const std::vector<UnitFr>& p_row,
+                                            const UnitG1Affine& C_claim,
+                                            const UnitFr& claim_blinder,
+                                            const std::vector<UnitG1Affine>& G_col,
+                                            const UnitG1Affine& U_ipa,
+                                            const UnitG1Affine& H_blind);
+
+// Single-row Hidden-Claim Blinded ZK IPA prover with arbitrary power-of-two
+// column weight vector `b_vec` (used for Libra mask polynomial openings).
+UnitIpaProof unit_ipa_prove_blind_claim_vec_cpu(UnitTranscript& fs,
+                                                const std::string& sk,
+                                                const std::string& prefix,
+                                                const std::uint8_t* target_bytes,
+                                                std::size_t target_len,
+                                                const std::vector<UnitFr>& a_vec,
+                                                const UnitFr& a_blinder,
+                                                const std::vector<UnitFr>& b_vec,
+                                                const UnitG1Affine& C_claim,
+                                                const UnitFr& claim_blinder,
+                                                const std::vector<UnitG1Affine>& G_col,
+                                                const UnitG1Affine& U_ipa,
+                                                const UnitG1Affine& H_blind);
+
+// Pure-CPU Hidden-Claim Blinded ZK IPA verifiers (VLUNIT v1.3 Section 3.4).
+void unit_ipa_verify_blind_claim(UnitTranscript& fs,
+                                 const std::string& prefix,
+                                 const std::uint8_t* target_bytes,
+                                 std::size_t target_len,
+                                 const std::vector<UnitG1Affine>& C_rows,
+                                 const std::vector<UnitFr>& p_col,
+                                 const std::vector<UnitFr>& p_row,
+                                 const UnitG1Affine& C_claim,
+                                 const UnitIpaProof& proof,
+                                 const std::vector<UnitG1Affine>& G_col,
+                                 const UnitG1Affine& U_ipa,
+                                 const UnitG1Affine& H_blind);
+
+void unit_ipa_verify_blind_claim_vec(UnitTranscript& fs,
+                                     const std::string& prefix,
+                                     const std::uint8_t* target_bytes,
+                                     std::size_t target_len,
+                                     const UnitG1Affine& C_a,
+                                     const std::vector<UnitFr>& b_vec,
+                                     const UnitG1Affine& C_claim,
+                                     const UnitIpaProof& proof,
+                                     const std::vector<UnitG1Affine>& G_col,
+                                     const UnitG1Affine& U_ipa,
+                                     const UnitG1Affine& H_blind);
+
 // Pure-CPU Bulletproofs/Hyrax IPA verifier (zero GPU kernels, public inputs only).
-// Throws UnitProofError on any invalid point, degenerate challenge, or equation failure.
-//
-// TRUST CONTRACT (Generators & Transcript Precondition):
-// 1. The caller MUST supply `fs` in the protocol state AFTER the public statement
-//    (`statement.sha256`), `REC_COMMIT_TENSOR`, and/or inline lookup inverse
-//    commitments (`lu.inv.*`, `lum.inv.*`) have already absorbed the target
-//    commitment rows `C_rows` per VLUNIT v1.0 Section 7.3.
-// 2. For `unit_ipa_verify`, the caller MUST supply verifier-derived suite-1
-//    generators `G_col[0..2^d-1] = derive_safe_generators(1, "hyrax-col", 2^d)`
-//    and `U_ipa = derive_safe_generator(1, "hyrax-ipa-u", 0)`. Never pass
-//    prover-supplied generators; use `unit_ipa_verify_suite()` when no pre-derived
-//    verifier generator cache is held (same transcript precondition #1 applies).
+// Supports both unblinded (proof.blinded == false) and blinded ZK (proof.blinded == true;
+// requires non-null verifier-derived suite-1 `H_blind_opt`).
 void unit_ipa_verify(UnitTranscript& fs,
                      const std::string& prefix,
                      const std::uint8_t* target_bytes,
@@ -94,7 +178,8 @@ void unit_ipa_verify(UnitTranscript& fs,
                      const std::vector<UnitFr>& p_row,
                      const UnitIpaProof& proof,
                      const std::vector<UnitG1Affine>& G_col,
-                     const UnitG1Affine& U_ipa);
+                     const UnitG1Affine& U_ipa,
+                     const UnitG1Affine* H_blind_opt = nullptr);
 
 // Self-deriving pure-CPU IPA verifier wrapper that validates generator_suite_id
 // and derives G_col[0..2^d-1] and U_ipa internally before verifying (same
@@ -117,14 +202,23 @@ void unit_ipa_verify_suite(std::uint16_t generator_suite_id,
 // fixed (statement_sha256 || proof_sha256 || final_transcript_digest).
 struct UnitDeferredIpaCheck {
     bool is_inline = false;
+    bool blinded = false;
+    bool has_commit_claim = false;
+    bool has_custom_b_final = false;
     std::uint32_t commit_id = 0;  // tensor_id if !is_inline; inline_idx if is_inline
     std::vector<UnitFr> p_col;
     std::vector<UnitFr> p_row;
+    UnitFr custom_b_final{};
+    UnitG1Affine commit_claim_pt{};
     UnitFr w{};
     std::vector<UnitFr> xs;
     std::vector<UnitFr> xinvs;
     UnitFr claim{};
     UnitFr a_final{};
+    UnitFr c_zk{};
+    UnitG1Affine A_zk{};
+    UnitFr z_a{};
+    UnitFr z_r{};
     std::vector<UnitG1Affine> L;
     std::vector<UnitG1Affine> R;
 };
@@ -147,6 +241,33 @@ class UnitIpaBatchVerifier {
                  const std::vector<UnitFr>& p_row,
                  const UnitIpaProof& proof);
 
+    // Enqueue a VLUNIT v1.3 Hidden-Claim Blinded ZK IPA opening (MLE point).
+    void enqueue_blind_claim(UnitTranscript& fs,
+                             const std::string& prefix,
+                             const std::uint8_t* target_bytes,
+                             std::size_t target_len,
+                             bool is_inline,
+                             std::uint32_t commit_id,
+                             const std::vector<UnitG1Affine>& C_rows,
+                             const std::vector<UnitFr>& p_col,
+                             const std::vector<UnitFr>& p_row,
+                             const UnitG1Affine& C_claim,
+                             const UnitIpaProof& proof,
+                             bool prevalidated = false);
+
+    // Enqueue a VLUNIT v1.3 single-row Hidden-Claim Blinded ZK IPA opening with
+    // custom column weight vector `b_vec` (used for Libra mask openings).
+    void enqueue_blind_claim_vec(UnitTranscript& fs,
+                                 const std::string& prefix,
+                                 const std::uint8_t* target_bytes,
+                                 std::size_t target_len,
+                                 std::uint32_t inline_commit_id,
+                                 const UnitG1Affine& C_a,
+                                 const std::vector<UnitFr>& b_vec,
+                                 const UnitG1Affine& C_claim,
+                                 const UnitIpaProof& proof,
+                                 bool prevalidated = false);
+
     std::size_t size() const noexcept { return checks_.size(); }
     void clear() noexcept { checks_.clear(); }
 
@@ -163,7 +284,8 @@ class UnitIpaBatchVerifier {
         const std::vector<std::vector<UnitG1Affine>>& registered_rows,
         const std::vector<std::vector<UnitG1Affine>>& inline_rows,
         const std::vector<UnitG1Affine>& G_col,
-        const UnitG1Affine& U_ipa) const;
+        const UnitG1Affine& U_ipa,
+        const UnitG1Affine* H_blind_opt = nullptr) const;
 
    private:
     friend class UnitRecordVerifierSession;
@@ -191,10 +313,11 @@ class UnitIpaBatchVerifier {
         const std::vector<std::vector<UnitG1Affine>>& registered_rows,
         const std::vector<std::vector<UnitG1Affine>>& inline_rows,
         const std::vector<UnitG1Affine>& G_col,
-        const UnitG1Affine& U_ipa) const;
+        const UnitG1Affine& U_ipa,
+        const UnitG1Affine* H_blind_opt = nullptr) const;
 
     // Stage-scoped prevalidated batch verification for streaming multi-layer
-    // VLUNIT v1.1 verification: derives independent 255-bit randomizers from
+    // VLUNIT v1.1 / v1.2 verification: derives independent 255-bit randomizers from
     // (statement_sha256 || stage_idx || stage_transcript_digest), where
     // stage_transcript_digest commits to every IPA proof queued in this stage.
     void verify_all_stage_prevalidated(
@@ -204,7 +327,8 @@ class UnitIpaBatchVerifier {
         const std::vector<std::vector<UnitG1Affine>>& registered_rows,
         const std::vector<std::vector<UnitG1Affine>>& inline_rows,
         const std::vector<UnitG1Affine>& G_col,
-        const UnitG1Affine& U_ipa) const;
+        const UnitG1Affine& U_ipa,
+        const UnitG1Affine* H_blind_opt = nullptr) const;
 
     void verify_all_with_seed(
         const std::array<std::uint8_t, 32>& batch_seed,
@@ -212,6 +336,7 @@ class UnitIpaBatchVerifier {
         const std::vector<std::vector<UnitG1Affine>>& inline_rows,
         const std::vector<UnitG1Affine>& G_col,
         const UnitG1Affine& U_ipa,
+        const UnitG1Affine* H_blind_opt,
         bool trust_prevalidated_commits) const;
 
     void enqueue_impl(UnitTranscript& fs,
@@ -234,6 +359,7 @@ class UnitIpaBatchVerifier {
         const std::vector<std::vector<UnitG1Affine>>& inline_rows,
         const std::vector<UnitG1Affine>& G_col,
         const UnitG1Affine& U_ipa,
+        const UnitG1Affine* H_blind_opt,
         bool trust_prevalidated_commits) const;
 
     std::vector<UnitDeferredIpaCheck> checks_;

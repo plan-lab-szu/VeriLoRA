@@ -78,6 +78,9 @@ UnitFr fr_neg(const UnitFr& a) noexcept;
 UnitFr fr_mul(const UnitFr& a, const UnitFr& b) noexcept;
 UnitFr fr_sqr(const UnitFr& a) noexcept;
 UnitFr fr_inv(const UnitFr& a);
+// MLE of 1/(first+i) in low-bit-first order. Rejects any zero denominator,
+// including those at vertices with zero interpolation weight.
+UnitFr fr_reciprocal_range_mle(const UnitFr& first, const std::vector<UnitFr>& point);
 std::string fr_to_hex(const UnitFr& a);
 
 // Fp operations (all inputs/outputs canonical standard integers in [0, p)).
@@ -106,6 +109,7 @@ UnitG1Affine g1_generator() noexcept;
 bool g1_is_on_curve(const UnitG1Affine& point) noexcept;
 bool g1_is_in_subgroup(const UnitG1Affine& point) noexcept;
 void g1_validate_or_throw(const UnitG1Affine& point);
+void g1_validate_batch_or_throw(const std::vector<UnitG1Affine>& points);
 
 UnitG1Affine g1_from_bytes_aff96(const std::uint8_t bytes[96]);
 void g1_to_bytes_aff96(const UnitG1Affine& point, std::uint8_t out[96]) noexcept;
@@ -162,7 +166,19 @@ void g1_combine_ipa_lr_checked(const UnitMontJacobian* win_l,
                                const UnitFr& c_l,
                                const UnitFr& c_r,
                                UnitG1Affine& L_out,
-                               UnitG1Affine& R_out);
+                               UnitG1Affine& R_out,
+                               const UnitIpaUPrimeTable* blind_tbl = nullptr,
+                               const UnitFr* b_l = nullptr,
+                               const UnitFr* b_r = nullptr);
+
+// Each half of sums contains partial MSMs on shifted bases. With binary_windows,
+// entry i has weight 2^i. Otherwise all entries have weight 1.
+// Combine with U_ipa and H_blind and validate both outputs before absorption.
+void g1_finish_ipa_lr_checked(const UnitMontJacobian* sums, std::size_t per_side,
+                              const UnitG1Affine& u, const UnitFr& u_l, const UnitFr& u_r,
+                              const UnitG1Affine* h, const UnitFr& h_l, const UnitFr& h_r,
+                              UnitG1Affine& l_out, UnitG1Affine& r_out,
+                              bool binary_windows = false);
 
 void g1_to_mont_jacobian(const UnitG1Affine& point,
                          std::uint32_t x[12],
@@ -175,6 +191,13 @@ UnitG1Affine g1_add(const UnitG1Affine& a, const UnitG1Affine& b) noexcept;
 UnitG1Affine g1_mul(const UnitG1Affine& a, const UnitFr& scalar) noexcept;
 UnitG1Affine g1_msm(const std::vector<UnitG1Affine>& points,
                     const std::vector<UnitFr>& scalars);
+
+// Parallel batch update: `pts[i] = pts[i] + [scalars[i]] base` for all i.
+// Validates `base` and canonicality of `scalars[i]`; uses a precomputed 4-bit
+// affine table for `base` and Montgomery batch Z-inversion across each chunk.
+void g1_add_scaled_base_batch(std::vector<UnitG1Affine>& pts,
+                              const UnitG1Affine& base,
+                              const std::vector<UnitFr>& scalars);
 
 // Safe generator derivation (VLUNIT v1.0 Section 3: sha256-tai-cofactor-v1).
 UnitG1Affine derive_safe_generator(std::uint16_t suite_id,

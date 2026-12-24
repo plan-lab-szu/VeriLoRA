@@ -635,6 +635,39 @@ __global__ void rp_materialize_row_select_kernel(const Fr_t* src,
     }
 }
 
+__global__ void rp_materialize_col_select_kernel(const Fr_t* src,
+                                                 Fr_t* dst,
+                                                 uint block_idx,
+                                                 uint block_cols,
+                                                 uint src_log_r,
+                                                 uint src_log_c,
+                                                 uint src_phys_c,
+                                                 uint dst_log_r,
+                                                 uint dst_log_c,
+                                                 uint dst_phys_r,
+                                                 uint dst_phys_c,
+                                                 bool transpose) {
+    const std::size_t gid =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total =
+        static_cast<std::size_t>(dst_phys_r) * dst_phys_c;
+    if (gid >= total) return;
+    const uint r = static_cast<uint>(gid / dst_phys_c);
+    const uint c = static_cast<uint>(gid % dst_phys_c);
+    if (r >= dst_log_r || c >= dst_log_c) {
+        dst[gid] = rp_fr_zero();
+        return;
+    }
+    const uint sr = transpose ? c : r;
+    const uint sc_local = transpose ? r : c;
+    const uint sc = block_idx * block_cols + sc_local;
+    if (sr < src_log_r && sc < src_log_c) {
+        dst[gid] = src[static_cast<std::size_t>(sr) * src_phys_c + sc];
+    } else {
+        dst[gid] = rp_fr_zero();
+    }
+}
+
 __global__ void rp_materialize_const_pad_flat_kernel(const Fr_t* src,
                                                      Fr_t* dst,
                                                      uint src_log_r,
@@ -711,6 +744,9 @@ __global__ void rp_materialize_public_kernel(Fr_t* dst,
         dst[gid] = pos_sign ? s : rp_fr_neg(s);
     } else if (sentinel_tid == kPubRmsTarget) {
         dst[gid] = rms_target;
+    } else if (sentinel_tid == kPubColIndexV) {
+        const uint idx = (req_c == 1U) ? r : c;
+        dst[gid] = (idx < vocab_size) ? Fr_t{idx, 0, 0, 0, 0, 0, 0, 0} : rp_fr_zero();
     } else {
         dst[gid] = rp_fr_zero();
     }
@@ -775,20 +811,32 @@ __global__ void rp_combine_linear_kernel(Fr_t* out,
     out[i] = rp_fr_add(a[i], rp_fr_mul(r_c, b[i]));
 }
 
-__global__ void rp_inv_plus_beta_kernel(const Fr_t* in,
-                                        Fr_t beta,
-                                        Fr_t* out,
-                                        uint n,
-                                        int* zero_flag) {
+// Each thread holds strided prefix products of denominators. The raw
+// Montgomery product a*b/R works in both passes: p[j]=p[j-1]*d[j]/R
+// implies (1/p[j])*p[j-1]/R = 1/d[j]. The only inversion is in standard Fr.
+template <unsigned Batch>
+__global__ void rp_batch_inv_plus_beta_kernel(const Fr_t* in, Fr_t beta, Fr_t* out,
+                                               uint stride, int* zero_flag) {
     const uint i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const Fr_t d = rp_fr_add(in[i], beta);
-    if (rp_fr_is_zero(d)) {
+    if (i >= stride) return;
+    Fr_t prefix[Batch];
+    #pragma unroll
+    for (uint j = 0; j < Batch; ++j) {
+        const Fr_t d = rp_fr_add(in[i + j*stride], beta);
+        prefix[j] = j ? blstrs__scalar__Scalar_mul(prefix[j-1], d) : d;
+    }
+    if (rp_fr_is_zero(prefix[Batch-1])) {
         atomicExch(zero_flag, 1);
-        out[i] = rp_fr_zero();
         return;
     }
-    out[i] = rp_fr_inv(d);
+    Fr_t inv = rp_fr_inv(prefix[Batch-1]);
+    #pragma unroll
+    for (int j = Batch-1; j > 0; --j) {
+        const uint t = i + j*stride;
+        out[t] = blstrs__scalar__Scalar_mul(inv, prefix[j-1]);
+        inv = blstrs__scalar__Scalar_mul(inv, rp_fr_add(in[t], beta));
+    }
+    out[i] = inv;
 }
 
 std::unique_ptr<FrTensor> compute_inv_plus_beta_gpu(const FrTensor& vec,
@@ -799,8 +847,19 @@ std::unique_ptr<FrTensor> compute_inv_plus_beta_gpu(const FrTensor& vec,
     check_rp_cuda(cudaMalloc(&g_zero.ptr, sizeof(int)), "inv zero_flag malloc");
     int* d_zero = static_cast<int*>(g_zero.ptr);
     check_rp_cuda(cudaMemset(d_zero, 0, sizeof(int)), "inv zero_flag memset");
-    rp_inv_plus_beta_kernel<<<rp_grid(vec.size), 256>>>(
-        vec.gpu_data, unit_fr_to_fr(beta), out->gpu_data, vec.size, d_zero);
+    const Fr_t b = unit_fr_to_fr(beta);
+    if (vec.size >= 262144U && vec.size % 32U == 0U) {
+        const uint stride = vec.size / 32U;
+        rp_batch_inv_plus_beta_kernel<32><<<rp_grid(stride, 128), 128>>>(
+            vec.gpu_data, b, out->gpu_data, stride, d_zero);
+    } else if (vec.size >= 16384U && vec.size % 8U == 0U) {
+        const uint stride = vec.size / 8U;
+        rp_batch_inv_plus_beta_kernel<8><<<rp_grid(stride, 128), 128>>>(
+            vec.gpu_data, b, out->gpu_data, stride, d_zero);
+    } else {
+        rp_batch_inv_plus_beta_kernel<1><<<rp_grid(vec.size), 256>>>(
+            vec.gpu_data, b, out->gpu_data, vec.size, d_zero);
+    }
     check_rp_cuda(cudaGetLastError(), "inv_plus_beta launch");
     check_rp_cuda(cudaDeviceSynchronize(), "inv_plus_beta sync");
     int zero_hit = 0;
@@ -909,6 +968,13 @@ std::unique_ptr<FrTensor> materialize_view_2d_gpu(const UnitProverBackend& backe
             if (req_rows != T || req_cols != 2U) {
                 throw UnitProofError("ERR_VIEW_MISMATCH",
                                      "PUB_ONES_T_COL0 requires (T,2)");
+            }
+        } else if (ectx.is_v13 && sid == kPubColIndexV) {
+            const std::uint32_t Vp = unit_next_pow2_u32(V);
+            if (!(((req_rows == V || req_rows == Vp) && req_cols == 1U) ||
+                  (req_rows == 1U && (req_cols == V || req_cols == Vp)))) {
+                throw UnitProofError("ERR_VIEW_MISMATCH",
+                                     "PUB_COL_INDEX_V requires (V,1) or (1,V)");
             }
         } else {
             throw UnitProofError("ERR_UNKNOWN_TENSOR_ID",
@@ -1043,6 +1109,27 @@ std::unique_ptr<FrTensor> materialize_view_2d_gpu(const UnitProverBackend& backe
         check_rp_cuda(cudaDeviceSynchronize(), "rp_materialize_row_select sync");
         return out;
     }
+    if (view.view_mode == kViewColSelect) {
+        const std::uint32_t block_idx = view.param0;
+        const std::uint32_t block_cols = view.param1;
+        if (!ectx.is_v13 || layout != UnitLayoutKind::Padded2D ||
+            block_cols < 2U || !unit_is_pow2(block_cols) ||
+            m.phys_cols % block_cols != 0U ||
+            static_cast<std::uint64_t>(block_idx) * block_cols >= m.logical_cols ||
+            static_cast<std::uint64_t>(block_idx + 1U) * block_cols > m.phys_cols ||
+            eff_rows > m.logical_rows || eff_cols > block_cols) {
+            throw UnitProofError("ERR_VIEW_MISMATCH",
+                                 "VIEW_COL_SELECT block or target shape mismatch");
+        }
+        std::unique_ptr<FrTensor> out(new FrTensor(static_cast<uint>(total)));
+        rp_materialize_col_select_kernel<<<rp_grid(total), 256>>>(
+            src.gpu_data, out->gpu_data, block_idx, block_cols,
+            m.logical_rows, m.logical_cols, m.phys_cols,
+            req_rows, req_cols, Mp, Np, view.is_transposed());
+        check_rp_cuda(cudaGetLastError(), "rp_materialize_col_select launch");
+        check_rp_cuda(cudaDeviceSynchronize(), "rp_materialize_col_select sync");
+        return out;
+    }
     if (view.view_mode == kViewConstPad) {
         if (layout != UnitLayoutKind::Padded2D ||
             view.param0 == 0U || view.param0 > kUnitMaxTotalBits) {
@@ -1148,7 +1235,284 @@ void absorb_rec_hdr(UnitProverBackend& backend,
     backend.absorb("rec.hdr", rw.buf.data(), rw.buf.size());
 }
 
+// ---- VLUNIT v1.3 Zero-Knowledge Prover Helpers ----
+
+UnitG1Affine g1_linear_comb_cpu(const std::vector<UnitG1Affine>& pts,
+                                const std::vector<UnitFr>& scalars) {
+    std::vector<UnitG1Affine> nz_pts;
+    std::vector<UnitFr> nz_sc;
+    nz_pts.reserve(pts.size());
+    nz_sc.reserve(scalars.size());
+    for (std::size_t i = 0; i < pts.size(); ++i) {
+        if (!fr_is_zero(scalars[i]) && !pts[i].infinity) {
+            nz_pts.push_back(pts[i]);
+            nz_sc.push_back(scalars[i]);
+        }
+    }
+    if (nz_pts.empty()) return g1_infinity();
+    return g1_msm(nz_pts, nz_sc);
+}
+
+void append_pok2_bytes(UnitByteWriter& w, const UnitBatchPoK2BaseProof& p) {
+    const auto b = p.serialize();
+    w.write_bytes(b.data(), b.size());
+}
+
+void append_schnorr_h_bytes(UnitByteWriter& w, const UnitSchnorrHProof& p) {
+    const auto b = p.serialize();
+    w.write_bytes(b.data(), b.size());
+}
+
+void append_pedersen_mul_bytes(UnitByteWriter& w, const UnitPedersenMulProof& p) {
+    const auto b = p.serialize();
+    w.write_bytes(b.data(), b.size());
+}
+
+UnitScalarOpening commit_zk_scalar(UnitProverBackend& backend,
+                                   const std::string& tag,
+                                   const UnitFr& value) {
+    UnitScopedTimer timer(backend.timing(), kCatCommit);
+    const UnitProverContext& c = backend.ctx();
+    UnitScalarOpening out{};
+    out.value = value;
+    out.blinder = unit_zk_nonce_fr(backend.blinding_key(), tag, backend.transcript_mut(), 0U);
+    out.commit = unit_scalar_commit(value, out.blinder, c.U_ipa, c.H_blind);
+    return out;
+}
+
+UnitFr eval_view_mle_gpu(const UnitProverBackend& backend,
+                         std::uint32_t tid,
+                         const UnitResolvedViewOpening& res) {
+    if (fr_is_zero(res.scale)) {
+        return res.addend;
+    }
+    const UnitTensorMeta& m = backend.meta(tid);
+    const FrTensor& w = backend.witness(tid);
+    const UnitFr raw = unit_eval_tensor_mle_gpu(w, m.phys_rows, m.phys_cols, res.p_col, res.p_row);
+    return fr_add(fr_mul(res.scale, raw), res.addend);
+}
+
+void prove_blind_claim_view_gpu(UnitProverBackend& backend,
+                                const std::string& prefix,
+                                const std::array<std::uint8_t, 48>& view48,
+                                std::uint32_t tid,
+                                const UnitResolvedViewOpening& res,
+                                const UnitScalarOpening& open_view,
+                                UnitByteWriter& payload_w) {
+    UnitScopedTimer timer(backend.timing(), kCatOpening);
+    const UnitProverContext& c = backend.ctx();
+    if (fr_is_zero(res.scale)) {
+        const UnitG1Affine D = g1_linear_comb_cpu(
+            {open_view.commit, c.U_ipa}, {fr_one(), fr_neg(res.addend)});
+        const UnitSchnorrHProof sch = unit_zk_prove_schnorr_h(
+            backend.transcript_mut(), backend.blinding_key(), prefix + ".deg0",
+            D, open_view.blinder, c.H_blind);
+        append_schnorr_h_bytes(payload_w, sch);
+        return;
+    }
+    UnitG1Affine C_raw = open_view.commit;
+    UnitFr gamma_raw = open_view.blinder;
+    if (res.scale != fr_one() || !fr_is_zero(res.addend)) {
+        const UnitFr inv_s = fr_inv(res.scale);
+        C_raw = g1_linear_comb_cpu(
+            {open_view.commit, c.U_ipa}, {inv_s, fr_neg(fr_mul(inv_s, res.addend))});
+        gamma_raw = fr_mul(inv_s, open_view.blinder);
+    }
+    const UnitIpaProof open = backend.prove_ipa_blind_claim_registered_bytes(
+        prefix, view48.data(), view48.size(), tid, res.p_col, res.p_row, C_raw, gamma_raw);
+    append_ipa_bytes(payload_w, open);
+}
+
+UnitZkMaskPoly sample_and_commit_mask_gpu(UnitProverBackend& backend,
+                                          const std::string& tag,
+                                          UnitMaskKind kind,
+                                          std::uint32_t num_vars,
+                                          std::uint32_t degree,
+                                          const std::vector<UnitFr>& eq_u) {
+    UnitScopedTimer timer(backend.timing(), kCatCommit);
+    const std::string& sk = backend.blinding_key();
+    const UnitTranscript& fs = backend.transcript_mut();
+    const UnitProverContext& c = backend.ctx();
+    const std::size_t M = UnitZkMaskPoly::coeff_count(num_vars, degree);
+    if (kind == UnitMaskKind::EqWeighted && eq_u.size() != num_vars) {
+        throw UnitProofError("ERR_BOUNDS", "EqWeighted UnitZkMaskPoly eq_u length mismatch");
+    }
+    const std::size_t M_pad = UnitZkMaskPoly::padded_size(num_vars, degree);
+    if (c.G_col.size < M_pad) {
+        throw UnitProofError("ERR_BOUNDS", "G_col shorter than UnitZkMaskPoly padded_size");
+    }
+    std::vector<UnitFr> coeffs(M);
+    for (std::size_t j = 0; j < M; ++j) {
+        coeffs[j] = unit_zk_nonce_fr(sk, "zk-mask-c|" + tag, fs, static_cast<std::uint32_t>(j));
+    }
+    const UnitFr blinder =
+        unit_zk_nonce_fr(sk, "zk-mask-b|" + tag, fs, static_cast<std::uint32_t>(M));
+
+    UnitZkMaskPoly poly{};
+    poly.kind = kind;
+    poly.num_vars = num_vars;
+    poly.degree = degree;
+    poly.coeffs = std::move(coeffs);
+    poly.eq_u = (kind == UnitMaskKind::EqWeighted) ? eq_u : std::vector<UnitFr>{};
+    poly.blinder = blinder;
+    poly.fixed_sum = poly.coeffs[0];
+    poly.bound_rounds = 0U;
+    poly.commit = unit_commit_vec_blinded_gpu(c.G_col, c.H_blind, poly.coeffs, blinder);
+    return poly;
+}
+
+void prove_mask_combined_opening_cpu(UnitProverBackend& backend,
+                                     const std::string& prefix,
+                                     const UnitZkMaskPoly& mask,
+                                     const UnitScalarOpening& open_h,
+                                     const UnitScalarOpening& open_gr,
+                                     const std::vector<UnitFr>& r,
+                                     UnitByteWriter& payload_w) {
+    UnitScopedTimer timer(backend.timing(), kCatOpening);
+    UnitTranscript& fs = backend.transcript_mut();
+    const UnitProverContext& c = backend.ctx();
+    const std::vector<UnitFr> etas = fs.challenge(prefix + ".eta", 2U);
+    const UnitFr& eta1 = etas[0];
+    const UnitFr& eta2 = etas[1];
+    const std::vector<UnitFr> wh =
+        UnitZkMaskPoly::weights_h(mask.kind, mask.num_vars, mask.degree, mask.eq_u);
+    const std::vector<UnitFr> wr =
+        UnitZkMaskPoly::weights_r(mask.num_vars, mask.degree, r);
+    const std::vector<UnitFr> wcomb = UnitZkMaskPoly::combine_weights(eta1, wh, eta2, wr);
+    const UnitG1Affine C_comb =
+        g1_linear_comb_cpu({open_h.commit, open_gr.commit}, {eta1, eta2});
+    const UnitFr gamma_comb =
+        fr_add(fr_mul(eta1, open_h.blinder), fr_mul(eta2, open_gr.blinder));
+    const std::vector<UnitFr> padded = mask.padded_coeffs();
+    static const char kMaskTag[] = "zk.mask.poly";
+    const UnitIpaProof open_m = unit_ipa_prove_blind_claim_vec_gpu(
+        fs, backend.blinding_key(), prefix + ".open",
+        reinterpret_cast<const std::uint8_t*>(kMaskTag), sizeof(kMaskTag) - 1U,
+        padded, mask.blinder, wcomb, C_comb, gamma_comb,
+        c.G_col, c.U_ipa, c.H_blind);
+    append_ipa_bytes(payload_w, open_m);
+}
+
 // ---- Core Body Provers (shared by top-level and nested REC_RESCALE) ----
+
+void prove_affine_body_v13_gpu(UnitProverBackend& backend,
+                               const std::string& prefix,
+                               std::uint32_t M,
+                               std::uint32_t N,
+                               const UnitFr& const_term,
+                               const std::vector<UnitAffineTermSpec>& terms,
+                               UnitByteWriter& payload_w) {
+    if (M == 0U || N == 0U || terms.empty()) {
+        throw UnitProofError("ERR_BOUNDS", "invalid affine body parameters");
+    }
+    const std::uint32_t Mp = (M == 1U) ? 1U : unit_next_pow2_u32(M);
+    const std::uint32_t Np = std::max<std::uint32_t>(2U, unit_next_pow2_u32(N));
+    const std::uint32_t d_c = unit_log2_pow2(Np);
+    const std::uint32_t d_r = unit_log2_pow2(Mp);
+    const std::uint16_t tc = static_cast<std::uint16_t>(terms.size());
+
+    payload_w.write_u32(M);
+    payload_w.write_u32(N);
+    payload_w.write_u16(tc);
+    payload_w.write_u16(0U);
+    payload_w.write_fr(const_term);
+    for (const auto& t : terms) {
+        payload_w.write_fr(t.coeff);
+        t.view.serialize(payload_w);
+    }
+
+    UnitByteWriter meta_w;
+    meta_w.write_u32(M);
+    meta_w.write_u32(N);
+    meta_w.write_u16(tc);
+    meta_w.write_fr(const_term);
+    backend.absorb(prefix + "aff.meta", meta_w.buf.data(), meta_w.buf.size());
+
+    std::vector<std::array<std::uint8_t, 48>> v48s(tc);
+    std::size_t priv_count = 0U;
+    for (std::uint16_t i = 0; i < tc; ++i) {
+        v48s[i] = terms[i].view.encode48();
+        UnitByteWriter tw;
+        tw.write_fr(terms[i].coeff);
+        tw.write_bytes(v48s[i].data(), v48s[i].size());
+        backend.absorb(prefix + "aff.term." + std::to_string(i), tw.buf.data(), tw.buf.size());
+        if (!terms[i].view.is_public_sentinel()) ++priv_count;
+    }
+
+    const std::vector<UnitFr> u = backend.challenge(prefix + "aff.u", d_c + d_r);
+    const std::vector<UnitFr> u_c(u.begin(), u.begin() + static_cast<std::ptrdiff_t>(d_c));
+    const std::vector<UnitFr> u_r(u.begin() + static_cast<std::ptrdiff_t>(d_c), u.end());
+
+    const UnitPublicTables& tables = UnitPublicTables::get();
+    const UnitEvalContext& ectx = backend.eval_ctx();
+    const UnitProverContext& c = backend.ctx();
+
+    const UnitFr chi_D = fr_mul(unit_eval_prefix_indicator(M, u_r),
+                                unit_eval_prefix_indicator(N, u_c));
+    UnitFr pub_acc = fr_mul(const_term, chi_D);
+    UnitFr total_acc = pub_acc;
+
+    std::vector<UnitResolvedViewOpening> priv_res;
+    std::vector<UnitScalarOpening> priv_openings;
+    std::vector<std::uint16_t> priv_term_idx;
+    priv_res.reserve(priv_count);
+    priv_openings.reserve(priv_count);
+    priv_term_idx.reserve(priv_count);
+
+    for (std::uint16_t i = 0; i < tc; ++i) {
+        if (terms[i].view.is_public_sentinel()) {
+            const UnitFr v_pub = unit_eval_public_sentinel_ctx(
+                tables, ectx, terms[i].view.tensor_id, M, N, u_c, u_r);
+            pub_acc = fr_add(pub_acc, fr_mul(terms[i].coeff, v_pub));
+            total_acc = fr_add(total_acc, fr_mul(terms[i].coeff, v_pub));
+        } else {
+            const UnitTensorMeta& m = backend.meta(terms[i].view.tensor_id);
+            const UnitResolvedViewOpening res =
+                unit_resolve_view_opening_ctx(terms[i].view, m, M, N, u_c, u_r, ectx);
+            const UnitFr v_i = eval_view_mle_gpu(backend, terms[i].view.tensor_id, res);
+            total_acc = fr_add(total_acc, fr_mul(terms[i].coeff, v_i));
+            priv_res.push_back(res);
+            priv_openings.push_back(
+                commit_zk_scalar(backend, prefix + "aff.t." + std::to_string(i), v_i));
+            priv_term_idx.push_back(i);
+        }
+    }
+    if (!fr_is_zero(total_acc)) {
+        throw UnitProofError("ERR_AFFINE_MISMATCH",
+                             "prover self-check failed in prove_affine_body_v13_gpu");
+    }
+    if (priv_count == 0U) return;
+
+    for (const auto& op : priv_openings) payload_w.write_g1(op.commit);
+    const UnitBatchPoK2BaseProof pok = unit_zk_prove_batch_pok2(
+        backend.transcript_mut(), backend.blinding_key(), prefix + "aff.pok",
+        priv_openings, c.U_ipa, c.H_blind);
+    append_pok2_bytes(payload_w, pok);
+
+    std::vector<UnitG1Affine> lin_pts;
+    std::vector<UnitFr> lin_sc;
+    lin_pts.reserve(priv_count + 1U);
+    lin_sc.reserve(priv_count + 1U);
+    UnitFr delta = fr_zero();
+    for (std::size_t pi = 0; pi < priv_count; ++pi) {
+        const std::uint16_t i = priv_term_idx[pi];
+        prove_blind_claim_view_gpu(backend, prefix + "aff.t." + std::to_string(i),
+                                   v48s[i], terms[i].view.tensor_id, priv_res[pi],
+                                   priv_openings[pi], payload_w);
+        lin_pts.push_back(priv_openings[pi].commit);
+        lin_sc.push_back(terms[i].coeff);
+        delta = fr_add(delta, fr_mul(terms[i].coeff, priv_openings[pi].blinder));
+    }
+    if (!fr_is_zero(pub_acc)) {
+        lin_pts.push_back(c.U_ipa);
+        lin_sc.push_back(pub_acc);
+    }
+    const UnitG1Affine D = g1_linear_comb_cpu(lin_pts, lin_sc);
+    const UnitSchnorrHProof sch = unit_zk_prove_schnorr_h(
+        backend.transcript_mut(), backend.blinding_key(), prefix + "aff.lin",
+        D, delta, c.H_blind);
+    append_schnorr_h_bytes(payload_w, sch);
+}
 
 void prove_affine_body_gpu(UnitProverBackend& backend,
                            const std::string& prefix,
@@ -1157,6 +1521,10 @@ void prove_affine_body_gpu(UnitProverBackend& backend,
                            const UnitFr& const_term,
                            const std::vector<UnitAffineTermSpec>& terms,
                            UnitByteWriter& payload_w) {
+    if (backend.is_zk_masked()) {
+        prove_affine_body_v13_gpu(backend, prefix, M, N, const_term, terms, payload_w);
+        return;
+    }
     if (M == 0U || N == 0U || terms.empty()) {
         throw UnitProofError("ERR_BOUNDS", "invalid affine body parameters");
     }
@@ -1242,7 +1610,11 @@ LookupSumcheckOut run_lookup_sumcheck_gpu(UnitProverBackend& backend,
                                           const FrTensor& m_init,
                                           const UnitFr& alpha,
                                           const UnitFr& beta,
-                                          const std::vector<UnitFr>& u) {
+                                          const std::vector<UnitFr>& u,
+                                          UnitZkMaskPoly* mask_opt = nullptr,
+                                          const UnitFr* rho_opt = nullptr,
+                                          const UnitFr* masked_s0_opt = nullptr) {
+    UnitScopedTimer timer(backend.timing(), kCatLookup);
     const uint D = A_init.size;
     const uint N = B_init.size;
     if (!unit_is_pow2(D) || !unit_is_pow2(N) || N < 2U || D < N ||
@@ -1261,8 +1633,13 @@ LookupSumcheckOut run_lookup_sumcheck_gpu(UnitProverBackend& backend,
     const uint d2 = n;
 
     const UnitFr alpha_sq_init = fr_sqr(alpha);
-    const UnitFr init_claim = fr_add(alpha, alpha_sq_init);
-    backend.absorb_fr(round_prefix + "init-claim", init_claim);
+    const UnitFr init_claim =
+        (mask_opt != nullptr && masked_s0_opt != nullptr)
+            ? *masked_s0_opt
+            : fr_add(alpha, alpha_sq_init);
+    if (mask_opt == nullptr) {
+        backend.absorb_fr(round_prefix + "init-claim", init_claim);
+    }
 
     const UnitFr inv_ratio = fr_mul(fr_from_u64(N), fr_inv(fr_from_u64(D)));
     const UnitFr two_inv = fr_inv(fr_from_u64(2ULL));
@@ -1342,6 +1719,12 @@ LookupSumcheckOut run_lookup_sumcheck_gpu(UnitProverBackend& backend,
             out.rounds[i][1] = fr_add(fr_add(fr_mul(e0, q1), fr_mul(e1, q0)), p1_1);
             out.rounds[i][2] = fr_add(fr_mul(e0, q2), fr_mul(e1, q1));
             out.rounds[i][3] = fr_mul(e1, q2);
+            if (mask_opt != nullptr && rho_opt != nullptr) {
+                const std::vector<UnitFr> mr = mask_opt->round_poly(i);
+                for (int k = 0; k < 4; ++k) {
+                    out.rounds[i][k] = fr_add(out.rounds[i][k], fr_mul(*rho_opt, mr[k]));
+                }
+            }
 
             const UnitFr p0 = out.rounds[i][0];
             const UnitFr p1 = fr_add(fr_add(out.rounds[i][0], out.rounds[i][1]),
@@ -1356,6 +1739,7 @@ LookupSumcheckOut run_lookup_sumcheck_gpu(UnitProverBackend& backend,
             backend.absorb_fr_vec(round_prefix + "round." + std::to_string(i), rv);
             const UnitFr ch = backend.challenge_one(round_prefix + "v." + std::to_string(i));
             v1[d1 - 1U - i] = ch;
+            if (mask_opt != nullptr) mask_opt->bind_round(i, ch);
 
             cur_claim = fr_add(out.rounds[i][0],
                                fr_mul(ch, fr_add(out.rounds[i][1],
@@ -1414,6 +1798,12 @@ LookupSumcheckOut run_lookup_sumcheck_gpu(UnitProverBackend& backend,
         out.rounds[i][2] = fr_sub(fr_add(fr_mul(e0, q2), fr_mul(e1, q1)),
                                   fr_mul(inv_ratio, p2_2));
         out.rounds[i][3] = fr_mul(e1, q2);
+        if (mask_opt != nullptr && rho_opt != nullptr) {
+            const std::vector<UnitFr> mr = mask_opt->round_poly(i);
+            for (int k = 0; k < 4; ++k) {
+                out.rounds[i][k] = fr_add(out.rounds[i][k], fr_mul(*rho_opt, mr[k]));
+            }
+        }
 
         const UnitFr p0 = out.rounds[i][0];
         const UnitFr p1 = fr_add(fr_add(out.rounds[i][0], out.rounds[i][1]),
@@ -1428,6 +1818,7 @@ LookupSumcheckOut run_lookup_sumcheck_gpu(UnitProverBackend& backend,
         backend.absorb_fr_vec(round_prefix + "round." + std::to_string(i), rv);
         const UnitFr ch = backend.challenge_one(round_prefix + "v." + std::to_string(i));
         out.v2[d2 - 1U - r] = ch;
+        if (mask_opt != nullptr) mask_opt->bind_round(i, ch);
 
         cur_claim = fr_add(out.rounds[i][0],
                            fr_mul(ch, fr_add(out.rounds[i][1],
@@ -1461,9 +1852,13 @@ LookupSumcheckOut run_lookup_sumcheck_gpu(UnitProverBackend& backend,
     for (int k = 0; k < 5; ++k) out.terminal[k] = fr_to_unit_fr(t_h[k]);
     out.final_claim = cur_claim;
 
-    const std::vector<UnitFr> term_vec(out.terminal.begin(), out.terminal.end());
-    backend.absorb_fr_vec(round_prefix + "terminal", term_vec);
-    backend.absorb_fr(round_prefix + "final-claim", out.final_claim);
+    if (mask_opt != nullptr) {
+        backend.absorb_fr(round_prefix + "sf", out.final_claim);
+    } else {
+        const std::vector<UnitFr> term_vec(out.terminal.begin(), out.terminal.end());
+        backend.absorb_fr_vec(round_prefix + "terminal", term_vec);
+        backend.absorb_fr(round_prefix + "final-claim", out.final_claim);
+    }
 
     out.v_full.reserve(K);
     out.v_full.insert(out.v_full.end(), out.v2.begin(), out.v2.end());
@@ -1471,7 +1866,200 @@ LookupSumcheckOut run_lookup_sumcheck_gpu(UnitProverBackend& backend,
     return out;
 }
 
+void prove_lookup_range_body_v13_gpu(UnitProverBackend& backend,
+                                     std::uint32_t seq_idx,
+                                     std::uint32_t sub_id,
+                                     const std::string& prefix,
+                                     std::uint32_t query_D,
+                                     std::uint32_t table_N,
+                                     std::int32_t table_low,
+                                     const UnitTensorView& query_view,
+                                     const UnitTensorView& mult_view,
+                                     UnitByteWriter& payload_w) {
+    query_view.validate_syntax();
+    mult_view.validate_syntax();
+    if (!unit_is_pow2(query_D) || !unit_is_pow2(table_N) ||
+        table_N < 2U || query_D < table_N || query_D > kUnitMaxPhysElems ||
+        query_view.is_public_sentinel() || mult_view.is_public_sentinel()) {
+        throw UnitProofError("ERR_LOOKUP_RANGE_MISMATCH",
+                             "invalid lookup range domain or operand view");
+    }
+    if (mult_view.view_mode != kViewDirect || mult_view.is_transposed()) {
+        throw UnitProofError("ERR_VIEW_MISMATCH",
+                             "lookup range mult_view must be non-transposed VIEW_DIRECT");
+    }
+    const UnitTensorMeta& m_meta_check = backend.meta(mult_view.tensor_id);
+    const FrTensor& m_vec = backend.witness(mult_view.tensor_id);
+    const std::uint64_t m_phys =
+        static_cast<std::uint64_t>(m_meta_check.phys_rows) * m_meta_check.phys_cols;
+    if (m_meta_check.logical_rows != 1U || m_meta_check.logical_cols != table_N ||
+        m_phys != table_N || m_vec.size != table_N) {
+        throw UnitProofError("ERR_VIEW_MISMATCH",
+                             "lookup range multiplicity witness shape/size != table_N");
+    }
+    const std::uint32_t K = unit_log2_pow2(query_D);
+    const std::uint32_t n = unit_log2_pow2(table_N);
+    const std::uint32_t inv_c = std::min<std::uint32_t>(query_D, kUnitMaxPhysCols);
+    const std::uint32_t inv_r = query_D / inv_c;
+    const std::uint32_t d_inv_c = unit_log2_pow2(inv_c);
+    const UnitProverContext& c = backend.ctx();
+    UnitTranscript& fs = backend.transcript_mut();
+    const std::string& sk = backend.blinding_key();
+
+    const auto vq48 = query_view.encode48();
+    const auto vm48 = mult_view.encode48();
+    UnitByteWriter meta_w;
+    meta_w.write_u32(query_D);
+    meta_w.write_u32(table_N);
+    meta_w.write_i32(table_low);
+    meta_w.write_bytes(vq48.data(), vq48.size());
+    meta_w.write_bytes(vm48.data(), vm48.size());
+    backend.absorb(prefix + "lu.meta", meta_w.buf.data(), meta_w.buf.size());
+
+    const UnitFr beta = backend.challenge_one(prefix + "lu.beta");
+
+    std::unique_ptr<FrTensor> S_flat;
+    FrTensor T_vec(table_N);
+    std::unique_ptr<FrTensor> B_vec;
+    std::unique_ptr<FrTensor> A_vec;
+    {
+        UnitScopedTimer t_lu(backend.timing(), kCatLookup);
+        S_flat = materialize_flat_lookup_query_gpu(backend, query_view, query_D);
+        rp_fill_range_table_kernel<<<rp_grid(table_N), 256>>>(T_vec.gpu_data, table_low, table_N);
+        check_rp_cuda(cudaGetLastError(), "lu_range fill T launch");
+        check_rp_cuda(cudaDeviceSynchronize(), "lu_range fill T sync");
+        B_vec = compute_inv_plus_beta_gpu(T_vec, beta, "REC_LOOKUP_RANGE T");
+        A_vec = compute_inv_plus_beta_gpu(*S_flat, beta, "REC_LOOKUP_RANGE S");
+    }
+
+    std::vector<UnitFr> inv_blinders;
+    std::vector<UnitG1Affine> inv_rows;
+    {
+        UnitScopedTimer t_cm(backend.timing(), kCatCommit);
+        inv_rows = backend.commit_inline_rows(seq_idx, sub_id, *A_vec, inv_r, inv_c, &inv_blinders);
+    }
+    for (std::uint32_t r = 0; r < inv_r; ++r) {
+        backend.absorb_g1_aff96(prefix + "lu.inv." + std::to_string(r), inv_rows[r]);
+    }
+
+    const UnitFr alpha = backend.challenge_one(prefix + "lu.alpha");
+    const std::vector<UnitFr> u = backend.challenge(prefix + "lu.u", K);
+    const UnitFr alpha_sq_init = fr_sqr(alpha);
+    const UnitFr y_pub = fr_add(alpha, alpha_sq_init);
+
+    UnitZkMaskPoly mask = sample_and_commit_mask_gpu(
+        backend, prefix + "lu.mask", UnitMaskKind::Plain, K, 3U, {});
+    const UnitScalarOpening open_h =
+        commit_zk_scalar(backend, prefix + "lu.h", mask.hypercube_sum());
+    backend.absorb_g1_aff96(prefix + "lu.mask.cg", mask.commit);
+    const UnitBatchPoK2BaseProof init_pok = unit_zk_prove_batch_pok2(
+        fs, sk, prefix + "lu.init.pok", {open_h}, c.U_ipa, c.H_blind);
+
+    const UnitFr rho = backend.challenge_one(prefix + "lu.rho");
+    if (fr_is_zero(rho)) {
+        throw UnitProofError("ERR_DEGENERATE_CHALLENGE", "REC_LOOKUP_RANGE rho == 0");
+    }
+    const UnitFr s_0 = fr_add(y_pub, fr_mul(rho, open_h.value));
+    backend.absorb_fr(prefix + "lu.s0", s_0);
+    const UnitG1Affine D_0 = g1_linear_comb_cpu({open_h.commit, c.U_ipa}, {rho, fr_sub(y_pub, s_0)});
+    const UnitFr delta_0 = fr_mul(rho, open_h.blinder);
+    const UnitSchnorrHProof init_lin = unit_zk_prove_schnorr_h(
+        fs, sk, prefix + "lu.init.lin", D_0, delta_0, c.H_blind);
+
+    const LookupSumcheckOut sc = run_lookup_sumcheck_gpu(
+        backend, prefix + "lu.", *A_vec, *S_flat, *B_vec, T_vec, m_vec,
+        alpha, beta, u, &mask, &rho, &s_0);
+
+    const UnitFr g_r = mask.eval_at(sc.v_full);
+    const UnitScalarOpening open_gr = commit_zk_scalar(backend, prefix + "lu.gr", g_r);
+    const UnitScalarOpening open_A = commit_zk_scalar(backend, prefix + "lu.A", sc.terminal[0]);
+    const UnitScalarOpening open_m = commit_zk_scalar(backend, prefix + "lu.m", sc.terminal[4]);
+    const UnitScalarOpening open_q = commit_zk_scalar(backend, prefix + "lu.q", sc.terminal[1]);
+    const UnitScalarOpening open_AS =
+        commit_zk_scalar(backend, prefix + "lu.AS", fr_mul(sc.terminal[0], sc.terminal[1]));
+
+    const UnitBatchPoK2BaseProof term_pok = unit_zk_prove_batch_pok2(
+        fs, sk, prefix + "lu.term.pok", {open_gr, open_m}, c.U_ipa, c.H_blind);
+    const UnitPedersenMulProof mulp = unit_zk_prove_pedersen_mul(
+        fs, sk, prefix + "lu.term.mul", open_A, open_q, open_AS, c.U_ipa, c.H_blind);
+
+    payload_w.write_u32(query_D);
+    payload_w.write_u32(table_N);
+    payload_w.write_i32(table_low);
+    query_view.serialize(payload_w);
+    mult_view.serialize(payload_w);
+    for (std::uint32_t r = 0; r < inv_r; ++r) payload_w.write_g1(inv_rows[r]);
+    payload_w.write_g1(mask.commit);
+    payload_w.write_g1(open_h.commit);
+    append_pok2_bytes(payload_w, init_pok);
+    payload_w.write_fr(s_0);
+    append_schnorr_h_bytes(payload_w, init_lin);
+    for (std::uint32_t i = 0; i < K; ++i) {
+        for (int j = 0; j < 4; ++j) payload_w.write_fr(sc.rounds[i][j]);
+    }
+    payload_w.write_fr(sc.final_claim);
+    payload_w.write_g1(open_gr.commit);
+    payload_w.write_g1(open_A.commit);
+    payload_w.write_g1(open_m.commit);
+    payload_w.write_g1(open_AS.commit);
+    payload_w.write_g1(open_q.commit);
+    append_pok2_bytes(payload_w, term_pok);
+    append_pedersen_mul_bytes(payload_w, mulp);
+
+    prove_mask_combined_opening_cpu(
+        backend, prefix + "lu.mask", mask, open_h, open_gr, sc.v_full, payload_w);
+
+    const UnitEvalContext& ectx = backend.eval_ctx();
+    const UnitResolvedViewOpening res_q =
+        unit_resolve_flat_view_opening_ctx(query_view, backend.meta(query_view.tensor_id),
+                                           sc.v_full, ectx);
+    const std::vector<UnitFr> p_inv_col(
+        sc.v_full.begin(), sc.v_full.begin() + static_cast<std::ptrdiff_t>(d_inv_c));
+    const std::vector<UnitFr> p_inv_row(
+        sc.v_full.begin() + static_cast<std::ptrdiff_t>(d_inv_c), sc.v_full.end());
+    const UnitResolvedViewOpening res_m =
+        unit_resolve_flat_view_opening_ctx(mult_view, backend.meta(mult_view.tensor_id),
+                                           sc.v2, ectx);
+
+    prove_blind_claim_view_gpu(backend, prefix + "lu.open.q", vq48, query_view.tensor_id,
+                               res_q, open_q, payload_w);
+    {
+        UnitScopedTimer t_op(backend.timing(), kCatOpening);
+        static const char kInlineTag[] = "inline.inv";
+        const UnitIpaProof open_inv = backend.prove_ipa_blind_claim_inline(
+            prefix + "lu.open.inv", reinterpret_cast<const std::uint8_t*>(kInlineTag),
+            sizeof(kInlineTag) - 1U, *A_vec, inv_blinders, inv_r, inv_c,
+            p_inv_col, p_inv_row, open_A.commit, open_A.blinder);
+        append_ipa_bytes(payload_w, open_inv);
+    }
+    prove_blind_claim_view_gpu(backend, prefix + "lu.open.m", vm48, mult_view.tensor_id,
+                               res_m, open_m, payload_w);
+
+    const UnitLookupTableEval teval = unit_eval_range_table(table_low, table_N, beta, sc.v2);
+    const UnitFr a1 = fr_mul(alpha, unit_eval_eq(u, sc.v_full));
+    const std::vector<UnitFr> u_low(u.begin(), u.begin() + static_cast<std::ptrdiff_t>(n));
+    const UnitFr a2 = fr_mul(alpha_sq_init, unit_eval_eq(u_low, sc.v2));
+    const UnitFr r_ratio = fr_mul(fr_from_u64(table_N), fr_inv(fr_from_u64(query_D)));
+
+    const UnitFr c_A = fr_add(fr_mul(a1, beta), fr_one());
+    const UnitFr c_m = fr_neg(fr_mul(r_ratio, teval.B_eval));
+    const UnitFr c_U = fr_sub(
+        fr_mul(fr_mul(fr_mul(r_ratio, a2), teval.B_eval), fr_add(teval.T_eval, beta)),
+        sc.final_claim);
+    const UnitG1Affine D_f = g1_linear_comb_cpu(
+        {open_AS.commit, open_A.commit, open_m.commit, open_gr.commit, c.U_ipa},
+        {a1, c_A, c_m, rho, c_U});
+    const UnitFr delta_f = fr_add(
+        fr_add(fr_mul(a1, open_AS.blinder), fr_mul(c_A, open_A.blinder)),
+        fr_add(fr_mul(c_m, open_m.blinder), fr_mul(rho, open_gr.blinder)));
+    const UnitSchnorrHProof term_lin = unit_zk_prove_schnorr_h(
+        fs, sk, prefix + "lu.term.lin", D_f, delta_f, c.H_blind);
+    append_schnorr_h_bytes(payload_w, term_lin);
+}
+
 void prove_lookup_range_body_gpu(UnitProverBackend& backend,
+                                 std::uint32_t seq_idx,
+                                 std::uint32_t sub_id,
                                  const std::string& prefix,
                                  std::uint32_t query_D,
                                  std::uint32_t table_N,
@@ -1479,6 +2067,11 @@ void prove_lookup_range_body_gpu(UnitProverBackend& backend,
                                  const UnitTensorView& query_view,
                                  const UnitTensorView& mult_view,
                                  UnitByteWriter& payload_w) {
+    if (backend.is_zk_masked()) {
+        prove_lookup_range_body_v13_gpu(backend, seq_idx, sub_id, prefix, query_D, table_N,
+                                        table_low, query_view, mult_view, payload_w);
+        return;
+    }
     query_view.validate_syntax();
     mult_view.validate_syntax();
     if (!unit_is_pow2(query_D) || !unit_is_pow2(table_N) ||
@@ -1529,8 +2122,9 @@ void prove_lookup_range_body_gpu(UnitProverBackend& backend,
     std::unique_ptr<FrTensor> A_vec = compute_inv_plus_beta_gpu(*S_flat, beta, "REC_LOOKUP_RANGE S");
 
     // Commit inline inv_rows BEFORE alpha and u.
+    std::vector<UnitFr> inv_blinders;
     const std::vector<UnitG1Affine> inv_rows =
-        unit_commit_rows_gpu(backend.ctx().G_col, *A_vec, inv_r, inv_c);
+        backend.commit_inline_rows(seq_idx, sub_id, *A_vec, inv_r, inv_c, &inv_blinders);
     for (std::uint32_t r = 0; r < inv_r; ++r) {
         backend.absorb_g1_aff96(prefix + "lu.inv." + std::to_string(r), inv_rows[r]);
     }
@@ -1570,9 +2164,9 @@ void prove_lookup_range_body_gpu(UnitProverBackend& backend,
     const UnitIpaProof open_q = backend.prove_ipa_registered(
         prefix + "lu.open.q", query_view, res_q.p_col, res_q.p_row);
     static const char kInlineTag[] = "inline.inv";
-    const UnitIpaProof open_inv = backend.prove_ipa_inline(
+    const UnitIpaProof open_inv = backend.prove_ipa_inline_blinded(
         prefix + "lu.open.inv", reinterpret_cast<const std::uint8_t*>(kInlineTag),
-        sizeof(kInlineTag) - 1U, *A_vec, inv_r, inv_c, p_inv_col, p_inv_row);
+        sizeof(kInlineTag) - 1U, *A_vec, inv_blinders, inv_r, inv_c, p_inv_col, p_inv_row);
     const UnitIpaProof open_m = backend.prove_ipa_registered(
         prefix + "lu.open.m", mult_view, res_m.p_col, res_m.p_row);
 
@@ -1585,6 +2179,8 @@ void prove_lookup_range_body_gpu(UnitProverBackend& backend,
 struct HadamardSumcheckOut {
     std::vector<std::array<UnitFr, 3>> rounds;
     UnitFr final_claim{};
+    UnitFr term_l{};
+    UnitFr term_r{};
     std::vector<UnitFr> v;
 };
 
@@ -1593,7 +2189,10 @@ HadamardSumcheckOut run_hadamard_sumcheck_gpu(UnitProverBackend& backend,
                                               const FrTensor& L_init,
                                               const FrTensor& R_init,
                                               const std::vector<UnitFr>& u,
-                                              const UnitFr& init_claim) {
+                                              const UnitFr& init_claim,
+                                              UnitZkMaskPoly* mask_opt = nullptr,
+                                              const UnitFr* rho_opt = nullptr) {
+    UnitScopedTimer timer(backend.timing(), kCatSumcheck);
     const uint d = static_cast<uint>(u.size());
     if (d == 0U || d > kUnitMaxTotalBits) {
         throw UnitProofError("ERR_BOUNDS", "invalid Hadamard sumcheck dimension");
@@ -1642,6 +2241,12 @@ HadamardSumcheckOut run_hadamard_sumcheck_gpu(UnitProverBackend& backend,
             c1 = fr_add(c1, fr_to_unit_fr(h_part[3U * b + 1U]));
             c2 = fr_add(c2, fr_to_unit_fr(h_part[3U * b + 2U]));
         }
+        if (mask_opt != nullptr && rho_opt != nullptr) {
+            const std::vector<UnitFr> mr = mask_opt->round_poly(i);
+            c0 = fr_add(c0, fr_mul(*rho_opt, mr[0]));
+            c1 = fr_add(c1, fr_mul(*rho_opt, mr[1]));
+            c2 = fr_add(c2, fr_mul(*rho_opt, mr[2]));
+        }
         out.rounds[i] = {c0, c1, c2};
         const UnitFr q0 = c0;
         const UnitFr q1 = fr_add(fr_add(c0, c1), c2);
@@ -1657,6 +2262,7 @@ HadamardSumcheckOut run_hadamard_sumcheck_gpu(UnitProverBackend& backend,
         backend.absorb_fr_vec(prefix + "round." + std::to_string(i), rv);
         const UnitFr ch = backend.challenge_one(prefix + "v." + std::to_string(i));
         out.v[idx] = ch;
+        if (mask_opt != nullptr) mask_opt->bind_round(i, ch);
         cur = fr_add(c0, fr_mul(ch, fr_add(c1, fr_mul(ch, c2))));
 
         fold_pair_kernel<<<rp_grid(H), 256>>>(L_cur, R_cur, L_nxt, R_nxt,
@@ -1668,8 +2274,18 @@ HadamardSumcheckOut run_hadamard_sumcheck_gpu(UnitProverBackend& backend,
         cur_sz = H;
     }
 
+    Fr_t l_end{}, r_end{};
+    check_rp_cuda(cudaMemcpy(&l_end, L_cur, sizeof(Fr_t), cudaMemcpyDeviceToHost), "had term L");
+    check_rp_cuda(cudaMemcpy(&r_end, R_cur, sizeof(Fr_t), cudaMemcpyDeviceToHost), "had term R");
+    out.term_l = fr_to_unit_fr(l_end);
+    out.term_r = fr_to_unit_fr(r_end);
+
     out.final_claim = cur;
-    backend.absorb_fr(prefix + "final-claim", out.final_claim);
+    if (mask_opt != nullptr) {
+        backend.absorb_fr(prefix + "sf", out.final_claim);
+    } else {
+        backend.absorb_fr(prefix + "final-claim", out.final_claim);
+    }
     return out;
 }
 
@@ -1744,8 +2360,88 @@ verilora_unit::UnitIpaProof UnitProverBackend::prove_ipa_registered_bytes(
     const std::vector<verilora_unit::UnitFr>& p_row) {
     const UnitTensorMeta& m = meta(tid);
     const FrTensor& w = witness(tid);
+    const std::vector<UnitFr>* blinders = tensor_blinders(tid);
+    if (blinders != nullptr) {
+        return prove_ipa_inline_blinded(prefix, target_bytes, target_len, w,
+                                        *blinders, m.phys_rows, m.phys_cols, p_col, p_row);
+    }
     return prove_ipa_inline(prefix, target_bytes, target_len, w,
                             m.phys_rows, m.phys_cols, p_col, p_row);
+}
+
+std::vector<verilora_unit::UnitG1Affine> UnitProverBackend::commit_inline_rows(
+    std::uint32_t /*seq_idx*/,
+    std::uint32_t /*sub_id*/,
+    const FrTensor& phys_tensor,
+    uint phys_rows,
+    uint phys_cols,
+    std::vector<verilora_unit::UnitFr>* blinders_out) const {
+    if (blinders_out) blinders_out->clear();
+    return unit_commit_rows_gpu(ctx().G_col, phys_tensor, phys_rows, phys_cols);
+}
+
+verilora_unit::UnitIpaProof UnitProverBackend::prove_ipa_inline_blinded(
+    const std::string& prefix,
+    const std::uint8_t* target_bytes,
+    std::size_t target_len,
+    const FrTensor& phys_tensor,
+    const std::vector<verilora_unit::UnitFr>& /*row_blinders*/,
+    uint phys_rows,
+    uint phys_cols,
+    const std::vector<verilora_unit::UnitFr>& p_col,
+    const std::vector<verilora_unit::UnitFr>& p_row) {
+    return prove_ipa_inline(prefix, target_bytes, target_len, phys_tensor,
+                            phys_rows, phys_cols, p_col, p_row);
+}
+
+const std::string& UnitProverBackend::blinding_key() const {
+    static const std::string kEmpty;
+    return kEmpty;
+}
+
+verilora_unit::UnitTranscript& UnitProverBackend::transcript_mut() {
+    throw UnitProofError("ERR_UNSUPPORTED_FLAGS",
+                         "transcript_mut() unsupported by this UnitProverBackend");
+}
+
+verilora_unit::UnitIpaProof UnitProverBackend::prove_ipa_blind_claim_registered_bytes(
+    const std::string& prefix,
+    const std::uint8_t* target_bytes,
+    std::size_t target_len,
+    std::uint32_t tid,
+    const std::vector<verilora_unit::UnitFr>& p_col,
+    const std::vector<verilora_unit::UnitFr>& p_row,
+    const verilora_unit::UnitG1Affine& C_claim,
+    const verilora_unit::UnitFr& claim_blinder) {
+    const UnitTensorMeta& m = meta(tid);
+    const FrTensor& w = witness(tid);
+    const std::vector<UnitFr>* rb = tensor_blinders(tid);
+    if (rb == nullptr) {
+        throw UnitProofError("ERR_UNSUPPORTED_FLAGS",
+                             "blind-claim IPA requires blinded tensor commitments");
+    }
+    return prove_ipa_blind_claim_inline(prefix, target_bytes, target_len, w, *rb,
+                                        m.phys_rows, m.phys_cols, p_col, p_row,
+                                        C_claim, claim_blinder);
+}
+
+verilora_unit::UnitIpaProof UnitProverBackend::prove_ipa_blind_claim_inline(
+    const std::string& prefix,
+    const std::uint8_t* target_bytes,
+    std::size_t target_len,
+    const FrTensor& phys_tensor,
+    const std::vector<verilora_unit::UnitFr>& row_blinders,
+    uint phys_rows,
+    uint phys_cols,
+    const std::vector<verilora_unit::UnitFr>& p_col,
+    const std::vector<verilora_unit::UnitFr>& p_row,
+    const verilora_unit::UnitG1Affine& C_claim,
+    const verilora_unit::UnitFr& claim_blinder) {
+    const UnitProverContext& c = ctx();
+    return unit_ipa_prove_blind_claim_gpu(
+        transcript_mut(), blinding_key(), prefix, target_bytes, target_len,
+        phys_tensor, row_blinders, phys_rows, phys_cols, p_col, p_row,
+        C_claim, claim_blinder, c.G_col, c.U_ipa, c.H_blind);
 }
 
 // ---- UnitStandaloneProverBackend ----
@@ -1900,17 +2596,13 @@ void unit_prove_opening_record_gpu(UnitProverBackend& backend,
     bool is_flat_cp = false;
     switch (view.view_mode) {
         case kViewDirect:
-            req_r = view.is_transposed() ? m.logical_cols : m.logical_rows;
-            req_c = view.is_transposed() ? m.logical_rows : m.logical_cols;
-            d_c = unit_log2_pow2(std::max<std::uint32_t>(2U, unit_next_pow2_u32(req_c)));
-            d_r = unit_log2_pow2((req_r == 1U) ? 1U : unit_next_pow2_u32(req_r));
+            req_r = m.logical_rows;
+            req_c = m.logical_cols;
             break;
         case kViewRowBroadcast:
         case kViewColBroadcast:
-            req_r = view.is_transposed() ? view.param1 : view.param0;
-            req_c = view.is_transposed() ? view.param0 : view.param1;
-            d_c = unit_log2_pow2(std::max<std::uint32_t>(2U, unit_next_pow2_u32(req_c)));
-            d_r = unit_log2_pow2((req_r == 1U) ? 1U : unit_next_pow2_u32(req_r));
+            req_r = view.param0;
+            req_c = view.param1;
             break;
         case kViewConstPad:
             if (view.is_transposed() || view.param0 == 0U ||
@@ -1923,25 +2615,34 @@ void unit_prove_opening_record_gpu(UnitProverBackend& backend,
             d_r = 0U;
             break;
         case kViewHeadSlice:
-            req_r = view.is_transposed() ? ectx.head_dim : ectx.seq_len;
-            req_c = view.is_transposed() ? ectx.seq_len : ectx.head_dim;
-            d_c = unit_log2_pow2(req_c);
-            d_r = unit_log2_pow2(req_r);
+            req_r = ectx.seq_len;
+            req_c = ectx.head_dim;
             break;
         case kViewBhsSlice:
             req_r = ectx.seq_len;
             req_c = ectx.seq_len;
-            d_c = unit_log2_pow2(ectx.seq_len);
-            d_r = unit_log2_pow2(ectx.seq_len);
             break;
         case kViewRowSelect:
-            req_r = view.is_transposed() ? m.logical_cols : view.param1;
-            req_c = view.is_transposed() ? view.param1 : m.logical_cols;
-            d_c = unit_log2_pow2(std::max<std::uint32_t>(2U, unit_next_pow2_u32(req_c)));
-            d_r = unit_log2_pow2((req_r == 1U) ? 1U : unit_next_pow2_u32(req_r));
+            req_r = view.param1;
+            req_c = m.logical_cols;
+            break;
+        case kViewColSelect:
+            req_r = m.logical_rows;
+            req_c = view.param1;
             break;
         default:
             throw UnitProofError("ERR_VIEW_MISMATCH", "unsupported view_mode in REC_OPENING");
+    }
+    if (!is_flat_cp) {
+        const bool folded = view.view_mode == kViewDirect &&
+            m.layout_kind == static_cast<std::uint8_t>(UnitLayoutKind::FlatFolded);
+        const std::uint32_t cols_p = unit_next_pow2_u32(req_c);
+        d_c = unit_log2_pow2(folded ? cols_p : std::max<std::uint32_t>(2U, cols_p));
+        d_r = unit_log2_pow2(unit_next_pow2_u32(req_r));
+        if (view.is_transposed()) {
+            std::swap(req_r, req_c);
+            std::swap(d_r, d_c);
+        }
     }
     const std::uint32_t point_len = d_c + d_r;
     absorb_rec_hdr(backend, kRecOpening, seq_idx);
@@ -1962,7 +2663,6 @@ void unit_prove_opening_record_gpu(UnitProverBackend& backend,
         const std::vector<UnitFr> u_r(u.begin() + static_cast<std::ptrdiff_t>(d_c), u.end());
         res = unit_resolve_view_opening_ctx(view, m, req_r, req_c, u_c, u_r, ectx);
     }
-    const UnitIpaProof open = backend.prove_ipa_registered("open", view, res.p_col, res.p_row);
 
     UnitByteWriter pw;
     view.serialize(pw);
@@ -1971,7 +2671,20 @@ void unit_prove_opening_record_gpu(UnitProverBackend& backend,
     pw.write_u8(0U);
     pw.write_u8(0U);
     pw.write_u32(point_len);
-    append_ipa_bytes(pw, open);
+    if (backend.is_zk_masked()) {
+        const UnitProverContext& c = backend.ctx();
+        const UnitFr v = eval_view_mle_gpu(backend, view.tensor_id, res);
+        const UnitScalarOpening open_v = commit_zk_scalar(backend, "open.v", v);
+        const UnitBatchPoK2BaseProof pok = unit_zk_prove_batch_pok2(
+            backend.transcript_mut(), backend.blinding_key(), "open.pok",
+            {open_v}, c.U_ipa, c.H_blind);
+        pw.write_g1(open_v.commit);
+        append_pok2_bytes(pw, pok);
+        prove_blind_claim_view_gpu(backend, "open", v48, view.tensor_id, res, open_v, pw);
+    } else {
+        const UnitIpaProof open = backend.prove_ipa_registered("open", view, res.p_col, res.p_row);
+        append_ipa_bytes(pw, open);
+    }
     emit_framed_record(kRecOpening, seq_idx, pw.buf, record_stream);
 }
 
@@ -2019,24 +2732,48 @@ void unit_prove_transpose_record_gpu(UnitProverBackend& backend,
         a_view, backend.meta(a_view.tensor_id), rows, cols, u_c, u_r, ectx);
     const UnitResolvedViewOpening res_b = unit_resolve_view_opening_ctx(
         b_view, backend.meta(b_view.tensor_id), cols, rows, u_r, u_c, ectx);
-    const UnitIpaProof open_a =
-        backend.prove_ipa_registered("tr.a", a_view, res_a.p_col, res_a.p_row);
-    const UnitIpaProof open_b =
-        backend.prove_ipa_registered("tr.b", b_view, res_b.p_col, res_b.p_row);
-
-    const UnitFr v_a = fr_add(fr_mul(res_a.scale, open_a.claim), res_a.addend);
-    const UnitFr v_b = fr_add(fr_mul(res_b.scale, open_b.claim), res_b.addend);
-    if (v_a != v_b) {
-        throw UnitProofError("ERR_PERM_MISMATCH", "REC_TRANSPOSE prover self-check failed");
-    }
 
     UnitByteWriter pw;
     pw.write_u32(rows);
     pw.write_u32(cols);
     a_view.serialize(pw);
     b_view.serialize(pw);
-    append_ipa_bytes(pw, open_a);
-    append_ipa_bytes(pw, open_b);
+    if (backend.is_zk_masked()) {
+        const UnitProverContext& c = backend.ctx();
+        const UnitFr v_a = eval_view_mle_gpu(backend, a_view.tensor_id, res_a);
+        const UnitFr v_b = eval_view_mle_gpu(backend, b_view.tensor_id, res_b);
+        if (v_a != v_b) {
+            throw UnitProofError("ERR_PERM_MISMATCH", "REC_TRANSPOSE v1.3 self-check failed");
+        }
+        const UnitScalarOpening oa = commit_zk_scalar(backend, "tr.a", v_a);
+        const UnitScalarOpening ob = commit_zk_scalar(backend, "tr.b", v_b);
+        const UnitBatchPoK2BaseProof pok = unit_zk_prove_batch_pok2(
+            backend.transcript_mut(), backend.blinding_key(), "tr.pok",
+            {oa, ob}, c.U_ipa, c.H_blind);
+        pw.write_g1(oa.commit);
+        pw.write_g1(ob.commit);
+        append_pok2_bytes(pw, pok);
+        prove_blind_claim_view_gpu(backend, "tr.a", va48, a_view.tensor_id, res_a, oa, pw);
+        prove_blind_claim_view_gpu(backend, "tr.b", vb48, b_view.tensor_id, res_b, ob, pw);
+        const UnitG1Affine D = g1_linear_comb_cpu({oa.commit, ob.commit}, {fr_one(), fr_neg(fr_one())});
+        const UnitSchnorrHProof sch = unit_zk_prove_schnorr_h(
+            backend.transcript_mut(), backend.blinding_key(), "tr.eq",
+            D, fr_sub(oa.blinder, ob.blinder), c.H_blind);
+        append_schnorr_h_bytes(pw, sch);
+    } else {
+        const UnitIpaProof open_a =
+            backend.prove_ipa_registered("tr.a", a_view, res_a.p_col, res_a.p_row);
+        const UnitIpaProof open_b =
+            backend.prove_ipa_registered("tr.b", b_view, res_b.p_col, res_b.p_row);
+
+        const UnitFr v_a = fr_add(fr_mul(res_a.scale, open_a.claim), res_a.addend);
+        const UnitFr v_b = fr_add(fr_mul(res_b.scale, open_b.claim), res_b.addend);
+        if (v_a != v_b) {
+            throw UnitProofError("ERR_PERM_MISMATCH", "REC_TRANSPOSE prover self-check failed");
+        }
+        append_ipa_bytes(pw, open_a);
+        append_ipa_bytes(pw, open_b);
+    }
     emit_framed_record(kRecTranspose, seq_idx, pw.buf, record_stream);
 }
 
@@ -2089,22 +2826,60 @@ void unit_prove_rope_pair_perm_record_gpu(UnitProverBackend& backend,
     const std::vector<UnitFr> p_row_pr(
         p_pair.begin() + static_cast<std::ptrdiff_t>(dc_pr), p_pair.end());
 
-    const UnitIpaProof open_in =
-        backend.prove_ipa_registered("rope.in", in_view, p_col_in, p_row_in);
-    const UnitIpaProof open_pr =
-        backend.prove_ipa_registered("rope.pair", paired_view, p_col_pr, p_row_pr);
-    if (open_in.claim != open_pr.claim) {
-        throw UnitProofError("ERR_PERM_MISMATCH",
-                             "REC_ROPE_PAIR_PERM prover self-check failed");
-    }
-
     UnitByteWriter pw;
     pw.write_u32(num_tokens_heads);
     pw.write_u32(half_hd);
     in_view.serialize(pw);
     paired_view.serialize(pw);
-    append_ipa_bytes(pw, open_in);
-    append_ipa_bytes(pw, open_pr);
+    if (backend.is_zk_masked()) {
+        const UnitProverContext& c = backend.ctx();
+        const UnitTensorMeta& m_in = backend.meta(in_view.tensor_id);
+        const UnitTensorMeta& m_pr = backend.meta(paired_view.tensor_id);
+        const UnitFr v_in = unit_eval_tensor_mle_gpu(
+            backend.witness(in_view.tensor_id), m_in.phys_rows, m_in.phys_cols, p_col_in, p_row_in);
+        const UnitFr v_pr = unit_eval_tensor_mle_gpu(
+            backend.witness(paired_view.tensor_id), m_pr.phys_rows, m_pr.phys_cols, p_col_pr, p_row_pr);
+        if (v_in != v_pr) {
+            throw UnitProofError("ERR_PERM_MISMATCH",
+                                 "REC_ROPE_PAIR_PERM v1.3 prover self-check failed");
+        }
+        const UnitScalarOpening oin = commit_zk_scalar(backend, "rope.in", v_in);
+        const UnitScalarOpening opr = commit_zk_scalar(backend, "rope.pair", v_pr);
+        const UnitBatchPoK2BaseProof pok = unit_zk_prove_batch_pok2(
+            backend.transcript_mut(), backend.blinding_key(), "rope.pok",
+            {oin, opr}, c.U_ipa, c.H_blind);
+        pw.write_g1(oin.commit);
+        pw.write_g1(opr.commit);
+        append_pok2_bytes(pw, pok);
+        {
+            UnitScopedTimer t_op(backend.timing(), kCatOpening);
+            const UnitIpaProof open_in = backend.prove_ipa_blind_claim_registered_bytes(
+                "rope.in", vin48.data(), vin48.size(), in_view.tensor_id,
+                p_col_in, p_row_in, oin.commit, oin.blinder);
+            const UnitIpaProof open_pr = backend.prove_ipa_blind_claim_registered_bytes(
+                "rope.pair", vpr48.data(), vpr48.size(), paired_view.tensor_id,
+                p_col_pr, p_row_pr, opr.commit, opr.blinder);
+            append_ipa_bytes(pw, open_in);
+            append_ipa_bytes(pw, open_pr);
+        }
+        const UnitG1Affine D = g1_linear_comb_cpu(
+            {oin.commit, opr.commit}, {fr_one(), fr_neg(fr_one())});
+        const UnitSchnorrHProof sch = unit_zk_prove_schnorr_h(
+            backend.transcript_mut(), backend.blinding_key(), "rope.eq",
+            D, fr_sub(oin.blinder, opr.blinder), c.H_blind);
+        append_schnorr_h_bytes(pw, sch);
+    } else {
+        const UnitIpaProof open_in =
+            backend.prove_ipa_registered("rope.in", in_view, p_col_in, p_row_in);
+        const UnitIpaProof open_pr =
+            backend.prove_ipa_registered("rope.pair", paired_view, p_col_pr, p_row_pr);
+        if (open_in.claim != open_pr.claim) {
+            throw UnitProofError("ERR_PERM_MISMATCH",
+                                 "REC_ROPE_PAIR_PERM prover self-check failed");
+        }
+        append_ipa_bytes(pw, open_in);
+        append_ipa_bytes(pw, open_pr);
+    }
     emit_framed_record(kRecRopePairPerm, seq_idx, pw.buf, record_stream);
 }
 
@@ -2166,6 +2941,140 @@ void unit_prove_hadamard_record_gpu(UnitProverBackend& backend,
         }
         init_claim = dot_product_gpu(O_mat->gpu_data, eq_u.gpu_data, O_mat->size);
     }
+    if (backend.is_zk_masked()) {
+        const UnitProverContext& c = backend.ctx();
+        UnitTranscript& fs = backend.transcript_mut();
+        const std::string& sk = backend.blinding_key();
+        const bool out_pub = out_view.is_public_sentinel();
+        const bool l_pub = left_view.is_public_sentinel();
+        const bool r_pub = right_view.is_public_sentinel();
+        const bool both_priv = (!l_pub && !r_pub);
+
+        UnitScalarOpening open_y{};
+        if (!out_pub) open_y = commit_zk_scalar(backend, "had.y", init_claim);
+        UnitZkMaskPoly mask = sample_and_commit_mask_gpu(
+            backend, "had.mask", UnitMaskKind::EqWeighted, d, 2U, u);
+        const UnitScalarOpening open_h = commit_zk_scalar(backend, "had.h", mask.hypercube_sum());
+        backend.absorb_g1_aff96("had.mask.cg", mask.commit);
+
+        const std::vector<UnitScalarOpening> init_pok_ops =
+            out_pub ? std::vector<UnitScalarOpening>{open_h}
+                    : std::vector<UnitScalarOpening>{open_y, open_h};
+        const UnitBatchPoK2BaseProof init_pok = unit_zk_prove_batch_pok2(
+            fs, sk, "had.init.pok", init_pok_ops, c.U_ipa, c.H_blind);
+
+        const UnitFr rho = backend.challenge_one("had.rho");
+        if (fr_is_zero(rho)) {
+            throw UnitProofError("ERR_DEGENERATE_CHALLENGE", "REC_HADAMARD rho == 0");
+        }
+        const UnitFr s_0 = fr_add(init_claim, fr_mul(rho, open_h.value));
+        backend.absorb_fr("had.s0", s_0);
+        const UnitG1Affine D_0 = out_pub
+            ? g1_linear_comb_cpu({open_h.commit, c.U_ipa}, {rho, fr_sub(init_claim, s_0)})
+            : g1_linear_comb_cpu({open_y.commit, open_h.commit, c.U_ipa},
+                                 {fr_one(), rho, fr_neg(s_0)});
+        const UnitFr delta_0 = out_pub
+            ? fr_mul(rho, open_h.blinder)
+            : fr_add(open_y.blinder, fr_mul(rho, open_h.blinder));
+        const UnitSchnorrHProof init_lin = unit_zk_prove_schnorr_h(
+            fs, sk, "had.init.lin", D_0, delta_0, c.H_blind);
+
+        const HadamardSumcheckOut sc = run_hadamard_sumcheck_gpu(
+            backend, "had.", *L_mat, *R_mat, u, s_0, &mask, &rho);
+
+        const std::vector<UnitFr> v_c(sc.v.begin(), sc.v.begin() + static_cast<std::ptrdiff_t>(d_c));
+        const std::vector<UnitFr> v_r(sc.v.begin() + static_cast<std::ptrdiff_t>(d_c), sc.v.end());
+
+        const UnitScalarOpening open_gr = commit_zk_scalar(backend, "had.gr", mask.eval_at(sc.v));
+        UnitScalarOpening open_l{}, open_r{}, open_prod{};
+        if (!l_pub) open_l = commit_zk_scalar(backend, "had.l", sc.term_l);
+        if (!r_pub) open_r = commit_zk_scalar(backend, "had.r", sc.term_r);
+        if (both_priv) {
+            open_prod = commit_zk_scalar(backend, "had.prod", fr_mul(sc.term_l, sc.term_r));
+        }
+
+        std::vector<UnitScalarOpening> term_pok_ops = {open_gr};
+        if (!l_pub && r_pub) term_pok_ops.push_back(open_l);
+        if (l_pub && !r_pub) term_pok_ops.push_back(open_r);
+        const UnitBatchPoK2BaseProof term_pok = unit_zk_prove_batch_pok2(
+            fs, sk, "had.term.pok", term_pok_ops, c.U_ipa, c.H_blind);
+        UnitPedersenMulProof mulp{};
+        if (both_priv) {
+            mulp = unit_zk_prove_pedersen_mul(
+                fs, sk, "had.term.mul", open_l, open_r, open_prod, c.U_ipa, c.H_blind);
+        }
+
+        UnitByteWriter pw;
+        pw.write_u32(M);
+        pw.write_u32(N);
+        out_view.serialize(pw);
+        left_view.serialize(pw);
+        right_view.serialize(pw);
+        if (!out_pub) pw.write_g1(open_y.commit);
+        pw.write_g1(mask.commit);
+        pw.write_g1(open_h.commit);
+        append_pok2_bytes(pw, init_pok);
+        pw.write_fr(s_0);
+        append_schnorr_h_bytes(pw, init_lin);
+        for (std::uint32_t i = 0; i < d; ++i) {
+            for (int j = 0; j < 3; ++j) pw.write_fr(sc.rounds[i][j]);
+        }
+        pw.write_fr(sc.final_claim);
+        pw.write_g1(open_gr.commit);
+        if (!l_pub) pw.write_g1(open_l.commit);
+        if (!r_pub) pw.write_g1(open_r.commit);
+        if (both_priv) pw.write_g1(open_prod.commit);
+        append_pok2_bytes(pw, term_pok);
+        if (both_priv) append_pedersen_mul_bytes(pw, mulp);
+
+        prove_mask_combined_opening_cpu(backend, "had.mask", mask, open_h, open_gr, sc.v, pw);
+
+        if (!out_pub) {
+            const UnitResolvedViewOpening res_o = unit_resolve_view_opening_ctx(
+                out_view, backend.meta(out_view.tensor_id), M, N, u_c, u_r, ectx);
+            prove_blind_claim_view_gpu(backend, "had.open.out", vo48, out_view.tensor_id,
+                                       res_o, open_y, pw);
+        }
+        if (!l_pub) {
+            const UnitResolvedViewOpening res_l = unit_resolve_view_opening_ctx(
+                left_view, backend.meta(left_view.tensor_id), M, N, v_c, v_r, ectx);
+            prove_blind_claim_view_gpu(backend, "had.open.left", vl48, left_view.tensor_id,
+                                       res_l, open_l, pw);
+        }
+        if (!r_pub) {
+            const UnitResolvedViewOpening res_r = unit_resolve_view_opening_ctx(
+                right_view, backend.meta(right_view.tensor_id), M, N, v_c, v_r, ectx);
+            prove_blind_claim_view_gpu(backend, "had.open.right", vr48, right_view.tensor_id,
+                                       res_r, open_r, pw);
+        }
+
+        UnitG1Affine D_f{};
+        UnitFr delta_f{};
+        if (both_priv) {
+            D_f = g1_linear_comb_cpu({open_prod.commit, open_gr.commit, c.U_ipa},
+                                     {fr_one(), rho, fr_neg(sc.final_claim)});
+            delta_f = fr_add(open_prod.blinder, fr_mul(rho, open_gr.blinder));
+        } else if (!l_pub && r_pub) {
+            D_f = g1_linear_comb_cpu({open_l.commit, open_gr.commit, c.U_ipa},
+                                     {sc.term_r, rho, fr_neg(sc.final_claim)});
+            delta_f = fr_add(fr_mul(sc.term_r, open_l.blinder), fr_mul(rho, open_gr.blinder));
+        } else if (l_pub && !r_pub) {
+            D_f = g1_linear_comb_cpu({open_r.commit, open_gr.commit, c.U_ipa},
+                                     {sc.term_l, rho, fr_neg(sc.final_claim)});
+            delta_f = fr_add(fr_mul(sc.term_l, open_r.blinder), fr_mul(rho, open_gr.blinder));
+        } else {
+            D_f = g1_linear_comb_cpu(
+                {open_gr.commit, c.U_ipa},
+                {rho, fr_sub(fr_mul(sc.term_l, sc.term_r), sc.final_claim)});
+            delta_f = fr_mul(rho, open_gr.blinder);
+        }
+        const UnitSchnorrHProof term_lin = unit_zk_prove_schnorr_h(
+            fs, sk, "had.term.lin", D_f, delta_f, c.H_blind);
+        append_schnorr_h_bytes(pw, term_lin);
+        emit_framed_record(kRecHadamard, seq_idx, pw.buf, record_stream);
+        return;
+    }
+
     backend.absorb_fr("had.init-claim", init_claim);
 
     const HadamardSumcheckOut sc =
@@ -2258,6 +3167,85 @@ void unit_prove_mask_zero_record_gpu(UnitProverBackend& backend,
     check_rp_cuda(cudaDeviceSynchronize(), "mz mask sync");
 
     const UnitFr init_claim = dot_product_gpu(T_mat->gpu_data, eq_u.gpu_data, T_mat->size);
+    if (backend.is_zk_masked()) {
+        const UnitProverContext& c = backend.ctx();
+        UnitTranscript& fs = backend.transcript_mut();
+        const std::string& sk = backend.blinding_key();
+
+        const UnitScalarOpening open_y = commit_zk_scalar(backend, "mz.y", init_claim);
+        UnitZkMaskPoly mask = sample_and_commit_mask_gpu(
+            backend, "mz.mask", UnitMaskKind::EqWeighted, d, 2U, u);
+        const UnitScalarOpening open_h = commit_zk_scalar(backend, "mz.h", mask.hypercube_sum());
+        backend.absorb_g1_aff96("mz.mask.cg", mask.commit);
+
+        const UnitBatchPoK2BaseProof init_pok = unit_zk_prove_batch_pok2(
+            fs, sk, "mz.init.pok", {open_y, open_h}, c.U_ipa, c.H_blind);
+        const UnitFr rho = backend.challenge_one("mz.rho");
+        if (fr_is_zero(rho)) {
+            throw UnitProofError("ERR_DEGENERATE_CHALLENGE", "REC_MASK_ZERO rho == 0");
+        }
+        const UnitFr s_0 = fr_add(init_claim, fr_mul(rho, open_h.value));
+        backend.absorb_fr("mz.s0", s_0);
+        const UnitG1Affine D_0 = g1_linear_comb_cpu(
+            {open_y.commit, open_h.commit, c.U_ipa}, {fr_one(), rho, fr_neg(s_0)});
+        const UnitFr delta_0 = fr_add(open_y.blinder, fr_mul(rho, open_h.blinder));
+        const UnitSchnorrHProof init_lin = unit_zk_prove_schnorr_h(
+            fs, sk, "mz.init.lin", D_0, delta_0, c.H_blind);
+
+        const HadamardSumcheckOut sc = run_hadamard_sumcheck_gpu(
+            backend, "mz.", *T_mat, mask_mat, u, s_0, &mask, &rho);
+
+        const UnitScalarOpening open_gr = commit_zk_scalar(backend, "mz.gr", mask.eval_at(sc.v));
+        const UnitScalarOpening open_in = commit_zk_scalar(backend, "mz.in", sc.term_l);
+        const UnitBatchPoK2BaseProof term_pok = unit_zk_prove_batch_pok2(
+            fs, sk, "mz.term.pok", {open_gr, open_in}, c.U_ipa, c.H_blind);
+
+        UnitByteWriter pw;
+        pw.write_u32(M);
+        pw.write_u32(N);
+        target_view.serialize(pw);
+        pw.write_g1(open_y.commit);
+        pw.write_g1(mask.commit);
+        pw.write_g1(open_h.commit);
+        append_pok2_bytes(pw, init_pok);
+        pw.write_fr(s_0);
+        append_schnorr_h_bytes(pw, init_lin);
+        for (std::uint32_t i = 0; i < d; ++i) {
+            for (int j = 0; j < 3; ++j) pw.write_fr(sc.rounds[i][j]);
+        }
+        pw.write_fr(sc.final_claim);
+        pw.write_g1(open_gr.commit);
+        pw.write_g1(open_in.commit);
+        append_pok2_bytes(pw, term_pok);
+
+        prove_mask_combined_opening_cpu(backend, "mz.mask", mask, open_h, open_gr, sc.v, pw);
+
+        const std::vector<UnitFr> v_c(sc.v.begin(), sc.v.begin() + static_cast<std::ptrdiff_t>(d_c));
+        const std::vector<UnitFr> v_r(sc.v.begin() + static_cast<std::ptrdiff_t>(d_c), sc.v.end());
+        const UnitEvalContext& ectx = backend.eval_ctx();
+        const UnitTensorMeta& tm = backend.meta(target_view.tensor_id);
+        const UnitResolvedViewOpening res_out =
+            unit_resolve_view_opening_ctx(target_view, tm, M, N, u_c, u_r, ectx);
+        const UnitResolvedViewOpening res_in =
+            unit_resolve_view_opening_ctx(target_view, tm, M, N, v_c, v_r, ectx);
+        prove_blind_claim_view_gpu(backend, "mz.open.out", vt48, target_view.tensor_id,
+                                   res_out, open_y, pw);
+        prove_blind_claim_view_gpu(backend, "mz.open.in", vt48, target_view.tensor_id,
+                                   res_in, open_in, pw);
+
+        const UnitFr v_mask = fr_mul(unit_eval_prefix_indicator(N, v_c),
+                                     unit_eval_prefix_indicator(M, v_r));
+        const UnitG1Affine D_f = g1_linear_comb_cpu(
+            {open_in.commit, open_gr.commit, c.U_ipa},
+            {v_mask, rho, fr_neg(sc.final_claim)});
+        const UnitFr delta_f = fr_add(fr_mul(v_mask, open_in.blinder), fr_mul(rho, open_gr.blinder));
+        const UnitSchnorrHProof term_lin = unit_zk_prove_schnorr_h(
+            fs, sk, "mz.term.lin", D_f, delta_f, c.H_blind);
+        append_schnorr_h_bytes(pw, term_lin);
+        emit_framed_record(kRecMaskZero, seq_idx, pw.buf, record_stream);
+        return;
+    }
+
     backend.absorb_fr("mz.init-claim", init_claim);
 
     const HadamardSumcheckOut sc =
@@ -2378,6 +3366,200 @@ void unit_prove_matmul_record_gpu(UnitProverBackend& backend,
     }
 
     const UnitFr init_claim = dot_product_gpu(fa.gpu_data, fb.gpu_data, kp);
+
+    if (backend.is_zk_masked()) {
+        const UnitProverContext& c = backend.ctx();
+        UnitTranscript& fs = backend.transcript_mut();
+        const std::string& sk = backend.blinding_key();
+        const bool c_pub = c_view.is_public_sentinel();
+        const bool b_pub = b_view.is_public_sentinel();
+
+        UnitScalarOpening open_y{};
+        if (!c_pub) open_y = commit_zk_scalar(backend, "mm.y", init_claim);
+        UnitZkMaskPoly mask = sample_and_commit_mask_gpu(
+            backend, "mm.mask", UnitMaskKind::Plain, d_k, 2U, {});
+        const UnitScalarOpening open_h = commit_zk_scalar(backend, "mm.h", mask.hypercube_sum());
+        backend.absorb_g1_aff96("mm.mask.cg", mask.commit);
+
+        const std::vector<UnitScalarOpening> init_pok_ops =
+            c_pub ? std::vector<UnitScalarOpening>{open_h}
+                  : std::vector<UnitScalarOpening>{open_y, open_h};
+        const UnitBatchPoK2BaseProof init_pok = unit_zk_prove_batch_pok2(
+            fs, sk, "mm.init.pok", init_pok_ops, c.U_ipa, c.H_blind);
+
+        const UnitFr rho = backend.challenge_one("mm.rho");
+        if (fr_is_zero(rho)) {
+            throw UnitProofError("ERR_DEGENERATE_CHALLENGE", "REC_MATMUL rho == 0");
+        }
+        const UnitFr s_0 = fr_add(init_claim, fr_mul(rho, open_h.value));
+        backend.absorb_fr("mm.s0", s_0);
+        const UnitG1Affine D_0 = c_pub
+            ? g1_linear_comb_cpu({open_h.commit, c.U_ipa}, {rho, fr_sub(init_claim, s_0)})
+            : g1_linear_comb_cpu({open_y.commit, open_h.commit, c.U_ipa},
+                                 {fr_one(), rho, fr_neg(s_0)});
+        const UnitFr delta_0 = c_pub
+            ? fr_mul(rho, open_h.blinder)
+            : fr_add(open_y.blinder, fr_mul(rho, open_h.blinder));
+        const UnitSchnorrHProof init_lin = unit_zk_prove_schnorr_h(
+            fs, sk, "mm.init.lin", D_0, delta_0, c.H_blind);
+
+        std::vector<std::array<UnitFr, 3>> rounds(d_k);
+        std::vector<UnitFr> u_k(d_k);
+        UnitFr cur = s_0;
+        Fr_t a_end{}, b_end{};
+        {
+            UnitScopedTimer t_sc(backend.timing(), kCatSumcheck);
+            FrTensor fa1(std::max<uint>(1U, kp >> 1));
+            FrTensor fb1(std::max<uint>(1U, kp >> 1));
+            Fr_t* A_cur = fa.gpu_data;
+            Fr_t* B_cur = fb.gpu_data;
+            Fr_t* A_nxt = fa1.gpu_data;
+            Fr_t* B_nxt = fb1.gpu_data;
+            FrTensor partials(kMaxRedBlocks * 3U);
+            std::vector<Fr_t> h_part(kMaxRedBlocks * 3U);
+
+            uint cur_sz = kp;
+            for (uint i = 0; i < d_k; ++i) {
+                const uint H = cur_sz >> 1;
+                const uint idx = d_k - 1U - i;
+                const uint blocks = std::min<uint>(kMaxRedBlocks, rp_grid(H, kRedBlock));
+                matmul_round_reduce_kernel<<<blocks, kRedBlock>>>(A_cur, B_cur, H, partials.gpu_data);
+                check_rp_cuda(cudaGetLastError(), "mm v13 reduce launch");
+                check_rp_cuda(cudaDeviceSynchronize(), "mm v13 reduce sync");
+                check_rp_cuda(cudaMemcpy(h_part.data(), partials.gpu_data,
+                                         sizeof(Fr_t) * blocks * 3U, cudaMemcpyDeviceToHost),
+                              "mm v13 reduce copy");
+                UnitFr c0 = fr_zero(), c1 = fr_zero(), c2 = fr_zero();
+                for (uint b = 0; b < blocks; ++b) {
+                    c0 = fr_add(c0, fr_to_unit_fr(h_part[3U * b + 0U]));
+                    c1 = fr_add(c1, fr_to_unit_fr(h_part[3U * b + 1U]));
+                    c2 = fr_add(c2, fr_to_unit_fr(h_part[3U * b + 2U]));
+                }
+                const std::vector<UnitFr> mr = mask.round_poly(i);
+                c0 = fr_add(c0, fr_mul(rho, mr[0]));
+                c1 = fr_add(c1, fr_mul(rho, mr[1]));
+                c2 = fr_add(c2, fr_mul(rho, mr[2]));
+                rounds[i] = {c0, c1, c2};
+                const UnitFr p0 = c0;
+                const UnitFr p1 = fr_add(fr_add(c0, c1), c2);
+                if (cur != fr_add(p0, p1)) {
+                    throw UnitProofError("ERR_SUMCHECK_ROUND",
+                                         "REC_MATMUL v1.3 prover self-check failed at round " +
+                                             std::to_string(i));
+                }
+                const std::vector<UnitFr> rv = {c0, c1, c2};
+                backend.absorb_fr_vec("mm.round." + std::to_string(i), rv);
+                const UnitFr ch = backend.challenge_one("mm.uk." + std::to_string(i));
+                u_k[idx] = ch;
+                mask.bind_round(i, ch);
+                cur = fr_add(c0, fr_mul(ch, fr_add(c1, fr_mul(ch, c2))));
+
+                fold_pair_kernel<<<rp_grid(H), 256>>>(A_cur, B_cur, A_nxt, B_nxt,
+                                                      unit_fr_to_fr(ch), H);
+                check_rp_cuda(cudaGetLastError(), "mm v13 fold launch");
+                check_rp_cuda(cudaDeviceSynchronize(), "mm v13 fold sync");
+                std::swap(A_cur, A_nxt);
+                std::swap(B_cur, B_nxt);
+                cur_sz = H;
+            }
+            check_rp_cuda(cudaMemcpy(&a_end, A_cur, sizeof(Fr_t), cudaMemcpyDeviceToHost), "mm term A");
+            check_rp_cuda(cudaMemcpy(&b_end, B_cur, sizeof(Fr_t), cudaMemcpyDeviceToHost), "mm term B");
+        }
+        const UnitFr s_f = cur;
+        backend.absorb_fr("mm.sf", s_f);
+        const UnitFr v_a = fr_to_unit_fr(a_end);
+        const UnitFr v_b = fr_to_unit_fr(b_end);
+
+        const UnitScalarOpening open_gr = commit_zk_scalar(backend, "mm.gr", mask.eval_at(u_k));
+        const UnitScalarOpening open_a = commit_zk_scalar(backend, "mm.a", v_a);
+        UnitScalarOpening open_b{}, open_prod{};
+        if (!b_pub) {
+            open_b = commit_zk_scalar(backend, "mm.b", v_b);
+            open_prod = commit_zk_scalar(backend, "mm.prod", fr_mul(v_a, v_b));
+        }
+
+        const std::vector<UnitScalarOpening> term_pok_ops =
+            b_pub ? std::vector<UnitScalarOpening>{open_gr, open_a}
+                  : std::vector<UnitScalarOpening>{open_gr};
+        const UnitBatchPoK2BaseProof term_pok = unit_zk_prove_batch_pok2(
+            fs, sk, "mm.term.pok", term_pok_ops, c.U_ipa, c.H_blind);
+        UnitPedersenMulProof mulp{};
+        if (!b_pub) {
+            mulp = unit_zk_prove_pedersen_mul(
+                fs, sk, "mm.term.mul", open_a, open_b, open_prod, c.U_ipa, c.H_blind);
+        }
+
+        UnitByteWriter pw;
+        pw.write_u32(m);
+        pw.write_u32(k);
+        pw.write_u32(n);
+        a_view.serialize(pw);
+        b_view.serialize(pw);
+        c_view.serialize(pw);
+        if (!c_pub) pw.write_g1(open_y.commit);
+        pw.write_g1(mask.commit);
+        pw.write_g1(open_h.commit);
+        append_pok2_bytes(pw, init_pok);
+        pw.write_fr(s_0);
+        append_schnorr_h_bytes(pw, init_lin);
+        for (uint i = 0; i < d_k; ++i) {
+            for (int j = 0; j < 3; ++j) pw.write_fr(rounds[i][j]);
+        }
+        pw.write_fr(s_f);
+        pw.write_g1(open_gr.commit);
+        pw.write_g1(open_a.commit);
+        if (!b_pub) {
+            pw.write_g1(open_b.commit);
+            pw.write_g1(open_prod.commit);
+        }
+        append_pok2_bytes(pw, term_pok);
+        if (!b_pub) append_pedersen_mul_bytes(pw, mulp);
+
+        prove_mask_combined_opening_cpu(backend, "mm.mask", mask, open_h, open_gr, u_k, pw);
+
+        const UnitEvalContext& ectx = backend.eval_ctx();
+        const std::vector<UnitFr> empty_u;
+        if (!c_pub) {
+            const std::uint32_t c_r = (n == 1U) ? 1U : m;
+            const std::uint32_t c_c = (n == 1U) ? m : n;
+            const auto& c_uc = (n == 1U) ? u_batch : u_out;
+            const auto& c_ur = (n == 1U) ? empty_u : u_batch;
+            const UnitResolvedViewOpening res_c = unit_resolve_view_opening_ctx(
+                c_view, backend.meta(c_view.tensor_id), c_r, c_c, c_uc, c_ur, ectx);
+            prove_blind_claim_view_gpu(backend, "mm.open.c", vc48, c_view.tensor_id,
+                                       res_c, open_y, pw);
+        }
+        const UnitResolvedViewOpening res_a = unit_resolve_view_opening_ctx(
+            a_view, backend.meta(a_view.tensor_id), m, k, u_k, u_batch, ectx);
+        prove_blind_claim_view_gpu(backend, "mm.open.a", va48, a_view.tensor_id,
+                                   res_a, open_a, pw);
+
+        UnitG1Affine D_f{};
+        UnitFr delta_f{};
+        if (b_pub) {
+            D_f = g1_linear_comb_cpu({open_a.commit, open_gr.commit, c.U_ipa},
+                                     {v_b, rho, fr_neg(s_f)});
+            delta_f = fr_add(fr_mul(v_b, open_a.blinder), fr_mul(rho, open_gr.blinder));
+        } else {
+            const UnitResolvedViewOpening res_b =
+                (n == 1U)
+                    ? unit_resolve_view_opening_ctx(b_view, backend.meta(b_view.tensor_id),
+                                                    1U, k, u_k, empty_u, ectx)
+                    : unit_resolve_view_opening_ctx(b_view, backend.meta(b_view.tensor_id),
+                                                    k, n, u_out, u_k, ectx);
+            prove_blind_claim_view_gpu(backend, "mm.open.b", vb48, b_view.tensor_id,
+                                       res_b, open_b, pw);
+            D_f = g1_linear_comb_cpu({open_prod.commit, open_gr.commit, c.U_ipa},
+                                     {fr_one(), rho, fr_neg(s_f)});
+            delta_f = fr_add(open_prod.blinder, fr_mul(rho, open_gr.blinder));
+        }
+        const UnitSchnorrHProof term_lin = unit_zk_prove_schnorr_h(
+            fs, sk, "mm.term.lin", D_f, delta_f, c.H_blind);
+        append_schnorr_h_bytes(pw, term_lin);
+        emit_framed_record(kRecMatmul, seq_idx, pw.buf, record_stream);
+        return;
+    }
+
     backend.absorb_fr("mm.init-claim", init_claim);
 
     // Quadratic inner-product sumcheck over d_k rounds (MSB-first).
@@ -2497,7 +3679,7 @@ void unit_prove_lookup_range_record_gpu(UnitProverBackend& backend,
                                         std::vector<std::uint8_t>& record_stream) {
     absorb_rec_hdr(backend, kRecLookupRange, seq_idx);
     UnitByteWriter pw;
-    prove_lookup_range_body_gpu(backend, "", query_D, table_N, table_low,
+    prove_lookup_range_body_gpu(backend, seq_idx, 0U, "", query_D, table_N, table_low,
                                 query_view, mult_view, pw);
     emit_framed_record(kRecLookupRange, seq_idx, pw.buf, record_stream);
 }
@@ -2565,33 +3747,177 @@ void unit_prove_lookup_mapping_record_gpu(UnitProverBackend& backend,
     const FrTensor& dev_M = backend.ctx().pub_table_gpu(table_id);
 
     FrTensor T_com(table_N);
-    rp_combine_mapping_table_kernel<<<rp_grid(table_N), 256>>>(
-        T_com.gpu_data, table_low, dev_M.gpu_data, unit_fr_to_fr(r_c), table_N);
-    check_rp_cuda(cudaGetLastError(), "lum combine T launch");
-    check_rp_cuda(cudaDeviceSynchronize(), "lum combine T sync");
-
-    auto q_in_flat = materialize_flat_lookup_query_gpu(backend, query_in_view, query_D);
-    auto q_out_flat = materialize_flat_lookup_query_gpu(backend, query_out_view, query_D);
     FrTensor S_com(query_D);
-    rp_combine_linear_kernel<<<rp_grid(query_D), 256>>>(
-        S_com.gpu_data, q_in_flat->gpu_data, q_out_flat->gpu_data,
-        unit_fr_to_fr(r_c), query_D);
-    check_rp_cuda(cudaGetLastError(), "lum combine S launch");
-    check_rp_cuda(cudaDeviceSynchronize(), "lum combine S sync");
-    q_in_flat.reset();
-    q_out_flat.reset();
+    std::unique_ptr<FrTensor> B_vec;
+    std::unique_ptr<FrTensor> A_vec;
+    {
+        UnitScopedTimer t_lu(backend.timing(), kCatLookup);
+        rp_combine_mapping_table_kernel<<<rp_grid(table_N), 256>>>(
+            T_com.gpu_data, table_low, dev_M.gpu_data, unit_fr_to_fr(r_c), table_N);
+        check_rp_cuda(cudaGetLastError(), "lum combine T launch");
+        check_rp_cuda(cudaDeviceSynchronize(), "lum combine T sync");
 
-    auto B_vec = compute_inv_plus_beta_gpu(T_com, beta, "REC_LOOKUP_MAPPING T_com");
-    auto A_vec = compute_inv_plus_beta_gpu(S_com, beta, "REC_LOOKUP_MAPPING S_com");
+        auto q_in_flat = materialize_flat_lookup_query_gpu(backend, query_in_view, query_D);
+        auto q_out_flat = materialize_flat_lookup_query_gpu(backend, query_out_view, query_D);
+        rp_combine_linear_kernel<<<rp_grid(query_D), 256>>>(
+            S_com.gpu_data, q_in_flat->gpu_data, q_out_flat->gpu_data,
+            unit_fr_to_fr(r_c), query_D);
+        check_rp_cuda(cudaGetLastError(), "lum combine S launch");
+        check_rp_cuda(cudaDeviceSynchronize(), "lum combine S sync");
+        q_in_flat.reset();
+        q_out_flat.reset();
 
-    const std::vector<UnitG1Affine> inv_rows =
-        unit_commit_rows_gpu(backend.ctx().G_col, *A_vec, inv_r, inv_c);
+        B_vec = compute_inv_plus_beta_gpu(T_com, beta, "REC_LOOKUP_MAPPING T_com");
+        A_vec = compute_inv_plus_beta_gpu(S_com, beta, "REC_LOOKUP_MAPPING S_com");
+    }
+
+    std::vector<UnitFr> inv_blinders;
+    std::vector<UnitG1Affine> inv_rows;
+    {
+        UnitScopedTimer t_cm(backend.timing(), kCatCommit);
+        inv_rows = backend.commit_inline_rows(seq_idx, 0U, *A_vec, inv_r, inv_c, &inv_blinders);
+    }
     for (std::uint32_t r = 0; r < inv_r; ++r) {
         backend.absorb_g1_aff96("lum.inv." + std::to_string(r), inv_rows[r]);
     }
 
     const UnitFr alpha = backend.challenge_one("lum.alpha");
     const std::vector<UnitFr> u = backend.challenge("lum.u", K);
+
+    if (backend.is_zk_masked()) {
+        const UnitProverContext& c = backend.ctx();
+        UnitTranscript& fs = backend.transcript_mut();
+        const std::string& sk = backend.blinding_key();
+        const std::uint32_t n = unit_log2_pow2(table_N);
+        const UnitFr alpha_sq_init = fr_sqr(alpha);
+        const UnitFr y_pub = fr_add(alpha, alpha_sq_init);
+
+        UnitZkMaskPoly mask = sample_and_commit_mask_gpu(
+            backend, "lum.mask", UnitMaskKind::Plain, K, 3U, {});
+        const UnitScalarOpening open_h = commit_zk_scalar(backend, "lum.h", mask.hypercube_sum());
+        backend.absorb_g1_aff96("lum.mask.cg", mask.commit);
+        const UnitBatchPoK2BaseProof init_pok = unit_zk_prove_batch_pok2(
+            fs, sk, "lum.init.pok", {open_h}, c.U_ipa, c.H_blind);
+
+        const UnitFr rho = backend.challenge_one("lum.rho");
+        if (fr_is_zero(rho)) {
+            throw UnitProofError("ERR_DEGENERATE_CHALLENGE", "REC_LOOKUP_MAPPING rho == 0");
+        }
+        const UnitFr s_0 = fr_add(y_pub, fr_mul(rho, open_h.value));
+        backend.absorb_fr("lum.s0", s_0);
+        const UnitG1Affine D_0 = g1_linear_comb_cpu({open_h.commit, c.U_ipa},
+                                                    {rho, fr_sub(y_pub, s_0)});
+        const UnitSchnorrHProof init_lin = unit_zk_prove_schnorr_h(
+            fs, sk, "lum.init.lin", D_0, fr_mul(rho, open_h.blinder), c.H_blind);
+
+        const LookupSumcheckOut sc = run_lookup_sumcheck_gpu(
+            backend, "lum.", *A_vec, S_com, *B_vec, T_com, m_vec,
+            alpha, beta, u, &mask, &rho, &s_0);
+
+        const UnitResolvedViewOpening res_in = unit_resolve_flat_view_opening_ctx(
+            query_in_view, backend.meta(query_in_view.tensor_id), sc.v_full, ectx);
+        const UnitResolvedViewOpening res_out = unit_resolve_flat_view_opening_ctx(
+            query_out_view, backend.meta(query_out_view.tensor_id), sc.v_full, ectx);
+        const UnitFr v_qin = eval_view_mle_gpu(backend, query_in_view.tensor_id, res_in);
+        const UnitFr v_qout = eval_view_mle_gpu(backend, query_out_view.tensor_id, res_out);
+        if (fr_add(v_qin, fr_mul(r_c, v_qout)) != sc.terminal[1]) {
+            throw UnitProofError("ERR_LOOKUP_TERMINAL",
+                                 "REC_LOOKUP_MAPPING v1.3 v_qin + r_c*v_qout != S_com(v)");
+        }
+
+        const UnitScalarOpening open_gr = commit_zk_scalar(backend, "lum.gr", mask.eval_at(sc.v_full));
+        const UnitScalarOpening open_A = commit_zk_scalar(backend, "lum.A", sc.terminal[0]);
+        const UnitScalarOpening open_m = commit_zk_scalar(backend, "lum.m", sc.terminal[4]);
+        const UnitScalarOpening open_qin = commit_zk_scalar(backend, "lum.qin", v_qin);
+        const UnitScalarOpening open_qout = commit_zk_scalar(backend, "lum.qout", v_qout);
+        UnitScalarOpening open_S{};
+        open_S.value = sc.terminal[1];
+        open_S.blinder = fr_add(open_qin.blinder, fr_mul(r_c, open_qout.blinder));
+        open_S.commit = g1_linear_comb_cpu({open_qin.commit, open_qout.commit}, {fr_one(), r_c});
+        const UnitScalarOpening open_AS =
+            commit_zk_scalar(backend, "lum.AS", fr_mul(sc.terminal[0], sc.terminal[1]));
+
+        const UnitBatchPoK2BaseProof term_pok = unit_zk_prove_batch_pok2(
+            fs, sk, "lum.term.pok", {open_gr, open_m, open_qin, open_qout}, c.U_ipa, c.H_blind);
+        const UnitPedersenMulProof mulp = unit_zk_prove_pedersen_mul(
+            fs, sk, "lum.term.mul", open_A, open_S, open_AS, c.U_ipa, c.H_blind);
+
+        UnitByteWriter pw;
+        pw.write_u32(query_D);
+        pw.write_u32(table_N);
+        pw.write_u16(table_id);
+        pw.write_u16(0U);
+        query_in_view.serialize(pw);
+        query_out_view.serialize(pw);
+        mult_view.serialize(pw);
+        for (std::uint32_t r = 0; r < inv_r; ++r) pw.write_g1(inv_rows[r]);
+        pw.write_g1(mask.commit);
+        pw.write_g1(open_h.commit);
+        append_pok2_bytes(pw, init_pok);
+        pw.write_fr(s_0);
+        append_schnorr_h_bytes(pw, init_lin);
+        for (std::uint32_t i = 0; i < K; ++i) {
+            for (int j = 0; j < 4; ++j) pw.write_fr(sc.rounds[i][j]);
+        }
+        pw.write_fr(sc.final_claim);
+        pw.write_g1(open_gr.commit);
+        pw.write_g1(open_A.commit);
+        pw.write_g1(open_m.commit);
+        pw.write_g1(open_AS.commit);
+        pw.write_g1(open_qin.commit);
+        pw.write_g1(open_qout.commit);
+        append_pok2_bytes(pw, term_pok);
+        append_pedersen_mul_bytes(pw, mulp);
+
+        prove_mask_combined_opening_cpu(backend, "lum.mask", mask, open_h, open_gr, sc.v_full, pw);
+
+        const std::vector<UnitFr> p_inv_col(
+            sc.v_full.begin(), sc.v_full.begin() + static_cast<std::ptrdiff_t>(d_inv_c));
+        const std::vector<UnitFr> p_inv_row(
+            sc.v_full.begin() + static_cast<std::ptrdiff_t>(d_inv_c), sc.v_full.end());
+        const UnitResolvedViewOpening res_m = unit_resolve_flat_view_opening_ctx(
+            mult_view, backend.meta(mult_view.tensor_id), sc.v2, ectx);
+
+        prove_blind_claim_view_gpu(backend, "lum.open.in", vin48, query_in_view.tensor_id,
+                                   res_in, open_qin, pw);
+        prove_blind_claim_view_gpu(backend, "lum.open.out", vout48, query_out_view.tensor_id,
+                                   res_out, open_qout, pw);
+        {
+            UnitScopedTimer t_op(backend.timing(), kCatOpening);
+            static const char kInlineTag[] = "inline.inv";
+            const UnitIpaProof open_inv = backend.prove_ipa_blind_claim_inline(
+                "lum.open.inv", reinterpret_cast<const std::uint8_t*>(kInlineTag),
+                sizeof(kInlineTag) - 1U, *A_vec, inv_blinders, inv_r, inv_c,
+                p_inv_col, p_inv_row, open_A.commit, open_A.blinder);
+            append_ipa_bytes(pw, open_inv);
+        }
+        prove_blind_claim_view_gpu(backend, "lum.open.m", vm48, mult_view.tensor_id,
+                                   res_m, open_m, pw);
+
+        const UnitLookupTableEval teval =
+            unit_eval_mapping_table(tables, table_id, r_c, beta, sc.v2);
+        const UnitFr a1 = fr_mul(alpha, unit_eval_eq(u, sc.v_full));
+        const std::vector<UnitFr> u_low(u.begin(), u.begin() + static_cast<std::ptrdiff_t>(n));
+        const UnitFr a2 = fr_mul(alpha_sq_init, unit_eval_eq(u_low, sc.v2));
+        const UnitFr r_ratio = fr_mul(fr_from_u64(table_N), fr_inv(fr_from_u64(query_D)));
+
+        const UnitFr c_A = fr_add(fr_mul(a1, beta), fr_one());
+        const UnitFr c_m = fr_neg(fr_mul(r_ratio, teval.B_eval));
+        const UnitFr c_U = fr_sub(
+            fr_mul(fr_mul(fr_mul(r_ratio, a2), teval.B_eval), fr_add(teval.T_eval, beta)),
+            sc.final_claim);
+        const UnitG1Affine D_f = g1_linear_comb_cpu(
+            {open_AS.commit, open_A.commit, open_m.commit, open_gr.commit, c.U_ipa},
+            {a1, c_A, c_m, rho, c_U});
+        const UnitFr delta_f = fr_add(
+            fr_add(fr_mul(a1, open_AS.blinder), fr_mul(c_A, open_A.blinder)),
+            fr_add(fr_mul(c_m, open_m.blinder), fr_mul(rho, open_gr.blinder)));
+        const UnitSchnorrHProof term_lin = unit_zk_prove_schnorr_h(
+            fs, sk, "lum.term.lin", D_f, delta_f, c.H_blind);
+        append_schnorr_h_bytes(pw, term_lin);
+        emit_framed_record(kRecLookupMapping, seq_idx, pw.buf, record_stream);
+        return;
+    }
 
     const LookupSumcheckOut sc = run_lookup_sumcheck_gpu(
         backend, "lum.", *A_vec, S_com, *B_vec, T_com, m_vec, alpha, beta, u);
@@ -2627,9 +3953,9 @@ void unit_prove_lookup_mapping_record_gpu(UnitProverBackend& backend,
     const UnitIpaProof open_out =
         backend.prove_ipa_registered("lum.open.out", query_out_view, res_out.p_col, res_out.p_row);
     static const char kInlineTag[] = "inline.inv";
-    const UnitIpaProof open_inv = backend.prove_ipa_inline(
+    const UnitIpaProof open_inv = backend.prove_ipa_inline_blinded(
         "lum.open.inv", reinterpret_cast<const std::uint8_t*>(kInlineTag),
-        sizeof(kInlineTag) - 1U, *A_vec, inv_r, inv_c, p_inv_col, p_inv_row);
+        sizeof(kInlineTag) - 1U, *A_vec, inv_blinders, inv_r, inv_c, p_inv_col, p_inv_row);
     const UnitIpaProof open_m =
         backend.prove_ipa_registered("lum.open.m", mult_view, res_m.p_col, res_m.p_row);
 
@@ -2700,7 +4026,7 @@ void unit_prove_rescale_record_gpu(UnitProverBackend& backend,
 
     // Sub-body 2: rs.rem.
     const std::int32_t rem_low = -static_cast<std::int32_t>(scale_s >> 1);
-    prove_lookup_range_body_gpu(backend, "rs.rem.", rem_query_D, scale_s, rem_low,
+    prove_lookup_range_body_gpu(backend, seq_idx, 0U, "rs.rem.", rem_query_D, scale_s, rem_low,
                                 rem_query_view, view_direct(rem_mult_tid), pw);
 
     // Sub-body 3: rs.qrec.
@@ -2716,7 +4042,7 @@ void unit_prove_rescale_record_gpu(UnitProverBackend& backend,
     prove_affine_body_gpu(backend, "rs.qrec.", M, N, fr_from_u64(1ULL << 63), qrec_terms, pw);
 
     // Sub-body 4: rs.qlimb.
-    prove_lookup_range_body_gpu(backend, "rs.qlimb.", ql_query_D, 65536U, 0,
+    prove_lookup_range_body_gpu(backend, seq_idx, 1U, "rs.qlimb.", ql_query_D, 65536U, 0,
                                 ql_query_view, view_direct(ql_mult_tid), pw);
 
     emit_framed_record(kRecRescale, seq_idx, pw.buf, record_stream);
@@ -2799,10 +4125,10 @@ void unit_prove_rescale_2limb_record_gpu(UnitProverBackend& backend,
     prove_affine_body_gpu(backend, "rescale.rem_decomp.", M, N,
                           fr_from_u64(524288ULL), rem_terms, pw);
 
-    prove_lookup_range_body_gpu(backend, "rescale.rem_lo.", r_lo_query_D, 65536U, 0,
+    prove_lookup_range_body_gpu(backend, seq_idx, 0U, "rescale.rem_lo.", r_lo_query_D, 65536U, 0,
                                 r_lo_query_view, view_direct(r_lo_mult_tid), pw);
 
-    prove_lookup_range_body_gpu(backend, "rescale.rem_hi.", r_hi_query_D, 16U, 0,
+    prove_lookup_range_body_gpu(backend, seq_idx, 1U, "rescale.rem_hi.", r_hi_query_D, 16U, 0,
                                 r_hi_query_view, view_direct(r_hi_mult_tid), pw);
 
     std::vector<UnitAffineTermSpec> qrec_terms;
@@ -2817,7 +4143,7 @@ void unit_prove_rescale_2limb_record_gpu(UnitProverBackend& backend,
     prove_affine_body_gpu(backend, "rescale.ql_eq.", M, N,
                           fr_from_u64(1ULL << 63), qrec_terms, pw);
 
-    prove_lookup_range_body_gpu(backend, "rescale.ql_range.", ql_query_D, 65536U, 0,
+    prove_lookup_range_body_gpu(backend, seq_idx, 2U, "rescale.ql_range.", ql_query_D, 65536U, 0,
                                 ql_query_view, view_direct(ql_mult_tid), pw);
 
     emit_framed_record(kRecRescale, seq_idx, pw.buf, record_stream);
@@ -2853,6 +4179,10 @@ void unit_prove_embed_row_select_record_gpu(UnitProverBackend& backend,
                                             std::uint32_t D,
                                             std::uint32_t V,
                                             std::vector<std::uint8_t>& record_stream) {
+    if (backend.is_zk_masked()) {
+        throw UnitProofError("ERR_UNEXPECTED_RECORD",
+                             "REC_EMBED_ROW_SELECT is forbidden in VLUNIT v1.3");
+    }
     const UnitEvalContext& ectx = backend.eval_ctx();
     const std::vector<std::uint32_t>* tok_ptr = backend.token_ids_host();
     if (!ectx.is_v11 || tok_ptr == nullptr || tok_ptr->size() != T ||
@@ -2929,9 +4259,26 @@ void unit_prove_embed_row_select_record_gpu(UnitProverBackend& backend,
     static const char kAggPrefix[] = "embed.agg";
     emb_tgt.write_bytes(kAggPrefix, sizeof(kAggPrefix) - 1U);
     emb_tgt.write_u32(embed_tid);
-    const UnitIpaProof open_emb = backend.prove_ipa_inline(
-        "embed.open_emb", emb_tgt.buf.data(), emb_tgt.buf.size(),
-        agg_row, 1U, D, r_col, {});
+    UnitIpaProof open_emb{};
+    const std::vector<UnitFr>* emb_blinders = backend.tensor_blinders(embed_tid);
+    if (emb_blinders != nullptr) {
+        UnitFr agg_rho = fr_zero();
+        for (std::uint32_t t = 0; t < T; ++t) {
+            const std::uint32_t v = (*tok_ptr)[t];
+            if (v >= emb_blinders->size()) {
+                throw UnitProofError("ERR_BOUNDS",
+                                     "REC_EMBED_ROW_SELECT token_id >= embed blinders size");
+            }
+            agg_rho = fr_add(agg_rho, fr_mul(w_pos[t], (*emb_blinders)[v]));
+        }
+        open_emb = backend.prove_ipa_inline_blinded(
+            "embed.open_emb", emb_tgt.buf.data(), emb_tgt.buf.size(),
+            agg_row, std::vector<UnitFr>{agg_rho}, 1U, D, r_col, {});
+    } else {
+        open_emb = backend.prove_ipa_inline(
+            "embed.open_emb", emb_tgt.buf.data(), emb_tgt.buf.size(),
+            agg_row, 1U, D, r_col, {});
+    }
 
     if (open_out.claim != open_emb.claim) {
         throw UnitProofError("ERR_PERM_MISMATCH",

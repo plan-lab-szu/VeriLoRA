@@ -1,6 +1,7 @@
 #include "unit-bls12-381.hpp"
 
 #include "sha256.hpp"
+#include "unit-parallel.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -13,6 +14,11 @@
 #include <mutex>
 #include <system_error>
 #include <thread>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(VERILORA_DISABLE_ADX)
+#include <cpuid.h>
+#include <immintrin.h>
+#define VL_X86_ADX 1
+#endif
 
 namespace verilora_unit {
 namespace {
@@ -117,19 +123,23 @@ inline std::array<u64, N> limbs_sub_raw(const std::array<u64, N>& a,
                                         const std::array<u64, N>& b,
                                         u64& borrow_out) noexcept {
     std::array<u64, N> out{};
-    u64 borrow = 0;
+#if defined(VL_X86_ADX)
+    unsigned char borrow = 0;
     for (std::size_t i = 0; i < N; ++i) {
-        const u128 lhs = static_cast<u128>(a[i]);
-        const u128 rhs = static_cast<u128>(b[i]) + borrow;
-        if (lhs >= rhs) {
-            out[i] = static_cast<u64>(lhs - rhs);
-            borrow = 0;
-        } else {
-            out[i] = static_cast<u64>((static_cast<u128>(1) << 64) + lhs - rhs);
-            borrow = 1;
-        }
+        unsigned long long limb;
+        borrow = _subborrow_u64(borrow, a[i], b[i], &limb);
+        out[i] = limb;
     }
     borrow_out = borrow;
+#else
+    u64 borrow = 0;
+    for (std::size_t i = 0; i < N; ++i) {
+        const u128 diff = static_cast<u128>(a[i]) - b[i] - borrow;
+        out[i] = static_cast<u64>(diff);
+        borrow = static_cast<u64>(diff >> 127);
+    }
+    borrow_out = borrow;
+#endif
     return out;
 }
 
@@ -138,12 +148,21 @@ inline std::array<u64, N> field_add(const std::array<u64, N>& a,
                                     const std::array<u64, N>& b,
                                     const std::array<u64, N>& mod) noexcept {
     std::array<u64, N> sum{};
+#if defined(VL_X86_ADX)
+    unsigned char carry = 0;
+    for (std::size_t i = 0; i < N; ++i) {
+        unsigned long long limb;
+        carry = _addcarry_u64(carry, a[i], b[i], &limb);
+        sum[i] = limb;
+    }
+#else
     u64 carry = 0;
     for (std::size_t i = 0; i < N; ++i) {
         const u128 t = static_cast<u128>(a[i]) + b[i] + carry;
         sum[i] = static_cast<u64>(t);
         carry = static_cast<u64>(t >> 64);
     }
+#endif
     if (carry || limbs_gte(sum, mod)) {
         u64 borrow = 0;
         sum = limbs_sub_raw(sum, mod, borrow);
@@ -158,12 +177,21 @@ inline std::array<u64, N> field_sub(const std::array<u64, N>& a,
     u64 borrow = 0;
     std::array<u64, N> diff = limbs_sub_raw(a, b, borrow);
     if (borrow) {
+#if defined(VL_X86_ADX)
+        unsigned char carry = 0;
+        for (std::size_t i = 0; i < N; ++i) {
+            unsigned long long limb;
+            carry = _addcarry_u64(carry, diff[i], mod[i], &limb);
+            diff[i] = limb;
+        }
+#else
         u64 carry = 0;
         for (std::size_t i = 0; i < N; ++i) {
             const u128 t = static_cast<u128>(diff[i]) + mod[i] + carry;
             diff[i] = static_cast<u64>(t);
             carry = static_cast<u64>(t >> 64);
         }
+#endif
     }
     return diff;
 }
@@ -215,6 +243,109 @@ inline std::array<u64, N> mont_mul(const std::array<u64, N>& a,
         res = limbs_sub_raw(res, mod, borrow);
     }
     return res;
+}
+
+#if defined(VL_X86_ADX)
+// Two independent carry chains for the inner loops of the same CIOS REDC.
+// mulx leaves CF/OF untouched. adcx accumulates low halves, adox high
+// halves one limb up. With inputs < p and p < R/2, each outer iteration
+// ends below 2p. The final limb holds both carries without overflow.
+inline bool has_adx() noexcept {
+    static const bool supported = [] {
+        unsigned a, b, c, d;
+        return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & bit_BMI2) && (b & bit_ADX);
+    }();
+    return supported;
+}
+
+#define VL_PRODUCT(base, offset, x, y) \
+    "mulxq " #offset "(%[" #base "]), %[lo], %[hi]\n\t" \
+    "adcxq %[lo], %[" #x "]\n\t" \
+    "adoxq %[hi], %[" #y "]\n\t"
+#define VL_ROW6(base, q0, q1, q2, q3, q4, q5, q6) \
+    VL_PRODUCT(base, 0, q0, q1) \
+    VL_PRODUCT(base, 8, q1, q2) \
+    VL_PRODUCT(base, 16, q2, q3) \
+    VL_PRODUCT(base, 24, q3, q4) \
+    VL_PRODUCT(base, 32, q4, q5) \
+    VL_PRODUCT(base, 40, q5, q6) \
+    "adcxq %[z], %[" #q6 "]\n\t" \
+    "adoxq %[z], %[" #q6 "]\n\t"
+#define VL_ROW4(base, q0, q1, q2, q3, q4) \
+    VL_PRODUCT(base, 0, q0, q1) \
+    VL_PRODUCT(base, 8, q1, q2) \
+    VL_PRODUCT(base, 16, q2, q3) \
+    VL_PRODUCT(base, 24, q3, q4) \
+    "adcxq %[z], %[" #q4 "]\n\t" \
+    "adoxq %[z], %[" #q4 "]\n\t"
+#define VL_STEP(row, offset, first, last, ...) \
+    "movq " #offset "(%[bp]), %%rdx\n\t" \
+    "xorq %[" #last "], %[" #last "]\n\t" \
+    row(ap, __VA_ARGS__) \
+    "movq %[" #first "], %%rdx\n\t" \
+    "imulq %[inv], %%rdx\n\t" \
+    "xorl %k[z], %k[z]\n\t" \
+    row(mp, __VA_ARGS__)
+
+__attribute__((noinline)) U384 fp_mont_mul_adx(const U384& a, const U384& b) noexcept {
+    u64 v0 = 0, v1 = 0, v2 = 0, v3 = 0, v4 = 0, v5 = 0, v6, lo, hi, z, digit;
+    // Each step zeros the low limb. Rotate register names to divide by 2^64.
+    __asm__(
+        "xorl %k[z], %k[z]\n\t"
+        VL_STEP(VL_ROW6,  0, v0, v6, v0, v1, v2, v3, v4, v5, v6)
+        VL_STEP(VL_ROW6,  8, v1, v0, v1, v2, v3, v4, v5, v6, v0)
+        VL_STEP(VL_ROW6, 16, v2, v1, v2, v3, v4, v5, v6, v0, v1)
+        VL_STEP(VL_ROW6, 24, v3, v2, v3, v4, v5, v6, v0, v1, v2)
+        VL_STEP(VL_ROW6, 32, v4, v3, v4, v5, v6, v0, v1, v2, v3)
+        VL_STEP(VL_ROW6, 40, v5, v4, v5, v6, v0, v1, v2, v3, v4)
+        : [v0] "+&r"(v0), [v1] "+&r"(v1), [v2] "+&r"(v2), [v3] "+&r"(v3),
+          [v4] "+&r"(v4), [v5] "+&r"(v5), [v6] "=&r"(v6), [z] "=&r"(z),
+          [lo] "=&r"(lo), [hi] "=&r"(hi), "=&d"(digit)
+        : [ap] "r"(a.data()), [bp] "r"(b.data()), [mp] "r"(kFpMod.data()),
+          [inv] "m"(kFpInv64)
+        : "cc", "memory");
+    U384 out{{v6, v0, v1, v2, v3, v4}};
+    if (limbs_gte(out, kFpMod)) {
+        u64 borrow = 0;
+        out = limbs_sub_raw(out, kFpMod, borrow);
+    }
+    return out;
+}
+
+__attribute__((noinline)) U256 fr_mont_mul_adx(const U256& a, const U256& b) noexcept {
+    u64 v0 = 0, v1 = 0, v2 = 0, v3 = 0, v4, lo, hi, z, digit;
+    // Each step zeros the low limb. Rotate register names to divide by 2^64.
+    __asm__(
+        "xorl %k[z], %k[z]\n\t"
+        VL_STEP(VL_ROW4,  0, v0, v4, v0, v1, v2, v3, v4)
+        VL_STEP(VL_ROW4,  8, v1, v0, v1, v2, v3, v4, v0)
+        VL_STEP(VL_ROW4, 16, v2, v1, v2, v3, v4, v0, v1)
+        VL_STEP(VL_ROW4, 24, v3, v2, v3, v4, v0, v1, v2)
+        : [v0] "+&r"(v0), [v1] "+&r"(v1), [v2] "+&r"(v2), [v3] "+&r"(v3),
+          [v4] "=&r"(v4), [z] "=&r"(z),
+          [lo] "=&r"(lo), [hi] "=&r"(hi), "=&d"(digit)
+        : [ap] "r"(a.data()), [bp] "r"(b.data()), [mp] "r"(kFrMod.data()),
+          [inv] "m"(kFrInv64)
+        : "cc", "memory");
+    U256 out{{v4, v0, v1, v2}};
+    if (limbs_gte(out, kFrMod)) {
+        u64 borrow = 0;
+        out = limbs_sub_raw(out, kFrMod, borrow);
+    }
+    return out;
+}
+
+#undef VL_STEP
+#undef VL_ROW4
+#undef VL_ROW6
+#undef VL_PRODUCT
+#endif
+
+inline U256 fr_mont_mul(const U256& a, const U256& b) noexcept {
+#if defined(VL_X86_ADX)
+    if (has_adx()) return fr_mont_mul_adx(a, b);
+#endif
+    return mont_mul(a, b, kFrMod, kFrInv64);
 }
 
 template <std::size_t N>
@@ -272,12 +403,12 @@ inline UnitFp u384_to_fp(const U384& a) noexcept {
 }
 
 inline U256 fr_to_mont(const U256& a) noexcept {
-    return mont_mul(a, kFrR2, kFrMod, kFrInv64);
+    return fr_mont_mul(a, kFrR2);
 }
 
 inline U256 fr_from_mont(const U256& a) noexcept {
     constexpr U256 kOne = {{1ULL, 0ULL, 0ULL, 0ULL}};
-    return mont_mul(a, kOne, kFrMod, kFrInv64);
+    return fr_mont_mul(a, kOne);
 }
 
 inline U384 fp_to_mont(const U384& a) noexcept {
@@ -301,12 +432,19 @@ inline U384 fp_mont_neg(const U384& a) noexcept {
     return field_neg(a, kFpMod);
 }
 
+
 inline U384 fp_mont_mul(const U384& a, const U384& b) noexcept {
+#if defined(VL_X86_ADX)
+    if (has_adx()) return fp_mont_mul_adx(a, b);
+#endif
     return mont_mul(a, b, kFpMod, kFpInv64);
 }
 
 // Specialized 6-limb BLS12-381 Fp Montgomery squaring (21 + 36 = 57 muls vs 72 in mont_mul).
 inline U384 fp_mont_sqr(const U384& a) noexcept {
+#if defined(VL_X86_ADX)
+    if (has_adx()) return fp_mont_mul_adx(a, a);
+#endif
     u64 r[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
     // 1. Off-diagonal products a[i] * a[j] for 0 <= i < j < 6 (15 muls).
@@ -445,9 +583,7 @@ inline JacMont jac_double(const JacMont& p) noexcept {
     const U384 a = fp_mont_sqr(p.x);
     const U384 b = fp_mont_sqr(p.y);
     U384 c = fp_mont_sqr(b);
-    const U384 xb = fp_mont_add(p.x, b);
-    U384 d = fp_mont_sub(fp_mont_sub(fp_mont_sqr(xb), a), c);
-    d = fp_mont_double(d);
+    const U384 d = fp_mont_double(fp_mont_double(fp_mont_mul(p.x, b)));
     const U384 e = fp_mont_add(fp_mont_double(a), a);
     const U384 f = fp_mont_sqr(e);
     JacMont out{};
@@ -458,7 +594,8 @@ inline JacMont jac_double(const JacMont& p) noexcept {
     return out;
 }
 
-// Short Weierstrass Jacobian addition (add-2007-bl).
+// Unscaled Jacobian addition. With H=U2-U1 and r=S2-S1 the result
+// uses Z3=H*Z1*Z2. No factors of 2 need to be introduced and cancelled.
 inline JacMont jac_add(const JacMont& a, const JacMont& b) noexcept {
     if (jac_is_inf(a)) return b;
     if (jac_is_inf(b)) return a;
@@ -466,23 +603,21 @@ inline JacMont jac_add(const JacMont& a, const JacMont& b) noexcept {
     const U384 z2z2 = fp_mont_sqr(b.z);
     const U384 u1 = fp_mont_mul(a.x, z2z2);
     const U384 u2 = fp_mont_mul(b.x, z1z1);
-    U384 s1 = fp_mont_mul(fp_mont_mul(a.y, b.z), z2z2);
+    const U384 s1 = fp_mont_mul(fp_mont_mul(a.y, b.z), z2z2);
     const U384 s2 = fp_mont_mul(fp_mont_mul(b.y, a.z), z1z1);
     if (u1 == u2) {
         if (s1 == s2) return jac_double(a);
         return jac_inf();
     }
     const U384 h = fp_mont_sub(u2, u1);
-    const U384 i = fp_mont_sqr(fp_mont_double(h));
+    const U384 i = fp_mont_sqr(h);
     const U384 j = fp_mont_mul(h, i);
-    const U384 r_v = fp_mont_double(fp_mont_sub(s2, s1));
+    const U384 r_v = fp_mont_sub(s2, s1);
     const U384 v = fp_mont_mul(u1, i);
     JacMont out{};
     out.x = fp_mont_sub(fp_mont_sub(fp_mont_sub(fp_mont_sqr(r_v), j), v), v);
-    s1 = fp_mont_double(fp_mont_mul(s1, j));
-    out.y = fp_mont_sub(fp_mont_mul(fp_mont_sub(v, out.x), r_v), s1);
-    const U384 zsum = fp_mont_add(a.z, b.z);
-    out.z = fp_mont_mul(fp_mont_sub(fp_mont_sub(fp_mont_sqr(zsum), z1z1), z2z2), h);
+    out.y = fp_mont_sub(fp_mont_mul(fp_mont_sub(v, out.x), r_v), fp_mont_mul(s1, j));
+    out.z = fp_mont_mul(fp_mont_mul(a.z, b.z), h);
     return out;
 }
 
@@ -497,17 +632,14 @@ inline JacMont jac_add_mixed(const JacMont& a, const U384& bx, const U384& by) n
         return jac_inf();
     }
     const U384 h = fp_mont_sub(u2, a.x);
-    const U384 hh = fp_mont_sqr(h);
-    const U384 i = fp_mont_double(fp_mont_double(hh));
+    const U384 i = fp_mont_sqr(h);
     const U384 j = fp_mont_mul(h, i);
-    const U384 r_v = fp_mont_double(fp_mont_sub(s2, a.y));
+    const U384 r_v = fp_mont_sub(s2, a.y);
     const U384 v = fp_mont_mul(a.x, i);
     JacMont out{};
     out.x = fp_mont_sub(fp_mont_sub(fp_mont_sub(fp_mont_sqr(r_v), j), v), v);
-    const U384 y1j = fp_mont_double(fp_mont_mul(a.y, j));
-    out.y = fp_mont_sub(fp_mont_mul(fp_mont_sub(v, out.x), r_v), y1j);
-    const U384 zh = fp_mont_add(a.z, h);
-    out.z = fp_mont_sub(fp_mont_sub(fp_mont_sqr(zh), z1z1), hh);
+    out.y = fp_mont_sub(fp_mont_mul(fp_mont_sub(v, out.x), r_v), fp_mont_mul(a.y, j));
+    out.z = fp_mont_mul(a.z, h);
     return out;
 }
 
@@ -807,6 +939,10 @@ inline std::uint32_t extract_window(const U256& s, unsigned bit_offset,
 
 // ---- Fr implementation ----
 
+void unit_parallel_for(std::size_t count, const std::function<void(std::size_t)>& fn) {
+    PersistentCpuPool::instance().parallel_for(count, fn);
+}
+
 UnitFr fr_zero() noexcept { return UnitFr{}; }
 
 UnitFr fr_one() noexcept {
@@ -862,7 +998,7 @@ UnitFr fr_from_wide_be64(const std::uint8_t bytes[64]) noexcept {
         c[0] = read_be64(bytes + chunk * 16 + 8);
         const U256 c_mont = fr_to_mont(c);
         acc_mont = field_add(
-            mont_mul(acc_mont, kFrB128Mont, kFrMod, kFrInv64),
+            fr_mont_mul(acc_mont, kFrB128Mont),
             c_mont, kFrMod);
     }
     return u256_to_fr(fr_from_mont(acc_mont));
@@ -881,9 +1017,9 @@ UnitFr fr_neg(const UnitFr& a) noexcept {
 }
 
 UnitFr fr_mul(const UnitFr& a, const UnitFr& b) noexcept {
+    // REDC((aR) b) is already in standard representation.
     const U256 am = fr_to_mont(fr_to_u256(a));
-    const U256 bm = fr_to_mont(fr_to_u256(b));
-    return u256_to_fr(fr_from_mont(mont_mul(am, bm, kFrMod, kFrInv64)));
+    return u256_to_fr(fr_mont_mul(am, fr_to_u256(b)));
 }
 
 UnitFr fr_sqr(const UnitFr& a) noexcept { return fr_mul(a, a); }
@@ -896,6 +1032,56 @@ UnitFr fr_inv(const UnitFr& a) {
     const U256 am = fr_to_mont(fr_to_u256(a));
     const U256 inv_m = mont_pow(am, kFrExpRMinus2, kFrR, kFrMod, kFrInv64);
     return u256_to_fr(fr_from_mont(inv_m));
+}
+
+UnitFr fr_reciprocal_range_mle(const UnitFr& first, const std::vector<UnitFr>& point) {
+    const std::size_t bits = point.size();
+    if (!bits || bits > 26U) {
+        throw UnitProofError("ERR_BOUNDS", "reciprocal range dimension out of bounds");
+    }
+    // Keep each subtree as a single fraction in Montgomery form. Interpolating
+    // a/b and c/d gives (ad + u*(bc-ad)) / bd. Never cancel a denominator.
+    struct Fraction { U256 num, den; };
+    std::array<U256, 26> u;
+    for (std::size_t k = 0; k < bits; ++k) u[k] = fr_to_mont(fr_to_u256(point[k]));
+    auto merge = [&](const Fraction& a, const Fraction& b, std::size_t k) {
+        const U256 left = fr_mont_mul(a.num, b.den);
+        const U256 right = fr_mont_mul(b.num, a.den);
+        const U256 delta = fr_mont_mul(u[k], field_sub(right, left, kFrMod));
+        return Fraction{field_add(left, delta, kFrMod),
+                        fr_mont_mul(a.den, b.den)};
+    };
+    const std::size_t chunk_bits = bits <= 12 ? bits : std::max<std::size_t>(12, bits - 4);
+    const std::size_t chunk_len = std::size_t{1} << chunk_bits;
+    const std::size_t chunks = std::size_t{1} << (bits - chunk_bits);
+    std::array<Fraction, 16> roots;
+    PersistentCpuPool::instance().parallel_for(chunks, [&](std::size_t t) {
+        std::array<Fraction, 26> stack;
+        U256 x = fr_to_mont(fr_to_u256(fr_add(first, fr_from_u64(t * chunk_len))));
+        for (std::size_t i = 0; i < chunk_len; i += 2) {
+            // Adjacent denominators x,x+1 give (x+1-u[0]) / (x*(x+1)).
+            const U256 y = field_add(x, kFrR, kFrMod);
+            Fraction f{field_sub(y, u[0], kFrMod), fr_mont_mul(x, y)};
+            std::size_t k = 1;
+            while ((i >> k) & 1U) {
+                f = merge(stack[k - 1], f, k);
+                ++k;
+            }
+            stack[k - 1] = f;
+            x = field_add(y, kFrR, kFrMod);
+        }
+        roots[t] = stack[chunk_bits - 1];
+    });
+    for (std::size_t k = chunk_bits; k < bits; ++k) {
+        for (std::size_t i = 0; i < (std::size_t{1} << (bits - k - 1)); ++i) {
+            roots[i] = merge(roots[2*i], roots[2*i + 1], k);
+        }
+    }
+    if (limbs_is_zero(roots[0].den)) {
+        throw UnitProofError("ERR_LOOKUP_ZERO_DENOM", "range table denominator T[i] + beta == 0");
+    }
+    const U256 inv = mont_pow(roots[0].den, kFrExpRMinus2, kFrR, kFrMod, kFrInv64);
+    return u256_to_fr(fr_from_mont(fr_mont_mul(roots[0].num, inv)));
 }
 
 std::string fr_to_hex(const UnitFr& a) {
@@ -965,8 +1151,7 @@ UnitFp fp_neg(const UnitFp& a) noexcept {
 
 UnitFp fp_mul(const UnitFp& a, const UnitFp& b) noexcept {
     const U384 am = fp_to_mont(fp_to_u384(a));
-    const U384 bm = fp_to_mont(fp_to_u384(b));
-    return u384_to_fp(fp_from_mont(fp_mont_mul(am, bm)));
+    return u384_to_fp(fp_mont_mul(am, fp_to_u384(b)));
 }
 
 UnitFp fp_sqr(const UnitFp& a) noexcept { return fp_mul(a, a); }
@@ -1041,6 +1226,16 @@ bool g1_is_in_subgroup(const UnitG1Affine& point) noexcept {
     return g1_mont_is_in_subgroup_on_curve(xm, ym);
 }
 
+namespace {
+// Points recur across an IPA, its encoding, and subsequent records. Only cache
+// finite points that have passed the full check. The index is not a fingerprint:
+// a hit requires both full coordinates, even on collisions.
+UnitG1Affine& validation_slot(const UnitG1Affine& p) noexcept {
+    static thread_local std::array<UnitG1Affine, 256> checked{};
+    return checked[p.x.limbs[0] & 255U];
+}
+}  // namespace
+
 void g1_validate_or_throw(const UnitG1Affine& point) {
     if (!fp_is_canonical(point.x) || !fp_is_canonical(point.y)) {
         throw UnitProofError("ERR_NONCANONICAL_FP",
@@ -1053,6 +1248,8 @@ void g1_validate_or_throw(const UnitG1Affine& point) {
         }
         return;
     }
+    auto& checked = validation_slot(point);
+    if (checked == point) return;
     // Single-pass Montgomery conversion + curve equation + prime-order subgroup check.
     const U384 xm = fp_to_mont(fp_to_u384(point.x));
     const U384 ym = fp_to_mont(fp_to_u384(point.y));
@@ -1066,6 +1263,13 @@ void g1_validate_or_throw(const UnitG1Affine& point) {
         throw UnitProofError("ERR_POINT_NOT_IN_SUBGROUP",
                              "G1 point failed prime-order subgroup check");
     }
+    checked = point;
+}
+
+void g1_validate_batch_or_throw(const std::vector<UnitG1Affine>& points) {
+    unit_parallel_for(points.size(), [&](std::size_t i) {
+        g1_validate_or_throw(points[i]);
+    });
 }
 
 UnitG1Affine g1_from_bytes_aff96(const std::uint8_t bytes[96]) {
@@ -1096,20 +1300,8 @@ std::vector<UnitG1Affine> g1_batch_from_bytes_aff96(const std::uint8_t* bytes,
     if (!bytes) {
         throw UnitProofError("ERR_BOUNDS", "null G1 affine batch pointer");
     }
-    if (count < 4U) {
-        for (std::size_t i = 0; i < count; ++i) {
-            out[i] = g1_from_bytes_aff96(bytes + i * 96U);
-        }
-        return out;
-    }
-    PersistentCpuPool& pool = PersistentCpuPool::instance();
-    const std::size_t chunks = std::min(pool.max_parallelism(), count);
-    pool.parallel_for(chunks, [&](std::size_t t) {
-        const std::size_t begin = (count * t) / chunks;
-        const std::size_t end = (count * (t + 1U)) / chunks;
-        for (std::size_t i = begin; i < end; ++i) {
-            out[i] = g1_from_bytes_aff96(bytes + i * 96U);
-        }
+    unit_parallel_for(count, [&](std::size_t i) {
+        out[i] = g1_from_bytes_aff96(bytes + i * 96U);
     });
     return out;
 }
@@ -1262,6 +1454,45 @@ std::vector<UnitG1Affine> g1_batch_from_mont_jacobian_checked(
     return out;
 }
 
+namespace {
+JacMont checked_mont_window(const UnitMontJacobian& cur_in) {
+    UnitFp xm{}, ym{}, zm{};
+    for (std::size_t i = 0; i < 12; ++i) {
+        xm.limbs[i] = cur_in.x[i];
+        ym.limbs[i] = cur_in.y[i];
+        zm.limbs[i] = cur_in.z[i];
+    }
+    if (!fp_is_canonical(xm) || !fp_is_canonical(ym) || !fp_is_canonical(zm)) {
+        throw UnitProofError("ERR_NONCANONICAL_FP",
+                             "non-canonical base field element");
+    }
+    const U384 xu = fp_to_u384(xm);
+    const U384 yu = fp_to_u384(ym);
+    const U384 zu = fp_to_u384(zm);
+    if (limbs_is_zero(zu)) {
+        if (limbs_is_zero(xu) && yu == kFpR) {
+            return jac_inf();
+        }
+        throw UnitProofError(
+            "ERR_POINT_NOT_ON_CURVE",
+            "non-canonical Jacobian infinity representation");
+    }
+    const U384 lhs = fp_mont_sqr(yu);
+    const U384 x2 = fp_mont_sqr(xu);
+    const U384 x3 = fp_mont_mul(x2, xu);
+    const U384 z2 = fp_mont_sqr(zu);
+    const U384 z4 = fp_mont_sqr(z2);
+    const U384 z6 = fp_mont_mul(z4, z2);
+    const U384 rhs = fp_mont_add(x3, fp_mont_mul(kFpFourMont, z6));
+    if (lhs != rhs) {
+        throw UnitProofError(
+            "ERR_POINT_NOT_ON_CURVE",
+            "Montgomery Jacobian window point is not on G1 curve");
+    }
+    return JacMont{xu, yu, zu};
+}
+}  // namespace
+
 UnitG1Affine g1_combine_mont_jacobian_windows_checked(
     const UnitMontJacobian* windows,
     std::size_t count,
@@ -1278,7 +1509,6 @@ UnitG1Affine g1_combine_mont_jacobian_windows_checked(
             "g1_combine_mont_jacobian_windows_checked null windows pointer");
     }
 
-    const U384 four_m = fp_mont_double(fp_mont_double(kFpR));
     JacMont acc = jac_inf();
     for (std::size_t w = count; w > 0U; --w) {
         if (w < count && !jac_is_inf(acc)) {
@@ -1287,40 +1517,7 @@ UnitG1Affine g1_combine_mont_jacobian_windows_checked(
             }
         }
         const UnitMontJacobian& cur_in = windows[w - 1U];
-        UnitFp xm{}, ym{}, zm{};
-        for (std::size_t i = 0; i < 12; ++i) {
-            xm.limbs[i] = cur_in.x[i];
-            ym.limbs[i] = cur_in.y[i];
-            zm.limbs[i] = cur_in.z[i];
-        }
-        if (!fp_is_canonical(xm) || !fp_is_canonical(ym) || !fp_is_canonical(zm)) {
-            throw UnitProofError("ERR_NONCANONICAL_FP",
-                                 "non-canonical base field element");
-        }
-        const U384 xu = fp_to_u384(xm);
-        const U384 yu = fp_to_u384(ym);
-        const U384 zu = fp_to_u384(zm);
-        if (limbs_is_zero(zu)) {
-            if (limbs_is_zero(xu) && yu == kFpR) {
-                continue;
-            }
-            throw UnitProofError(
-                "ERR_POINT_NOT_ON_CURVE",
-                "non-canonical Jacobian infinity representation");
-        }
-        const U384 lhs = fp_mont_sqr(yu);
-        const U384 x2 = fp_mont_sqr(xu);
-        const U384 x3 = fp_mont_mul(x2, xu);
-        const U384 z2 = fp_mont_sqr(zu);
-        const U384 z4 = fp_mont_sqr(z2);
-        const U384 z6 = fp_mont_mul(z4, z2);
-        const U384 rhs = fp_mont_add(x3, fp_mont_mul(four_m, z6));
-        if (lhs != rhs) {
-            throw UnitProofError(
-                "ERR_POINT_NOT_ON_CURVE",
-                "Montgomery Jacobian window point is not on G1 curve");
-        }
-        acc = jac_add(acc, JacMont{xu, yu, zu});
+        acc = jac_add(acc, checked_mont_window(cur_in));
     }
     const UnitG1Affine affine = jac_to_affine(acc);
     g1_validate_or_throw(affine);
@@ -1333,7 +1530,9 @@ JacMont combine_windows_with_uprime_jac(const UnitMontJacobian* windows,
                                         std::size_t count,
                                         unsigned window_bits,
                                         const UnitIpaUPrimeTable& tbl,
-                                        const U256& scalar_u256) {
+                                        const U256& scalar_u256,
+                                        const UnitIpaUPrimeTable* blind_tbl,
+                                        const U256* blind_u256) {
     if (window_bits != 3U && window_bits != 4U) {
         throw UnitProofError("ERR_BOUNDS",
                              "g1_combine_ipa_lr_checked requires window_bits in {3, 4}");
@@ -1347,8 +1546,10 @@ JacMont combine_windows_with_uprime_jac(const UnitMontJacobian* windows,
         throw UnitProofError("ERR_BOUNDS",
                              "g1_combine_ipa_lr_checked null windows pointer");
     }
-    const U384 four_m = kFpFourMont;
     const bool use_uprime = tbl.valid && !limbs_is_zero(scalar_u256);
+    const bool use_blind =
+        (blind_tbl != nullptr && blind_u256 != nullptr &&
+         blind_tbl->valid && !limbs_is_zero(*blind_u256));
     JacMont acc = jac_inf();
     for (std::size_t w = count; w > 0U; --w) {
         if (w < count && !jac_is_inf(acc)) {
@@ -1360,73 +1561,40 @@ JacMont combine_windows_with_uprime_jac(const UnitMontJacobian* windows,
             }
         }
         const std::size_t idx = w - 1U;
-        const UnitMontJacobian& cur_in = windows[idx];
-        UnitFp xm{}, ym{}, zm{};
-        for (std::size_t i = 0; i < 12; ++i) {
-            xm.limbs[i] = cur_in.x[i];
-            ym.limbs[i] = cur_in.y[i];
-            zm.limbs[i] = cur_in.z[i];
-        }
-        if (!fp_is_canonical(xm) || !fp_is_canonical(ym) || !fp_is_canonical(zm)) {
-            throw UnitProofError("ERR_NONCANONICAL_FP",
-                                 "non-canonical base field element");
-        }
-        const U384 xu = fp_to_u384(xm);
-        const U384 yu = fp_to_u384(ym);
-        const U384 zu = fp_to_u384(zm);
-        if (limbs_is_zero(zu)) {
-            if (!(limbs_is_zero(xu) && yu == kFpR)) {
-                throw UnitProofError(
-                    "ERR_POINT_NOT_ON_CURVE",
-                    "non-canonical Jacobian infinity representation");
-            }
-        } else {
-            const U384 lhs = fp_mont_sqr(yu);
-            const U384 x2 = fp_mont_sqr(xu);
-            const U384 x3 = fp_mont_mul(x2, xu);
-            const U384 z2 = fp_mont_sqr(zu);
-            const U384 z4 = fp_mont_sqr(z2);
-            const U384 z6 = fp_mont_mul(z4, z2);
-            const U384 rhs = fp_mont_add(x3, fp_mont_mul(four_m, z6));
-            if (lhs != rhs) {
-                throw UnitProofError(
-                    "ERR_POINT_NOT_ON_CURVE",
-                    "Montgomery Jacobian window point is not on G1 curve");
-            }
-            acc = jac_add(acc, JacMont{xu, yu, zu});
-        }
-        if (use_uprime) {
+        acc = jac_add(acc, checked_mont_window(windows[idx]));
+        auto add_table_window = [&](const UnitIpaUPrimeTable& t, const U256& s) {
             if (window_bits == 3U) {
                 const unsigned bit_off = static_cast<unsigned>(idx * 3U);
                 if (bit_off < 256U) {
                     const unsigned width = std::min<unsigned>(3U, 256U - bit_off);
-                    const std::uint32_t digit = extract_window(scalar_u256, bit_off, width);
+                    const std::uint32_t digit = extract_window(s, bit_off, width);
                     if (digit != 0U) {
-                        acc = jac_add_mixed(acc, tbl.x_mont[digit - 1U], tbl.y_mont[digit - 1U]);
+                        acc = jac_add_mixed(acc, t.x_mont[digit - 1U], t.y_mont[digit - 1U]);
                     }
                 }
             } else if (idx < 64U) {
                 // Non-propagating signed 4-bit Booth digit in [-8, +8]:
                 // carry_in = bit(4*idx - 1), valid for every canonical 0 <= s < r < 2^255.
                 const unsigned bit_off = static_cast<unsigned>(idx * 4U);
-                const int u_k = static_cast<int>(extract_window(scalar_u256, bit_off, 4U));
+                const int u_k = static_cast<int>(extract_window(s, bit_off, 4U));
                 const int carry_in = (idx == 0U)
                                          ? 0
-                                         : static_cast<int>(
-                                               extract_window(scalar_u256, bit_off - 1U, 1U));
+                                         : static_cast<int>(extract_window(s, bit_off - 1U, 1U));
                 const int raw = u_k + carry_in;
                 const int digit = (u_k >= 8) ? (raw - 16) : raw;
                 if (digit > 0) {
                     acc = jac_add_mixed(
-                        acc, tbl.x_mont[static_cast<std::size_t>(digit - 1)],
-                        tbl.y_mont[static_cast<std::size_t>(digit - 1)]);
+                        acc, t.x_mont[static_cast<std::size_t>(digit - 1)],
+                        t.y_mont[static_cast<std::size_t>(digit - 1)]);
                 } else if (digit < 0) {
                     acc = jac_add_mixed(
-                        acc, tbl.x_mont[static_cast<std::size_t>(-digit - 1)],
-                        tbl.neg_y_mont[static_cast<std::size_t>(-digit - 1)]);
+                        acc, t.x_mont[static_cast<std::size_t>(-digit - 1)],
+                        t.neg_y_mont[static_cast<std::size_t>(-digit - 1)]);
                 }
             }
-        }
+        };
+        if (use_uprime) add_table_window(tbl, scalar_u256);
+        if (use_blind) add_table_window(*blind_tbl, *blind_u256);
     }
     return acc;
 }
@@ -1476,20 +1644,42 @@ void g1_combine_ipa_lr_checked(const UnitMontJacobian* win_l,
                                const UnitFr& c_l,
                                const UnitFr& c_r,
                                UnitG1Affine& L_out,
-                               UnitG1Affine& R_out) {
+                               UnitG1Affine& R_out,
+                               const UnitIpaUPrimeTable* blind_tbl,
+                               const UnitFr* b_l,
+                               const UnitFr* b_r) {
     if (!fr_is_canonical(c_l) || !fr_is_canonical(c_r)) {
         throw UnitProofError("ERR_NONCANONICAL_FR",
                              "non-canonical Fr scalar in g1_combine_ipa_lr_checked");
     }
+    if ((b_l != nullptr && !fr_is_canonical(*b_l)) ||
+        (b_r != nullptr && !fr_is_canonical(*b_r))) {
+        throw UnitProofError("ERR_NONCANONICAL_FR",
+                             "non-canonical blinder scalar in g1_combine_ipa_lr_checked");
+    }
     const U256 cl_u = fr_to_u256(c_l);
     const U256 cr_u = fr_to_u256(c_r);
+    U256 bl_u{};
+    U256 br_u{};
+    const U256* bl_ptr = nullptr;
+    const U256* br_ptr = nullptr;
+    if (blind_tbl != nullptr && b_l != nullptr) {
+        bl_u = fr_to_u256(*b_l);
+        bl_ptr = &bl_u;
+    }
+    if (blind_tbl != nullptr && b_r != nullptr) {
+        br_u = fr_to_u256(*b_r);
+        br_ptr = &br_u;
+    }
     JacMont acc_l{}, acc_r{};
     PersistentCpuPool& pool = PersistentCpuPool::instance();
     pool.parallel_for(2U, [&](std::size_t side) {
         if (side == 0U) {
-            acc_l = combine_windows_with_uprime_jac(win_l, count, window_bits, uprime_tbl, cl_u);
+            acc_l = combine_windows_with_uprime_jac(
+                win_l, count, window_bits, uprime_tbl, cl_u, blind_tbl, bl_ptr);
         } else {
-            acc_r = combine_windows_with_uprime_jac(win_r, count, window_bits, uprime_tbl, cr_u);
+            acc_r = combine_windows_with_uprime_jac(
+                win_r, count, window_bits, uprime_tbl, cr_u, blind_tbl, br_ptr);
         }
     });
 
@@ -1520,6 +1710,7 @@ void g1_combine_ipa_lr_checked(const UnitMontJacobian* win_l,
     pool.parallel_for(2U, [&](std::size_t side) {
         g1_validate_or_throw(side == 0U ? L_out : R_out);
     });
+    if (!R_out.infinity) validation_slot(R_out) = R_out;
 }
 
 void g1_to_mont_jacobian(const UnitG1Affine& point,
@@ -1558,12 +1749,166 @@ UnitG1Affine g1_add(const UnitG1Affine& a, const UnitG1Affine& b) noexcept {
                                        fp_to_mont(fp_to_u384(b.y))));
 }
 
+namespace {
+
+struct FixedBase8Table {
+    UnitG1Affine base{};
+    std::vector<U384> x_mont;  // 32 * 255 entries: window w, digit d in [1..255] -> w*255 + (d-1)
+    std::vector<U384> y_mont;
+
+    explicit FixedBase8Table(const UnitG1Affine& pt) : base(pt), x_mont(32U * 255U), y_mont(32U * 255U) {
+        std::vector<JacMont> jac(32U * 255U);
+        JacMont cur_base = affine_to_jac(pt);
+        for (unsigned w = 0; w < 32U; ++w) {
+            const std::size_t off = static_cast<std::size_t>(w) * 255U;
+            jac[off] = cur_base;
+            for (unsigned d = 1U; d < 255U; ++d) {
+                jac[off + d] = jac_add(jac[off + d - 1U], cur_base);
+            }
+            if (w + 1U < 32U) {
+                cur_base = jac_add(jac[off + 254U], cur_base);  // 256 * cur_base == 2^8 * cur_base
+            }
+        }
+        // Single Montgomery batch inversion across all 8,160 points.
+        const std::size_t total = jac.size();
+        std::vector<U384> prefix(total);
+        U384 prod = kFpR;
+        for (std::size_t i = 0; i < total; ++i) {
+            prod = fp_mont_mul(prod, jac[i].z);
+            prefix[i] = prod;
+        }
+        U384 inv_acc = fp_mont_inv(prod);
+        for (std::size_t i = total; i-- > 0;) {
+            const U384 z_inv = (i > 0U) ? fp_mont_mul(prefix[i - 1U], inv_acc) : inv_acc;
+            inv_acc = fp_mont_mul(inv_acc, jac[i].z);
+            const U384 z_inv2 = fp_mont_sqr(z_inv);
+            const U384 z_inv3 = fp_mont_mul(z_inv2, z_inv);
+            x_mont[i] = fp_mont_mul(jac[i].x, z_inv2);
+            y_mont[i] = fp_mont_mul(jac[i].y, z_inv3);
+        }
+    }
+
+    JacMont mul_jac(const U256& sc) const noexcept {
+        JacMont acc = jac_inf();
+        for (unsigned w = 0; w < 32U; ++w) {
+            const unsigned limb = w >> 3;
+            const unsigned shift = (w & 7U) << 3;
+            const unsigned byte = static_cast<unsigned>((sc[limb] >> shift) & 0xFFULL);
+            if (byte != 0U) {
+                const std::size_t idx = static_cast<std::size_t>(w) * 255U + (byte - 1U);
+                acc = jac_add_mixed(acc, x_mont[idx], y_mont[idx]);
+            }
+        }
+        return acc;
+    }
+};
+
+struct Suite1FixedTables {
+    FixedBase8Table u_tbl;
+    FixedBase8Table h_tbl;
+    Suite1FixedTables()
+        : u_tbl(derive_safe_generator(kGeneratorSuiteSha256TaiCofactorV1, "hyrax-ipa-u", 0ULL)),
+          h_tbl(derive_safe_generator(kGeneratorSuiteSha256TaiCofactorV1, "hyrax-blind", 0ULL)) {}
+};
+
+const Suite1FixedTables& suite1_fixed_tables() {
+    static const Suite1FixedTables kTables;
+    return kTables;
+}
+
+inline JacMont jac_mul_pt_fast(const UnitG1Affine& a, const U256& sc) {
+    if (a.infinity || limbs_is_zero(sc)) return jac_inf();
+    if (sc[0] == 1 && !(sc[1] | sc[2] | sc[3])) return affine_to_jac(a);
+    const Suite1FixedTables& ft = suite1_fixed_tables();
+    if (a == ft.u_tbl.base) return ft.u_tbl.mul_jac(sc);
+    if (a == ft.h_tbl.base) return ft.h_tbl.mul_jac(sc);
+    return jac_mul_fr(affine_to_jac(a), sc);
+}
+
+}  // namespace
+
+void g1_finish_ipa_lr_checked(const UnitMontJacobian* sums, std::size_t per_side,
+                              const UnitG1Affine& u, const UnitFr& u_l, const UnitFr& u_r,
+                              const UnitG1Affine* h, const UnitFr& h_l, const UnitFr& h_r,
+                              UnitG1Affine& l_out, UnitG1Affine& r_out,
+                              bool binary_windows) {
+    if (!sums || !per_side || per_side > 32768U) {
+        throw UnitProofError("ERR_BOUNDS", "invalid IPA partial sum count");
+    }
+    if (!fr_is_canonical(u_l) || !fr_is_canonical(u_r) ||
+        !fr_is_canonical(h_l) || !fr_is_canonical(h_r)) {
+        throw UnitProofError("ERR_NONCANONICAL_FR", "non-canonical IPA term");
+    }
+    g1_validate_or_throw(u);
+    if (h) g1_validate_or_throw(*h);
+    UnitG1Affine result[2];
+    PersistentCpuPool::instance().parallel_for(2, [&](std::size_t side) {
+        JacMont acc = jac_inf();
+        for (std::size_t i = per_side; i-- > 0;) {
+            if (binary_windows) acc = jac_double(acc);
+            acc = jac_add(acc, checked_mont_window(sums[side*per_side + i]));
+        }
+        acc = jac_add(acc, jac_mul_pt_fast(u, fr_to_u256(side ? u_r : u_l)));
+        if (h) acc = jac_add(acc, jac_mul_pt_fast(*h, fr_to_u256(side ? h_r : h_l)));
+        result[side] = jac_to_affine(acc);
+        g1_validate_or_throw(result[side]);
+    });
+    l_out = result[0];
+    r_out = result[1];
+    if (!r_out.infinity) validation_slot(r_out) = r_out;
+}
+
 UnitG1Affine g1_mul(const UnitG1Affine& a, const UnitFr& scalar) noexcept {
     if (a.infinity || fr_is_zero(scalar)) return g1_infinity();
-    return jac_to_affine(jac_mul_fr(affine_to_jac(a), fr_to_u256(scalar)));
+    return jac_to_affine(jac_mul_pt_fast(a, fr_to_u256(scalar)));
 }
 
 namespace {
+
+// Simultaneous 4-bit signed scalar multiplication shares the doubling chain
+// across all variable bases. Fixed-base terms use their existing 8-bit comb.
+JacMont small_msm(const UnitG1Affine* points, const UnitFr* scalars, std::size_t n) {
+    struct Term {
+        JacMont table[8];
+        U256 scalar;
+    };
+    Term terms[16];
+    std::size_t active = 0;
+    JacMont fixed = jac_inf();
+    const auto& ft = suite1_fixed_tables();
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& p = points[i];
+        const auto& s = scalars[i];
+        if (p.infinity || fr_is_zero(s)) continue;
+        if (p == ft.u_tbl.base || p == ft.h_tbl.base || s == fr_one()) {
+            fixed = jac_add(fixed, jac_mul_pt_fast(p, fr_to_u256(s)));
+            continue;
+        }
+        Term& t = terms[active++];
+        t.scalar = fr_to_u256(s);
+        t.table[0] = affine_to_jac(p);
+        for (unsigned j = 2; j <= 8; ++j) {
+            t.table[j-1] = j % 2 ? jac_add_mixed(t.table[j-2], t.table[0].x, t.table[0].y)
+                                 : jac_double(t.table[j/2-1]);
+        }
+    }
+    if (!active) return fixed;
+    JacMont acc = jac_inf();
+    for (int bit = 252; bit >= 0; bit -= 4) {
+        if (!jac_is_inf(acc)) {
+            for (unsigned k = 0; k < 4; ++k) acc = jac_double(acc);
+        }
+        for (std::size_t i = 0; i < active; ++i) {
+            const auto& t = terms[i];
+            const int nibble = static_cast<int>((t.scalar[bit / 64] >> (bit % 64)) & 15U);
+            const int carry = bit ? ((t.scalar[(bit-1) / 64] >> ((bit-1) % 64)) & 1U) : 0;
+            const int digit = nibble + carry - (nibble >= 8 ? 16 : 0);
+            if (digit > 0) acc = jac_add(acc, t.table[digit-1]);
+            if (digit < 0) acc = jac_add(acc, jac_neg(t.table[-digit-1]));
+        }
+    }
+    return jac_add(acc, fixed);
+}
 
 UnitG1Affine g1_msm_range(const UnitG1Affine* points,
                           const UnitFr* scalars,
@@ -1575,16 +1920,8 @@ UnitG1Affine g1_msm_range(const UnitG1Affine* points,
                                  "non-canonical Fr scalar in g1_msm");
         }
     }
-    if (n <= 16) {
-        JacMont acc = jac_inf();
-        for (std::size_t i = 0; i < n; ++i) {
-            if (!points[i].infinity && !fr_is_zero(scalars[i])) {
-                acc = jac_add(acc, jac_mul_fr(affine_to_jac(points[i]),
-                                              fr_to_u256(scalars[i])));
-            }
-        }
-        return jac_to_affine(acc);
-    }
+    if (n == 1) return g1_mul(points[0], scalars[0]);
+    if (n <= 16) return jac_to_affine(small_msm(points, scalars, n));
 
     // Pippenger bucket MSM with adaptive window width c in [4, 10].
     unsigned c = 4;
@@ -1775,6 +2112,148 @@ UnitG1Affine g1_msm(const std::vector<UnitG1Affine>& points,
         total = jac_add(total, win_sums[w - 1]);
     }
     return jac_to_affine(total);
+}
+
+void g1_add_scaled_base_batch(std::vector<UnitG1Affine>& pts,
+                              const UnitG1Affine& base,
+                              const std::vector<UnitFr>& scalars) {
+    if (pts.size() != scalars.size()) {
+        throw UnitProofError("ERR_BOUNDS",
+                             "g1_add_scaled_base_batch points/scalars size mismatch");
+    }
+    g1_validate_or_throw(base);
+    const std::size_t n = pts.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!fr_is_canonical(scalars[i])) {
+            throw UnitProofError("ERR_NONCANONICAL_FR",
+                                 "non-canonical blinder scalar in g1_add_scaled_base_batch");
+        }
+    }
+    if (n == 0U || base.infinity) return;
+
+    // Use cached 8-bit comb table for suite-1 U_ipa / H_blind (32 mixed adds,
+    // zero doublings); fall back to per-call 4-bit window table for other bases.
+    const FixedBase8Table* fixed_tbl = nullptr;
+    {
+        const Suite1FixedTables& ft = suite1_fixed_tables();
+        if (base == ft.u_tbl.base) {
+            fixed_tbl = &ft.u_tbl;
+        } else if (base == ft.h_tbl.base) {
+            fixed_tbl = &ft.h_tbl;
+        }
+    }
+
+    U384 tbl_x[16]{};
+    U384 tbl_y[16]{};
+    if (fixed_tbl == nullptr) {
+        // Precompute affine Montgomery table for [1..15] * base once (1 batch inv).
+        JacMont tbl_j[16];
+        tbl_j[0] = jac_inf();
+        tbl_j[1] = affine_to_jac(base);
+        for (int i = 2; i < 16; ++i) {
+            tbl_j[i] = (i & 1) ? jac_add(tbl_j[i - 1], tbl_j[1]) : jac_double(tbl_j[i >> 1]);
+        }
+        U384 prefix[16];
+        U384 prod = kFpR;
+        for (int i = 1; i < 16; ++i) {
+            prod = fp_mont_mul(prod, tbl_j[i].z);
+            prefix[i] = prod;
+        }
+        U384 inv_acc = fp_mont_inv(prod);
+        for (int i = 15; i >= 1; --i) {
+            const U384 z_inv = (i > 1) ? fp_mont_mul(prefix[i - 1], inv_acc) : inv_acc;
+            inv_acc = fp_mont_mul(inv_acc, tbl_j[i].z);
+            const U384 z2 = fp_mont_sqr(z_inv);
+            const U384 z3 = fp_mont_mul(z2, z_inv);
+            tbl_x[i] = fp_mont_mul(tbl_j[i].x, z2);
+            tbl_y[i] = fp_mont_mul(tbl_j[i].y, z3);
+        }
+    }
+
+    auto mul_base_fast = [&](const U256& s) noexcept -> JacMont {
+        if (limbs_is_zero(s)) return jac_inf();
+        if (fixed_tbl != nullptr) return fixed_tbl->mul_jac(s);
+        JacMont acc = jac_inf();
+        bool started = false;
+        for (int limb = 3; limb >= 0; --limb) {
+            const u64 w = s[limb];
+            for (int shift = 60; shift >= 0; shift -= 4) {
+                const unsigned nib = static_cast<unsigned>((w >> shift) & 0xFULL);
+                if (!started) {
+                    if (nib != 0U) {
+                        acc = JacMont{tbl_x[nib], tbl_y[nib], kFpR};
+                        started = true;
+                    }
+                } else {
+                    acc = jac_double(acc);
+                    acc = jac_double(acc);
+                    acc = jac_double(acc);
+                    acc = jac_double(acc);
+                    if (nib != 0U) {
+                        acc = jac_add_mixed(acc, tbl_x[nib], tbl_y[nib]);
+                    }
+                }
+            }
+        }
+        return acc;
+    };
+
+    auto run_chunk = [&](std::size_t begin, std::size_t end) {
+        const std::size_t len = end - begin;
+        std::vector<std::size_t> fin_idx;
+        std::vector<JacMont> fin_jac;
+        std::vector<U384> prefix;
+        fin_idx.reserve(len);
+        fin_jac.reserve(len);
+        prefix.reserve(len);
+        U384 prod = kFpR;
+        for (std::size_t i = begin; i < end; ++i) {
+            const U256 su = fr_to_u256(scalars[i]);
+            if (limbs_is_zero(su)) continue;
+            const JacMont term = mul_base_fast(su);
+            JacMont sum{};
+            if (pts[i].infinity) {
+                sum = term;
+            } else {
+                const U384 px = fp_to_mont(fp_to_u384(pts[i].x));
+                const U384 py = fp_to_mont(fp_to_u384(pts[i].y));
+                sum = jac_add_mixed(term, px, py);
+            }
+            if (jac_is_inf(sum)) {
+                pts[i] = g1_infinity();
+            } else {
+                fin_idx.push_back(i);
+                fin_jac.push_back(sum);
+                prod = fp_mont_mul(prod, sum.z);
+                prefix.push_back(prod);
+            }
+        }
+        const std::size_t n_fin = fin_idx.size();
+        if (n_fin == 0U) return;
+        U384 inv_acc = fp_mont_inv(prod);
+        for (std::size_t k = n_fin; k > 0U; --k) {
+            const std::size_t j = k - 1U;
+            const U384 z_inv = (j > 0U) ? fp_mont_mul(prefix[j - 1U], inv_acc) : inv_acc;
+            inv_acc = fp_mont_mul(inv_acc, fin_jac[j].z);
+            const U384 z2 = fp_mont_sqr(z_inv);
+            const U384 z3 = fp_mont_mul(z2, z_inv);
+            const U384 ax = fp_from_mont(fp_mont_mul(fin_jac[j].x, z2));
+            const U384 ay = fp_from_mont(fp_mont_mul(fin_jac[j].y, z3));
+            pts[fin_idx[j]] = UnitG1Affine{u384_to_fp(ax), u384_to_fp(ay), false};
+        }
+    };
+
+    if (n < 4U) {
+        run_chunk(0U, n);
+        return;
+    }
+    PersistentCpuPool& pool = PersistentCpuPool::instance();
+    const std::size_t chunks = std::min(pool.max_parallelism(), n);
+    pool.parallel_for(chunks, [&](std::size_t t) {
+        const std::size_t b = (n * t) / chunks;
+        const std::size_t e = (n * (t + 1U)) / chunks;
+        run_chunk(b, e);
+    });
 }
 
 // ---- Safe generator derivation (sha256-tai-cofactor-v1) ----

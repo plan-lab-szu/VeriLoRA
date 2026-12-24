@@ -1,9 +1,11 @@
 #include "unit-ipa-gpu.cuh"
 
 #include "safe-generators.cuh"
+#include "unit-prf.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstddef>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -40,17 +42,25 @@ class ReusableDeviceBuf {
     ReusableDeviceBuf(const ReusableDeviceBuf&) = delete;
     ReusableDeviceBuf& operator=(const ReusableDeviceBuf&) = delete;
 
-    void ensure(std::size_t count, const char* context) {
-        if (count <= cap_) return;
+    bool try_ensure(std::size_t count, const char* context) {
+        if (count <= cap_) return true;
         T* next_ptr = nullptr;
-        check_ipa_cuda(
-            cudaMalloc(reinterpret_cast<void**>(&next_ptr), count * sizeof(T)),
-            context);
+        const cudaError_t status = cudaMalloc(reinterpret_cast<void**>(&next_ptr), count * sizeof(T));
+        if (status == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        check_ipa_cuda(status, context);
         if (ptr_) {
             (void)cudaFree(ptr_);
         }
         ptr_ = next_ptr;
         cap_ = count;
+        return true;
+    }
+
+    void ensure(std::size_t count, const char* context) {
+        if (!try_ensure(count, context)) check_ipa_cuda(cudaErrorMemoryAllocation, context);
     }
 
     void release_noexcept() noexcept {
@@ -92,8 +102,8 @@ struct IpaEqFactors {
 };
 
 struct IpaRoundGpuOut {
-    G1Jacobian_t win_out[2U * kIpaPippWindows];
     Fr_t c_lr[2];
+    G1Jacobian_t win_out[2U * kIpaPippWindows];
 };
 
 struct IpaClaimGpuOut {
@@ -104,6 +114,18 @@ struct IpaClaimGpuOut {
 static_assert(std::is_trivially_copyable<IpaRoundGpuOut>::value &&
                   std::is_trivially_copyable<IpaClaimGpuOut>::value,
               "GPU IPA readback structs must be trivially copyable");
+
+// A 16-bit signed window needs buckets for magnitudes 1..32768. Index zero
+// represents 32768. Keep the two sides separate through every reduction.
+constexpr uint kBucketCount = 1U << 15;
+constexpr uint kBucketSlots = 32;
+struct LrBuckets {
+    uint overflow;
+    uint counts[2*kBucketCount];
+    uint slots[kBucketSlots][2*kBucketCount];
+    G1Jacobian_t sums[2*kBucketCount];
+    G1Jacobian_t digits[2*(256+128)];
+};
 
 struct IpaWorkspace {
     std::mutex mu;
@@ -124,6 +146,14 @@ struct IpaWorkspace {
 
     ReusableDeviceBuf<G1Jacobian_t> d_commit_partial;
     ReusableDeviceBuf<G1Jacobian_t> d_commit_rows;
+    ReusableDeviceBuf<G1Affine_t> d_multiples;
+    ReusableDeviceBuf<G1Jacobian_t> d_basis;
+    uint basis_cols = 0;
+    ReusableDeviceBuf<LrBuckets> d_buckets;
+
+    bool has_cached_hblind = false;
+    UnitG1Affine cached_hblind{};
+    verilora_unit::UnitIpaUPrimeTable cached_hblind_tbl{};
 
     void bind_current_device() {
         int cur = 0;
@@ -148,6 +178,10 @@ struct IpaWorkspace {
     }
 
     void release_all_noexcept() noexcept {
+        d_multiples.release_noexcept();
+        d_basis.release_noexcept();
+        d_buckets.release_noexcept();
+        basis_cols = 0;
         d_ctx_probe.release_noexcept();
         d_w_row.release_noexcept();
         d_a[0].release_noexcept();
@@ -168,6 +202,10 @@ struct IpaWorkspace {
     }
 
     void detach_all_noexcept() noexcept {
+        d_multiples.detach_noexcept();
+        d_basis.detach_noexcept();
+        d_buckets.detach_noexcept();
+        basis_cols = 0;
         d_ctx_probe.detach_noexcept();
         d_w_row.detach_noexcept();
         d_a[0].detach_noexcept();
@@ -505,6 +543,54 @@ __global__ void unit_ipa_pippenger_w4_smem_lr_kernel(const G1Jacobian_t* g_col,
     out_buf[out_idx] = win_sum;
 }
 
+// Unscaled Jacobian coordinates are confined to the MSM workspace. As on
+// the CPU, use Z3 = Z1*Z2*H (Z2=1 for a mixed add) instead of 2*Z1*Z2*H.
+__device__ __forceinline__ bool ipa_fp_zero(const Fp_t& v) {
+    uint bits = 0;
+    #pragma unroll
+    for (int i = 0; i < 12; ++i) bits |= v.val[i];
+    return bits == 0;
+}
+
+template <bool Mixed>
+__device__ G1Jacobian_t ipa_add_impl(G1Jacobian_t a, G1Jacobian_t b) {
+    if (ipa_fp_zero(a.z)) return b;
+    if (!Mixed && ipa_fp_zero(b.z)) return a;
+    const auto z1sq = blstrs__fp__Fp_mul(a.z, a.z);
+    const auto u2 = blstrs__fp__Fp_mul(b.x, z1sq);
+    const auto s2 = blstrs__fp__Fp_mul(blstrs__fp__Fp_mul(b.y, a.z), z1sq);
+    if (!Mixed) {
+        const auto z2sq = blstrs__fp__Fp_mul(b.z, b.z);
+        a.x = blstrs__fp__Fp_mul(a.x, z2sq);
+        a.y = blstrs__fp__Fp_mul(blstrs__fp__Fp_mul(a.y, b.z), z2sq);
+    }
+    const auto h = blstrs__fp__Fp_sub(u2, a.x);
+    const auto r = blstrs__fp__Fp_sub(s2, a.y);
+    if (ipa_fp_zero(h)) {
+        // For a full add, b is the original (unscaled) equal point.
+        if (ipa_fp_zero(r)) return blstrs__g1__G1Affine_double(b);
+        return blstrs__g1__G1Affine_ZERO;
+    }
+    const auto hh = blstrs__fp__Fp_mul(h, h);
+    const auto j = blstrs__fp__Fp_mul(hh, h);
+    const auto v = blstrs__fp__Fp_mul(a.x, hh);
+    a.x = blstrs__fp__Fp_sub(blstrs__fp__Fp_sub(
+        blstrs__fp__Fp_sub(blstrs__fp__Fp_mul(r, r), j), v), v);
+    a.y = blstrs__fp__Fp_sub(blstrs__fp__Fp_mul(blstrs__fp__Fp_sub(v, a.x), r),
+                               blstrs__fp__Fp_mul(a.y, j));
+    if (!Mixed) a.z = blstrs__fp__Fp_mul(a.z, b.z);
+    a.z = blstrs__fp__Fp_mul(a.z, h);
+    return a;
+}
+
+__device__ __forceinline__ G1Jacobian_t ipa_add(G1Jacobian_t a, G1Jacobian_t b) {
+    return ipa_add_impl<false>(a, b);
+}
+
+__device__ __forceinline__ G1Jacobian_t ipa_add_mixed(G1Jacobian_t a, G1Affine_t b) {
+    return ipa_add_impl<true>(a, G1Jacobian_t{b.x, b.y, blstrs__fp__Fp_ONE});
+}
+
 __global__ void unit_ipa_reduce_w3_windows_kernel(const G1Jacobian_t* grp_win,
                                                   G1Jacobian_t* win_out,
                                                   uint num_groups) {
@@ -515,7 +601,7 @@ __global__ void unit_ipa_reduce_w3_windows_kernel(const G1Jacobian_t* grp_win,
 
     G1Jacobian_t acc = blstrs__g1__G1Affine_ZERO;
     for (uint g = tid; g < num_groups; g += kIpaReduceBlock) {
-        acc = blstrs__g1__G1Affine_add(acc, row[g]);
+        acc = ipa_add(acc, row[g]);
     }
 
     __shared__ G1Jacobian_t smem[kIpaReduceBlock];
@@ -524,7 +610,7 @@ __global__ void unit_ipa_reduce_w3_windows_kernel(const G1Jacobian_t* grp_win,
 
     for (uint stride = kIpaReduceBlock >> 1; stride > 0U; stride >>= 1) {
         if (tid < stride) {
-            smem[tid] = blstrs__g1__G1Affine_add(smem[tid], smem[tid + stride]);
+            smem[tid] = ipa_add(smem[tid], smem[tid + stride]);
         }
         __syncthreads();
     }
@@ -629,11 +715,311 @@ __device__ inline G1Jacobian_t dev_g1_mul_subgroup_fast(const G1Jacobian_t& p,
     for (int bit = msb - 1; bit >= 0; --bit) {
         acc = blstrs__g1__G1Affine_double(acc);
         if ((s.val[bit >> 5] >> (bit & 31)) & 1U) {
-            acc = is_aff ? blstrs__g1__G1Affine_add_mixed(acc, p_aff)
-                         : blstrs__g1__G1Affine_add(acc, p);
+            acc = is_aff ? ipa_add_mixed(acc, p_aff)
+                         : ipa_add(acc, p);
         }
     }
     return negate ? dev_g1_neg_canonical(acc) : acc;
+}
+
+// Signed radix 256 for the low 16 bits (small signed weights), radix 16
+// thereafter. A digit of magnitude m at offset b looks up [m*2^b]G[col].
+// The carry for any digit is just the bit immediately below its window.
+constexpr uint kWideDigits = 2;
+constexpr uint kSmallDigits = (256 - 8*kWideDigits)/4;
+constexpr uint kFixedEntries = 128*kWideDigits + 8*kSmallDigits;
+constexpr uint kInverseTile = 128;
+static_assert(kWideDigits == 2 && kInverseTile == 128 && kIpaReduceBlock == 128,
+              "basis tiles and LR digit split assume a 16-bit prefix and 128 lanes");
+static_assert(std::size_t(kFixedEntries) * verilora_unit::kUnitMaxPhysCols <= 0x80000000ULL,
+              "LR table offsets must leave the sign bit free");
+
+struct FixedBasis {
+    const G1Affine_t* points;
+    uint pitch;
+};
+
+struct InversePair {
+    Fp_t z;
+    Fp_t before;
+};
+
+__global__ void compare_basis_kernel(const G1Jacobian_t* g, const G1Jacobian_t* prev,
+                                     uint n, int* changed) {
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && !(blstrs__fp__Fp_eq(g[i].x, prev[i].x) &&
+                   blstrs__fp__Fp_eq(g[i].y, prev[i].y) &&
+                   blstrs__fp__Fp_eq(g[i].z, prev[i].z))) atomicExch(changed, 1);
+}
+
+__device__ Fp_t dev_fp_inverse(Fp_t a) {
+    Fp_t exponent = blstrs__fp__Fp_P;
+    exponent.val[0] -= 2U;
+    Fp_t r = blstrs__fp__Fp_ONE;
+    for (int bit = blstrs__fp__Fp_BITS - 1; bit >= 0; --bit) {
+        r = blstrs__fp__Fp_sqr(r);
+        if ((exponent.val[bit / 32] >> (bit % 32)) & 1U) r = blstrs__fp__Fp_mul(r, a);
+    }
+    return r;
+}
+
+// Batch-normalize successive multiples with one inversion per tile. The two
+// coordinates live in their final slots throughout. Only Z and prefix products
+// require scratch space, which is released before the first MSM.
+__global__ void build_basis_kernel(const G1Jacobian_t* g, G1Jacobian_t* snapshot,
+                                   G1Affine_t* points, InversePair* scratch,
+                                   uint n, int* invalid) {
+    const uint col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= n) return;
+    G1Jacobian_t base = g[col];
+    snapshot[col] = base;
+    for (uint first = 0; first < kFixedEntries; first += kInverseTile) {
+        Fp_t prod = blstrs__fp__Fp_ONE;
+        const uint count = min(kInverseTile, kFixedEntries - first);
+        const uint magnitudes = first < 128*kWideDigits ? 128 : 8;
+        G1Jacobian_t p = base;
+        for (uint j = 0; j < count; ++j) {
+            const uint m = j % magnitudes;
+            p = m ? ipa_add(p, base) : base;
+            if (m + 1 == magnitudes) base = blstrs__g1__G1Affine_double(p);
+            points[(first+j)*n + col] = G1Affine_t{p.x, p.y};
+            scratch[j*n + col] = InversePair{p.z, prod};
+            prod = blstrs__fp__Fp_mul(prod, p.z);
+        }
+        if (blstrs__fp__Fp_eq(prod, blstrs__fp__Fp_ZERO)) {
+            atomicExch(invalid, 1);
+            return;
+        }
+        Fp_t inv = dev_fp_inverse(prod);
+        for (uint t = count; t != 0; --t) {
+            const uint j = t-1;
+            const auto pair = scratch[j*n + col];
+            const Fp_t zi = blstrs__fp__Fp_mul(inv, pair.before);
+            inv = blstrs__fp__Fp_mul(inv, pair.z);
+            const Fp_t z2 = blstrs__fp__Fp_sqr(zi);
+            G1Affine_t& a = points[(first+j)*n + col];
+            a.x = blstrs__fp__Fp_mul(a.x, z2);
+            a.y = blstrs__fp__Fp_mul(a.y, blstrs__fp__Fp_mul(z2, zi));
+        }
+    }
+}
+
+// Called under ws.mu. Device addresses are reusable and G_col is mutable:
+// key the cache on an exact device-side comparison of every requested point.
+FixedBasis prepare_basis(IpaWorkspace& ws, const G1Jacobian_t* g, uint cols) {
+    const FixedBasis empty{nullptr, 0};
+    int flag = 0;
+    int* status = ws.d_ctx_probe.get();
+    check_ipa_cuda(cudaMemset(status, 0, sizeof(int)), "basis reset");
+    if (ws.basis_cols >= cols) {
+        compare_basis_kernel<<<ipa_grid(cols), 256>>>(g, ws.d_basis.get(), cols, status);
+        check_ipa_cuda(cudaGetLastError(), "basis comparison");
+        check_ipa_cuda(cudaMemcpy(&flag, status, sizeof(flag), cudaMemcpyDeviceToHost), "basis check");
+        if (!flag) return FixedBasis{ws.d_multiples.get(), ws.basis_cols};
+        check_ipa_cuda(cudaMemset(status, 0, sizeof(int)), "basis reset");
+    }
+    ws.basis_cols = 0;
+    ws.d_multiples.release_noexcept();
+    ReusableDeviceBuf<InversePair> scratch;
+    const auto entries = std::size_t(cols) * kFixedEntries;
+    if (!ws.d_basis.try_ensure(cols, "basis snapshot") ||
+        !scratch.try_ensure(std::size_t(cols) * kInverseTile, "basis scratch") ||
+        !ws.d_multiples.try_ensure(entries, "basis multiples")) return empty;
+    build_basis_kernel<<<(cols + 63U)/64U, 64>>>(g, ws.d_basis.get(), ws.d_multiples.get(),
+                                                 scratch.get(), cols, status);
+    check_ipa_cuda(cudaGetLastError(), "basis precomputation");
+    check_ipa_cuda(cudaMemcpy(&flag, status, sizeof(flag), cudaMemcpyDeviceToHost), "basis status");
+    if (flag) {
+        ws.d_multiples.release_noexcept();
+        return empty;
+    }
+    ws.basis_cols = cols;
+    return FixedBasis{ws.d_multiples.get(), cols};
+}
+
+__device__ __forceinline__ G1Jacobian_t add_fixed_digit(
+    G1Jacobian_t acc, FixedBasis basis, uint col, uint offset, int digit) {
+    if (digit) {
+        const uint index = offset + uint(digit > 0 ? digit : -digit) - 1;
+        G1Affine_t p = basis.points[index * basis.pitch + col];
+        if (digit < 0) p.y = dev_fp_neg_canonical(p.y);
+        acc = ipa_add_mixed(acc, p);
+    }
+    return acc;
+}
+
+__device__ G1Jacobian_t add_fixed_scalar(G1Jacobian_t acc, FixedBasis basis, uint col,
+                                         Fr_t s, const G1Jacobian_t* g) {
+    int msb = dev_fr_msb(s);
+    if (msb < 0) return acc;
+    if (msb >= 255) {
+        return ipa_add(acc, dev_g1_mul_subgroup_fast(g[col], s));
+    }
+    bool negate = false;
+    if (msb >= 254) {
+        Fr_t neg;
+        if (dev_fr_neg_canonical(s, neg) && dev_fr_msb(neg) < msb) {
+            s = neg;
+            msb = dev_fr_msb(s);
+            negate = true;
+        }
+    }
+    int carry = 0;
+    uint offset = 0;
+    for (int bit = 0; bit <= msb || carry; ) {
+        const bool wide = bit < 8*int(kWideDigits);
+        const int bits = wide ? 8 : 4;
+        const int radix = 1 << bits;
+        const int digit = (s.val[bit >> 5] >> (bit & 31)) & (radix - 1);
+        const int high = digit >= radix/2;
+        const int d = digit + carry - high*radix;
+        acc = add_fixed_digit(acc, basis, col, offset, negate ? -d : d);
+        carry = high;
+        offset += radix/2;
+        bit += bits;
+    }
+    return acc;
+}
+
+// Large openings: reuse the power-of-two entries of the same table. Sorting
+// the signed terms by magnitude takes 16 contributions per Fr, independently
+// of the IPA round. Slots contain a table index and a sign, never a point.
+__global__ void collect_lr_kernel(const Fr_t* sc_l, const Fr_t* sc_r, uint half_w,
+                                   uint nh_shift, uint pitch, LrBuckets* bins) {
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint side = blockIdx.y;
+    if (i >= half_w) return;
+    const uint mask = (1U << nh_shift) - 1;
+    const uint col = (((i >> nh_shift)*2 + (side ^ 1U)) << nh_shift) | (i & mask);
+    const Fr_t a = side ? sc_r[i] : sc_l[i];
+    int carry = 0;
+    #pragma unroll
+    for (uint w = 0; w < 16; ++w) {
+        const int x = (a.val[w/2] >> (16*(w%2))) & 65535;
+        const int d = x + carry - (x >= 32768 ? 65536 : 0);
+        carry = x >= 32768;
+        if (d) {
+            const uint id = side*kBucketCount + (uint(d > 0 ? d : -d) & (kBucketCount-1));
+            const uint slot = atomicAdd(&bins->counts[id], 1U);
+            if (slot < kBucketSlots) {
+                const uint offset = w == 0 ? 0 : kWideDigits*128 + (4*w-2*kWideDigits)*8;
+                bins->slots[slot][id] = (offset*pitch + col) | (d < 0 ? 0x80000000U : 0);
+            } else {
+                atomicExch(&bins->overflow, 1U);
+            }
+        }
+    }
+}
+
+__global__ void sum_lr_buckets_kernel(LrBuckets* bins, const G1Affine_t* points) {
+    const uint id = blockIdx.x * blockDim.x + threadIdx.x;
+    G1Jacobian_t acc = blstrs__g1__G1Affine_ZERO;
+    for (uint rank = 0; rank < bins->counts[id]; ++rank) {
+        const uint token = bins->slots[rank][id];
+        G1Affine_t p = points[token & 0x7fffffffU];
+        if (token >> 31) p.y = dev_fp_neg_canonical(p.y);
+        acc = ipa_add_mixed(acc, p);
+    }
+    bins->sums[id] = acc;
+}
+
+__device__ void reduce_lr_block(G1Jacobian_t acc, G1Jacobian_t* dst) {
+    __shared__ G1Jacobian_t points[kIpaReduceBlock];
+    const uint tid = threadIdx.x;
+    points[tid] = acc;
+    __syncthreads();
+    for (uint n = kIpaReduceBlock/2; n; n >>= 1) {
+        if (tid < n) points[tid] = ipa_add(points[tid], points[tid+n]);
+        __syncthreads();
+    }
+    if (!tid) *dst = points[0];
+}
+
+// Split each magnitude into an 8-bit high and a 7-bit low digit. Each
+// bucket contributes once to each digit, instead of up to 15 bit-by-bit adds.
+__global__ void split_lr_buckets_kernel(LrBuckets* bins) {
+    const uint id = blockIdx.x;
+    const uint side = blockIdx.y;
+    const auto* row = bins->sums + side*kBucketCount;
+    const uint tid = threadIdx.x;
+    G1Jacobian_t acc;
+    if (id < 256) {
+        acc = row[128*id + tid];
+    } else {
+        const uint i = 128*tid + (id-256);
+        acc = ipa_add(row[i], row[i + 128*128]);
+    }
+    reduce_lr_block(acc, bins->digits + side*384 + id);
+}
+
+__global__ void bit_sums_lr_kernel(const LrBuckets* bins, G1Jacobian_t* dst) {
+    const uint bit = blockIdx.x;
+    const uint side = blockIdx.y;
+    const uint tid = threadIdx.x;
+    dst += 16*side + bit;
+    if (bit == 15) {
+        if (!tid) *dst = bins->sums[side*kBucketCount];
+        return;
+    }
+    // Insert the requested set bit into the lane index. There are 64 or
+    // 128 matching digits, respectively.
+    const uint one = 1U << (bit < 7 ? bit : bit-7);
+    const uint ix = ((tid & ~(one-1)) << 1) | one | (tid & (one-1));
+    const auto* row = bins->digits + 384*side;
+    const G1Jacobian_t acc = bit < 7
+        ? (tid < 64 ? row[256 + ix] : blstrs__g1__G1Affine_ZERO)
+        : row[ix];
+    reduce_lr_block(acc, dst);
+}
+
+bool launch_bucket_lr(IpaWorkspace& ws, FixedBasis basis, uint half_w, uint nh_shift) {
+    LrBuckets* bins = ws.d_buckets.get();
+    check_ipa_cuda(cudaMemset(bins, 0, offsetof(LrBuckets, slots)), "clear LR buckets");
+    collect_lr_kernel<<<dim3(ipa_grid(half_w), 2), 256>>>(
+        ws.d_sc_l.get(), ws.d_sc_r.get(), half_w, nh_shift, basis.pitch, bins);
+    check_ipa_cuda(cudaGetLastError(), "collect LR terms");
+    uint overflow = 0;
+    check_ipa_cuda(cudaMemcpy(&overflow, &bins->overflow, sizeof(overflow), cudaMemcpyDeviceToHost),
+                   "check LR bucket capacity");
+    // Highly repetitive scalars may not fit a bucket. In this case recompute
+    // both sides with the direct fixed-basis path, without reading any slots.
+    if (overflow) return false;
+    sum_lr_buckets_kernel<<<2*kBucketCount/128, 128>>>(bins, basis.points);
+    check_ipa_cuda(cudaGetLastError(), "sum LR buckets");
+    split_lr_buckets_kernel<<<dim3(384, 2), kIpaReduceBlock>>>(bins);
+    check_ipa_cuda(cudaGetLastError(), "split LR buckets");
+    bit_sums_lr_kernel<<<dim3(16, 2), kIpaReduceBlock>>>(bins, ws.d_round_out.get()->win_out);
+    check_ipa_cuda(cudaGetLastError(), "reduce LR digits");
+    return true;
+}
+
+// For a shifted basis the sums are already weighted, so the host only needs
+// a handful of partial points per side. Spread the independent window terms
+// across warps instead of keeping a private array of buckets per thread.
+__global__ void fixed_lr_kernel(FixedBasis basis, const Fr_t* sc_l, const Fr_t* sc_r,
+                                G1Jacobian_t* dst, uint half_w, uint half_bits,
+                                uint nh_shift, uint groups) {
+    const uint side = blockIdx.x / groups;
+    const uint group = blockIdx.x % groups;
+    const uint tid = threadIdx.x;
+    const Fr_t* sc = side ? sc_r : sc_l;
+    const uint nh_mask = (1U << nh_shift) - 1U;
+    G1Jacobian_t acc = blstrs__g1__G1Affine_ZERO;
+    for (uint t = group * kIpaReduceBlock + tid; t < half_w*(kWideDigits + kSmallDigits);
+         t += groups * kIpaReduceBlock) {
+        const uint i = t & (half_w - 1);
+        const uint col = (((i >> nh_shift)*2 + (side ^ 1U)) << nh_shift) | (i & nh_mask);
+        const uint window = t >> half_bits;
+        const bool wide = window < kWideDigits;
+        const uint bit = wide ? 8*window : 8*kWideDigits + 4*(window-kWideDigits);
+        const uint offset = wide ? 128*window : 128*kWideDigits + 8*(window-kWideDigits);
+        const int radix = wide ? 256 : 16;
+        const int nibble = (sc[i].val[bit >> 5] >> (bit & 31)) & (radix - 1);
+        const int carry = bit ? (sc[i].val[(bit-1) >> 5] >> ((bit-1) & 31)) & 1 : 0;
+        const int digit = nibble + carry - (nibble >= radix/2 ? radix : 0);
+        acc = add_fixed_digit(acc, basis, col, offset, digit);
+    }
+    reduce_lr_block(acc, dst + blockIdx.x);
 }
 
 // Fused row-commitment kernel: 1D grid of (rows * col_blocks) blocks avoids
@@ -644,7 +1030,8 @@ __global__ void unit_commit_rows_partial_kernel(const G1Jacobian_t* g_col,
                                                 G1Jacobian_t* partial_out,
                                                 uint rows,
                                                 uint cols,
-                                                uint col_blocks) {
+                                                uint col_blocks,
+                                                FixedBasis basis) {
     const uint bid = blockIdx.x;
     const uint r = bid / col_blocks;
     const uint cb = bid - r * col_blocks;
@@ -656,8 +1043,12 @@ __global__ void unit_commit_rows_partial_kernel(const G1Jacobian_t* g_col,
     G1Jacobian_t acc = blstrs__g1__G1Affine_ZERO;
     const uint stride = col_blocks * kCommitBlock;
     for (uint c = cb * kCommitBlock + tid; c < cols; c += stride) {
-        const G1Jacobian_t term = dev_g1_mul_subgroup_fast(g_col[c], row_ptr[c]);
-        acc = blstrs__g1__G1Affine_add(acc, term);
+        if (basis.points) {
+            acc = add_fixed_scalar(acc, basis, c, row_ptr[c], g_col);
+        } else {
+            const G1Jacobian_t term = dev_g1_mul_subgroup_fast(g_col[c], row_ptr[c]);
+            acc = ipa_add(acc, term);
+        }
     }
 
     __shared__ G1Jacobian_t smem[kCommitBlock];
@@ -666,7 +1057,7 @@ __global__ void unit_commit_rows_partial_kernel(const G1Jacobian_t* g_col,
 
     for (uint s = kCommitBlock >> 1; s > 0U; s >>= 1) {
         if (tid < s) {
-            smem[tid] = blstrs__g1__G1Affine_add(smem[tid], smem[tid + s]);
+            smem[tid] = ipa_add(smem[tid], smem[tid + s]);
         }
         __syncthreads();
     }
@@ -728,8 +1119,9 @@ std::vector<UnitG1Affine> unit_commit_rows_gpu(const G1TensorJacobian& G_col,
             partial_dst = ws.d_commit_partial.get();
         }
 
+        const FixedBasis basis = prepare_basis(ws, G_col.gpu_data, cols);
         unit_commit_rows_partial_kernel<<<static_cast<uint>(total_blocks), kCommitBlock>>>(
-            G_col.gpu_data, tensor.gpu_data, partial_dst, rows, cols, col_blocks);
+            G_col.gpu_data, tensor.gpu_data, partial_dst, rows, cols, col_blocks, basis);
         check_ipa_cuda(cudaGetLastError(), "commit_rows partial launch");
 
         if (col_blocks > 1U) {
@@ -756,31 +1148,161 @@ std::vector<UnitG1Affine> unit_commit_rows_gpu(const G1TensorJacobian& G_col,
     return verilora_unit::g1_batch_from_mont_jacobian_checked(packed);
 }
 
-UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
-                                const std::string& prefix,
-                                const std::uint8_t* target_bytes,
-                                std::size_t target_len,
-                                const FrTensor& tensor,
-                                uint rows,
-                                uint cols,
-                                const std::vector<UnitFr>& p_col,
-                                const std::vector<UnitFr>& p_row,
-                                const G1TensorJacobian& G_col,
-                                const UnitG1Affine& U_ipa) {
-    const std::size_t d = p_col.size();
+std::vector<UnitG1Affine> unit_commit_rows_blinded_gpu(
+    const G1TensorJacobian& G_col,
+    const UnitG1Affine& H_blind,
+    const FrTensor& tensor,
+    const std::vector<UnitFr>& row_blinders,
+    uint rows,
+    uint cols) {
+    if (row_blinders.size() != static_cast<std::size_t>(rows)) {
+        throw UnitProofError("ERR_BOUNDS",
+                             "unit_commit_rows_blinded_gpu row_blinders count mismatch");
+    }
+    verilora_unit::g1_validate_or_throw(H_blind);
+    if (H_blind.infinity) {
+        throw UnitProofError("ERR_POINT_NOT_IN_SUBGROUP", "H_blind cannot be infinity");
+    }
+    std::vector<UnitG1Affine> commits = unit_commit_rows_gpu(G_col, tensor, rows, cols);
+    verilora_unit::g1_add_scaled_base_batch(commits, H_blind, row_blinders);
+    return commits;
+}
+
+UnitG1Affine unit_commit_vec_blinded_gpu(
+    const G1TensorJacobian& G_col,
+    const UnitG1Affine& H_blind,
+    const std::vector<UnitFr>& coeffs,
+    const UnitFr& blinder) {
+    verilora_unit::g1_validate_or_throw(H_blind);
+    if (H_blind.infinity) {
+        throw UnitProofError("ERR_POINT_NOT_IN_SUBGROUP", "H_blind cannot be infinity");
+    }
+    if (!verilora_unit::fr_is_canonical(blinder)) {
+        throw UnitProofError("ERR_NONCANONICAL_FR",
+                             "non-canonical blinder in unit_commit_vec_blinded_gpu");
+    }
+    if (coeffs.size() > static_cast<std::size_t>(G_col.size) ||
+        coeffs.size() > verilora_unit::kUnitMaxPhysCols) {
+        throw UnitProofError("ERR_BOUNDS",
+                             "unit_commit_vec_blinded_gpu length exceeds G_col");
+    }
+    if (coeffs.empty()) {
+        return verilora_unit::fr_is_zero(blinder)
+                   ? verilora_unit::g1_infinity()
+                   : verilora_unit::g1_mul(H_blind, blinder);
+    }
+    const uint n = static_cast<uint>(coeffs.size());
+    std::vector<Fr_t> h_coeffs(n);
+    for (uint i = 0U; i < n; ++i) {
+        if (!verilora_unit::fr_is_canonical(coeffs[i])) {
+            throw UnitProofError("ERR_NONCANONICAL_FR",
+                                 "non-canonical coeff in unit_commit_vec_blinded_gpu");
+        }
+        h_coeffs[i] = unit_fr_to_fr(coeffs[i]);
+    }
+
+    G1Jacobian_t host_jac{};
+    {
+        IpaWorkspace& ws = get_ipa_workspace();
+        std::lock_guard<std::mutex> lock(ws.mu);
+        ws.bind_current_device();
+        ws.d_a[0].ensure(n, "commit_vec d_a[0] cudaMalloc");
+        ws.d_commit_rows.ensure(1U, "commit_vec d_commit_rows cudaMalloc");
+        check_ipa_cuda(
+            cudaMemcpy(ws.d_a[0].get(), h_coeffs.data(),
+                       static_cast<std::size_t>(n) * sizeof(Fr_t),
+                       cudaMemcpyHostToDevice),
+            "commit_vec H2D");
+        const uint col_blocks =
+            std::min<uint>(64U, std::max<uint>(1U, (n + kCommitBlock - 1U) / kCommitBlock));
+        G1Jacobian_t* partial_dst = ws.d_commit_rows.get();
+        if (col_blocks > 1U) {
+            ws.d_commit_partial.ensure(col_blocks, "commit_vec d_commit_partial cudaMalloc");
+            partial_dst = ws.d_commit_partial.get();
+        }
+        const FixedBasis basis = prepare_basis(ws, G_col.gpu_data, n);
+        unit_commit_rows_partial_kernel<<<col_blocks, kCommitBlock>>>(
+            G_col.gpu_data, ws.d_a[0].get(), partial_dst, 1U, n, col_blocks, basis);
+        check_ipa_cuda(cudaGetLastError(), "commit_vec partial launch");
+        if (col_blocks > 1U) {
+            unit_ipa_reduce_w3_windows_kernel<<<1U, kIpaReduceBlock>>>(
+                ws.d_commit_partial.get(), ws.d_commit_rows.get(), col_blocks);
+            check_ipa_cuda(cudaGetLastError(), "commit_vec reduce launch");
+        }
+        check_ipa_cuda(
+            cudaMemcpy(&host_jac, ws.d_commit_rows.get(), sizeof(G1Jacobian_t),
+                       cudaMemcpyDeviceToHost),
+            "commit_vec readback");
+    }
+
+    std::vector<verilora_unit::UnitMontJacobian> packed(1U);
+    for (std::size_t limb = 0; limb < 12; ++limb) {
+        packed[0].x[limb] = host_jac.x.val[limb];
+        packed[0].y[limb] = host_jac.y.val[limb];
+        packed[0].z[limb] = host_jac.z.val[limb];
+    }
+    UnitG1Affine commit = verilora_unit::g1_batch_from_mont_jacobian_checked(packed)[0];
+    if (!verilora_unit::fr_is_zero(blinder)) {
+        commit = verilora_unit::g1_add(commit, verilora_unit::g1_mul(H_blind, blinder));
+    }
+    return commit;
+}
+
+namespace {
+
+UnitIpaProof unit_ipa_prove_gpu_impl(UnitTranscript& fs,
+                                     bool blinded,
+                                     const std::string* sk_opt,
+                                     const std::string& prefix,
+                                     const std::uint8_t* target_bytes,
+                                     std::size_t target_len,
+                                     const FrTensor* tensor_opt,
+                                     const std::vector<UnitFr>* a_vec_opt,
+                                     const std::vector<UnitFr>* b_vec_opt,
+                                     const std::vector<UnitFr>* row_blinders_opt,
+                                     uint rows,
+                                     uint cols,
+                                     const std::vector<UnitFr>& p_col,
+                                     const std::vector<UnitFr>& p_row,
+                                     const G1TensorJacobian& G_col,
+                                     const UnitG1Affine& U_ipa,
+                                     const UnitG1Affine* H_blind_opt,
+                                     const UnitG1Affine* C_claim_opt = nullptr,
+                                     const UnitFr* claim_blinder_opt = nullptr) {
+    const bool explicit_vec = (b_vec_opt != nullptr);
+    std::size_t d = 0U;
+    if (explicit_vec) {
+        if (a_vec_opt == nullptr || tensor_opt != nullptr || !p_col.empty() ||
+            !p_row.empty() || rows != 1U || cols < 2U || (cols & (cols - 1U)) != 0U ||
+            a_vec_opt->size() != static_cast<std::size_t>(cols) ||
+            b_vec_opt->size() != static_cast<std::size_t>(cols)) {
+            throw UnitProofError("ERR_BOUNDS",
+                                 "unit_ipa_prove_gpu explicit-vec shape mismatch");
+        }
+        uint tmp = cols;
+        while (tmp > 1U) {
+            tmp >>= 1U;
+            ++d;
+        }
+    } else {
+        if (tensor_opt == nullptr || a_vec_opt != nullptr) {
+            throw UnitProofError("ERR_BOUNDS", "unit_ipa_prove_gpu missing tensor");
+        }
+        d = p_col.size();
+    }
     const std::size_t r_bits = p_row.size();
     if (d == 0 || d > verilora_unit::kUnitMaxIpaRounds ||
         r_bits > verilora_unit::kUnitMaxRowBits ||
         d + r_bits > verilora_unit::kUnitMaxTotalBits) {
         throw UnitProofError("ERR_BOUNDS",
-                             "unit_ipa_prove_gpu dimension exceeds VLUNIT v1.0 bounds");
+                             "unit_ipa_prove_gpu dimension exceeds VLUNIT bounds");
     }
     const std::uint64_t expected_cols = static_cast<std::uint64_t>(1) << d;
     const std::uint64_t expected_rows = static_cast<std::uint64_t>(1) << r_bits;
     const std::uint64_t total = expected_rows * expected_cols;
     if (static_cast<std::uint64_t>(cols) != expected_cols ||
         static_cast<std::uint64_t>(rows) != expected_rows ||
-        total != static_cast<std::uint64_t>(tensor.size) ||
+        (!explicit_vec && total != static_cast<std::uint64_t>(tensor_opt->size)) ||
         G_col.size < cols) {
         throw UnitProofError("ERR_BOUNDS", "unit_ipa_prove_gpu shape mismatch");
     }
@@ -788,9 +1310,69 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
     if (U_ipa.infinity) {
         throw UnitProofError("ERR_POINT_NOT_IN_SUBGROUP", "U_ipa cannot be infinity");
     }
+    const bool hidden_claim = (C_claim_opt != nullptr);
+    if (hidden_claim) {
+        if (!blinded || claim_blinder_opt == nullptr) {
+            throw UnitProofError("ERR_BOUNDS",
+                                 "hidden-claim GPU IPA requires blinded mode & claim_blinder");
+        }
+        verilora_unit::g1_validate_or_throw(*C_claim_opt);
+        if (!verilora_unit::fr_is_canonical(*claim_blinder_opt)) {
+            throw UnitProofError("ERR_NONCANONICAL_FR", "non-canonical claim blinder");
+        }
+    }
 
-    const IpaEqFactors col_factors = build_eq_factors(p_col);
-    const IpaEqFactors row_factors = build_eq_factors(p_row);
+    UnitFr r_cur = verilora_unit::fr_zero();
+    if (blinded) {
+        if (sk_opt == nullptr || sk_opt->empty() ||
+            row_blinders_opt == nullptr || H_blind_opt == nullptr) {
+            throw UnitProofError("ERR_BOUNDS",
+                                 "unit_ipa_prove_blinded_gpu missing key, blinders, or H_blind");
+        }
+        if (row_blinders_opt->size() != static_cast<std::size_t>(rows)) {
+            throw UnitProofError("ERR_BOUNDS",
+                                 "unit_ipa_prove_blinded_gpu row_blinders count mismatch");
+        }
+        verilora_unit::g1_validate_or_throw(*H_blind_opt);
+        if (H_blind_opt->infinity) {
+            throw UnitProofError("ERR_POINT_NOT_IN_SUBGROUP", "H_blind cannot be infinity");
+        }
+        for (const UnitFr& r : *row_blinders_opt) {
+            if (!verilora_unit::fr_is_canonical(r)) {
+                throw UnitProofError("ERR_NONCANONICAL_FR", "non-canonical row blinder");
+            }
+        }
+        if (rows == 1U) {
+            r_cur = (*row_blinders_opt)[0];
+        } else {
+            const std::vector<UnitFr> w_row = verilora_unit::unit_mle_weights(p_row);
+            for (std::size_t ri = 0; ri < rows; ++ri) {
+                r_cur = verilora_unit::fr_add(
+                    r_cur, verilora_unit::fr_mul(w_row[ri], (*row_blinders_opt)[ri]));
+            }
+        }
+    }
+
+    std::vector<Fr_t> h_a_vec;
+    std::vector<Fr_t> h_b_vec;
+    IpaEqFactors col_factors{};
+    IpaEqFactors row_factors{};
+    if (explicit_vec) {
+        h_a_vec.resize(cols);
+        h_b_vec.resize(cols);
+        for (uint j = 0U; j < cols; ++j) {
+            if (!verilora_unit::fr_is_canonical((*a_vec_opt)[j]) ||
+                !verilora_unit::fr_is_canonical((*b_vec_opt)[j])) {
+                throw UnitProofError("ERR_NONCANONICAL_FR",
+                                     "non-canonical scalar in explicit-vec GPU IPA");
+            }
+            h_a_vec[j] = unit_fr_to_fr((*a_vec_opt)[j]);
+            h_b_vec[j] = unit_fr_to_fr((*b_vec_opt)[j]);
+        }
+    } else {
+        col_factors = build_eq_factors(p_col);
+        row_factors = build_eq_factors(p_row);
+    }
 
     const uint half_w = cols >> 1;
     const uint num_groups =
@@ -822,78 +1404,177 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
     ws.d_partial_fr_l.ensure(kIpaMaxFrReduceBlocks, "ipa d_partial_fr_l cudaMalloc");
     ws.d_partial_fr_r.ensure(kIpaMaxFrReduceBlocks, "ipa d_partial_fr_r cudaMalloc");
 
-    // Step 1: Build column weights b^(0) = eq(p_col, j) and row-folded a^(0) on GPU,
-    // clearing the per-call canonicality flag inside the initial eq_expand launch.
-    int* d_noncanon = &ws.d_claim_out.get()->noncanonical;
-    unit_ipa_eq_expand_kernel<<<ipa_grid(cols), 256>>>(
-        col_factors, ws.d_b[0].get(), static_cast<uint>(d), d_noncanon);
-    check_ipa_cuda(cudaGetLastError(), "eq_expand p_col launch");
-
-    const Fr_t* a_cur_ptr = tensor.gpu_data;
-    if (rows > 1U) {
-        unit_ipa_eq_expand_kernel<<<ipa_grid(rows), 256>>>(
-            row_factors, ws.d_w_row.get(), static_cast<uint>(r_bits), nullptr);
-        check_ipa_cuda(cudaGetLastError(), "eq_expand p_row launch");
-        unit_ipa_fold_rows_kernel<<<ipa_grid(cols), 256>>>(
-            tensor.gpu_data, ws.d_w_row.get(), ws.d_a[0].get(), rows, cols, d_noncanon);
-        check_ipa_cuda(cudaGetLastError(), "fold_rows launch");
+    // Step 1: Build/upload a^(0) and b^(0) on GPU.
+    const Fr_t* a_cur_ptr = nullptr;
+    UnitFr claim = verilora_unit::fr_zero();
+    if (explicit_vec) {
+        check_ipa_cuda(
+            cudaMemcpy(ws.d_a[0].get(), h_a_vec.data(),
+                       static_cast<std::size_t>(cols) * sizeof(Fr_t),
+                       cudaMemcpyHostToDevice),
+            "ipa explicit a H2D");
+        check_ipa_cuda(
+            cudaMemcpy(ws.d_b[0].get(), h_b_vec.data(),
+                       static_cast<std::size_t>(cols) * sizeof(Fr_t),
+                       cudaMemcpyHostToDevice),
+            "ipa explicit b H2D");
         a_cur_ptr = ws.d_a[0].get();
-    }
-
-    // Step 2: Compute claim = <a^(0), b^(0)> on GPU while checking canonicality
-    // of every element in a^(0), then read back claim + canonicality flag in one D2H.
-    const uint claim_blocks = std::min<uint>(
-        kIpaMaxFrReduceBlocks, (cols + kIpaFrReduceBlock - 1U) / kIpaFrReduceBlock);
-    if (claim_blocks == 1U) {
-        unit_ipa_claim_dot_kernel<<<1U, kIpaFrReduceBlock>>>(
-            a_cur_ptr, ws.d_b[0].get(), &ws.d_claim_out.get()->claim, cols, d_noncanon);
-        check_ipa_cuda(cudaGetLastError(), "claim_dot single launch");
     } else {
-        unit_ipa_claim_dot_kernel<<<claim_blocks, kIpaFrReduceBlock>>>(
-            a_cur_ptr, ws.d_b[0].get(), ws.d_partial_fr_l.get(), cols, d_noncanon);
-        check_ipa_cuda(cudaGetLastError(), "claim_dot partial launch");
-        unit_ipa_fr_reduce_final_kernel<<<1U, kIpaFrFinalBlock>>>(
-            ws.d_partial_fr_l.get(), &ws.d_claim_out.get()->claim, claim_blocks);
-        check_ipa_cuda(cudaGetLastError(), "claim_dot final launch");
-    }
-    IpaClaimGpuOut claim_host{};
-    check_ipa_cuda(
-        cudaMemcpy(&claim_host, ws.d_claim_out.get(), sizeof(IpaClaimGpuOut),
-                   cudaMemcpyDeviceToHost),
-        "claim D2H");
-    if (claim_host.noncanonical != 0) {
-        throw UnitProofError("ERR_NONCANONICAL_FR",
-                             "non-canonical Fr scalar in GPU IPA witness");
-    }
-    const UnitFr claim = fr_to_unit_fr_checked(claim_host.claim);
+        int* d_noncanon = &ws.d_claim_out.get()->noncanonical;
+        unit_ipa_eq_expand_kernel<<<ipa_grid(cols), 256>>>(
+            col_factors, ws.d_b[0].get(), static_cast<uint>(d), d_noncanon);
+        check_ipa_cuda(cudaGetLastError(), "eq_expand p_col launch");
 
-    // Step 3: Exact VLUNIT v1.0 Section 7.3 transcript absorption & w challenge.
+        a_cur_ptr = tensor_opt->gpu_data;
+        if (rows > 1U) {
+            unit_ipa_eq_expand_kernel<<<ipa_grid(rows), 256>>>(
+                row_factors, ws.d_w_row.get(), static_cast<uint>(r_bits), nullptr);
+            check_ipa_cuda(cudaGetLastError(), "eq_expand p_row launch");
+            unit_ipa_fold_rows_kernel<<<ipa_grid(cols), 256>>>(
+                tensor_opt->gpu_data, ws.d_w_row.get(), ws.d_a[0].get(), rows, cols, d_noncanon);
+            check_ipa_cuda(cudaGetLastError(), "fold_rows launch");
+            a_cur_ptr = ws.d_a[0].get();
+        }
+
+        // Step 2: Compute claim = <a^(0), b^(0)> on GPU while checking canonicality
+        // of every element in a^(0), then read back claim + canonicality flag in one D2H.
+        const uint claim_blocks = std::min<uint>(
+            kIpaMaxFrReduceBlocks, (cols + kIpaFrReduceBlock - 1U) / kIpaFrReduceBlock);
+        if (claim_blocks == 1U) {
+            unit_ipa_claim_dot_kernel<<<1U, kIpaFrReduceBlock>>>(
+                a_cur_ptr, ws.d_b[0].get(), &ws.d_claim_out.get()->claim, cols, d_noncanon);
+            check_ipa_cuda(cudaGetLastError(), "claim_dot single launch");
+        } else {
+            unit_ipa_claim_dot_kernel<<<claim_blocks, kIpaFrReduceBlock>>>(
+                a_cur_ptr, ws.d_b[0].get(), ws.d_partial_fr_l.get(), cols, d_noncanon);
+            check_ipa_cuda(cudaGetLastError(), "claim_dot partial launch");
+            unit_ipa_fr_reduce_final_kernel<<<1U, kIpaFrFinalBlock>>>(
+                ws.d_partial_fr_l.get(), &ws.d_claim_out.get()->claim, claim_blocks);
+            check_ipa_cuda(cudaGetLastError(), "claim_dot final launch");
+        }
+        IpaClaimGpuOut claim_host{};
+        check_ipa_cuda(
+            cudaMemcpy(&claim_host, ws.d_claim_out.get(), sizeof(IpaClaimGpuOut),
+                       cudaMemcpyDeviceToHost),
+            "claim D2H");
+        if (claim_host.noncanonical != 0) {
+            throw UnitProofError("ERR_NONCANONICAL_FR",
+                                 "non-canonical Fr scalar in GPU IPA witness");
+        }
+        claim = fr_to_unit_fr_checked(claim_host.claim);
+    }
+
+    // Step 3: Exact transcript absorption & w challenge.
     fs.absorb(prefix + ".target", target_bytes, target_len);
-    fs.absorb_fr_vec(prefix + ".u_col", p_col);
+    if (explicit_vec) {
+        fs.absorb_fr_vec(prefix + ".b_vec", *b_vec_opt);
+    } else {
+        fs.absorb_fr_vec(prefix + ".u_col", p_col);
+    }
     fs.absorb_fr_vec(prefix + ".u_row", p_row);
-    fs.absorb_fr(prefix + ".claim", claim);
+    if (hidden_claim) {
+        fs.absorb_g1_aff96(prefix + ".claim_commit", *C_claim_opt);
+    } else {
+        fs.absorb_fr(prefix + ".claim", claim);
+    }
     const UnitFr w = fs.challenge_one(prefix + ".ipa.w");
     if (verilora_unit::fr_is_zero(w)) {
         throw UnitProofError("ERR_DEGENERATE_CHALLENGE", "IPA challenge w is zero");
     }
-    const UnitG1Affine u_prime = verilora_unit::g1_mul(U_ipa, w);
-    const verilora_unit::UnitIpaUPrimeTable uprime_tbl =
-        verilora_unit::g1_build_ipa_uprime_table(u_prime);
+    if (hidden_claim) {
+        r_cur = verilora_unit::fr_add(r_cur, verilora_unit::fr_mul(w, *claim_blinder_opt));
+    }
+    const FixedBasis basis = prepare_basis(ws, G_col.gpu_data, cols);
+    verilora_unit::UnitIpaUPrimeTable uprime_tbl{};
+    const verilora_unit::UnitIpaUPrimeTable* hblind_tbl_ptr = nullptr;
+    if (!basis.points) {
+        uprime_tbl = verilora_unit::g1_build_ipa_uprime_table(verilora_unit::g1_mul(U_ipa, w));
+        if (blinded) {
+            if (!ws.has_cached_hblind || !(ws.cached_hblind == *H_blind_opt)) {
+                ws.cached_hblind = *H_blind_opt;
+                ws.cached_hblind_tbl = verilora_unit::g1_build_ipa_uprime_table(*H_blind_opt);
+                ws.has_cached_hblind = true;
+            }
+            hblind_tbl_ptr = &ws.cached_hblind_tbl;
+        }
+    }
 
-    // Step 4: GPU-resident unfolded Bulletproofs IPA rounds using on-chip
-    // signed 4-bit Booth GPU Pippenger + single-transfer CPU checked window
-    // combination (avoids 1-thread serial GPU Horner latency while keeping all
-    // vectors on GPU).
+    // Step 4: unfolded IPA rounds. Keep the low-memory Pippenger path for
+    // devices without room for the optional table and exceptional bases.
+    // Spread short masks and narrow tensors over more blocks. For wide
+    // tensors fewer partial sums avoid a costly second reduction.
+    const bool narrow = cols <= 256U;
+    const uint groups = std::max(1U, half_w / (narrow ? 4U : 16U));
+    const bool bucketed = basis.points && cols >= 8192 &&
+                          ws.d_buckets.try_ensure(1, "IPA buckets");
+    const uint per_side = bucketed ? 16U : (basis.points
+        ? std::min(narrow ? 16U : 8U, groups) : kIpaPippWindows);
+    bool binary_windows = false;
+    auto launch_lr = [&](uint nh_shift) {
+        binary_windows = bucketed && launch_bucket_lr(ws, basis, half_w, nh_shift);
+        if (binary_windows) return;
+        auto* dst = ws.d_round_out.get()->win_out;
+        if (basis.points) {
+            fixed_lr_kernel<<<2*groups, kIpaReduceBlock>>>(
+                basis, ws.d_sc_l.get(), ws.d_sc_r.get(),
+                groups == per_side ? dst : ws.d_grp_win.get(),
+                half_w, static_cast<uint>(d-1), nh_shift, groups);
+            check_ipa_cuda(cudaGetLastError(), "fixed_lr launch");
+            if (groups > per_side) {
+                unit_ipa_reduce_w3_windows_kernel<<<2*per_side, kIpaReduceBlock>>>(
+                    ws.d_grp_win.get(), dst, groups / per_side);
+                check_ipa_cuda(cudaGetLastError(), "fixed_lr reduce launch");
+            }
+        } else {
+            unit_ipa_pippenger_w4_smem_lr_kernel<<<pipp_grid, kIpaPippBlock>>>(
+                G_col.gpu_data, ws.d_sc_l.get(), ws.d_sc_r.get(),
+                num_groups == 1U ? dst : ws.d_grp_win.get(), half_w, nh_shift, num_groups);
+            check_ipa_cuda(cudaGetLastError(), "pippenger_w4_smem_lr launch");
+            if (num_groups > 1U) {
+                unit_ipa_reduce_w3_windows_kernel<<<2U * kIpaPippWindows, kIpaReduceBlock>>>(
+                    ws.d_grp_win.get(), dst, num_groups);
+                check_ipa_cuda(cudaGetLastError(), "reduce_w4_windows launch");
+            }
+        }
+    };
+    IpaRoundGpuOut round_host{};
+    std::vector<verilora_unit::UnitMontJacobian> sums(2*per_side);
+    auto read_lr = [&]() {
+        const std::size_t bytes = offsetof(IpaRoundGpuOut, win_out) + sums.size()*sizeof(G1Jacobian_t);
+        check_ipa_cuda(cudaMemcpy(&round_host, ws.d_round_out.get(), bytes, cudaMemcpyDeviceToHost),
+                       "ipa round output D2H");
+        for (std::size_t i = 0; i < sums.size(); ++i) {
+            for (std::size_t limb = 0; limb < 12; ++limb) {
+                sums[i].x[limb] = round_host.win_out[i].x.val[limb];
+                sums[i].y[limb] = round_host.win_out[i].y.val[limb];
+                sums[i].z[limb] = round_host.win_out[i].z.val[limb];
+            }
+        }
+    };
+    auto finish_lr = [&](const UnitFr& cl, const UnitFr& cr, const UnitFr& bl, const UnitFr& br,
+                         UnitG1Affine& l, UnitG1Affine& r) {
+        if (basis.points) {
+            verilora_unit::g1_finish_ipa_lr_checked(
+                sums.data(), per_side, U_ipa, verilora_unit::fr_mul(w, cl),
+                verilora_unit::fr_mul(w, cr), blinded ? H_blind_opt : nullptr, bl, br, l, r, binary_windows);
+        } else {
+            verilora_unit::g1_combine_ipa_lr_checked(
+                sums.data(), sums.data()+per_side, per_side, kIpaPippWinBits, uprime_tbl,
+                cl, cr, l, r, hblind_tbl_ptr, blinded ? &bl : nullptr, blinded ? &br : nullptr);
+        }
+    };
     UnitIpaProof proof{};
-    proof.claim = claim;
+    proof.blinded = blinded;
+    proof.hidden_claim = hidden_claim;
+    if (!hidden_claim) proof.claim = claim;
     proof.L.resize(d);
     proof.R.resize(d);
+    const char* eph_tag = hidden_claim ? "ipa-eph-v13" : "ipa-eph";
 
     int cur_ab = 0;
     int cur_s = 0;
-    IpaRoundGpuOut round_host{};
-    std::vector<verilora_unit::UnitMontJacobian> win_l(kIpaPippWindows);
-    std::vector<verilora_unit::UnitMontJacobian> win_r(kIpaPippWindows);
+    UnitFr last_xk{};
+    UnitFr last_xinv{};
 
     for (std::size_t k = 0; k < d; ++k) {
         const uint nh_shift = static_cast<uint>(d - 1U - k);
@@ -906,18 +1587,7 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
             a_cur_ptr, s_cur_ptr, ws.d_sc_l.get(), ws.d_sc_r.get(), half_w, nh_shift);
         check_ipa_cuda(cudaGetLastError(), "expand_scalars launch");
 
-        G1Jacobian_t* pipp_out =
-            (num_groups == 1U) ? ws.d_round_out.get()->win_out : ws.d_grp_win.get();
-        unit_ipa_pippenger_w4_smem_lr_kernel<<<pipp_grid, kIpaPippBlock>>>(
-            G_col.gpu_data, ws.d_sc_l.get(), ws.d_sc_r.get(), pipp_out,
-            half_w, nh_shift, num_groups);
-        check_ipa_cuda(cudaGetLastError(), "pippenger_w4_smem_lr launch");
-
-        if (num_groups > 1U) {
-            unit_ipa_reduce_w3_windows_kernel<<<2U * kIpaPippWindows, kIpaReduceBlock>>>(
-                ws.d_grp_win.get(), ws.d_round_out.get()->win_out, num_groups);
-            check_ipa_cuda(cudaGetLastError(), "reduce_w4_windows launch");
-        }
+        launch_lr(nh_shift);
 
         const uint lr_blocks = std::min<uint>(
             kIpaMaxFrReduceBlocks, (nh + kIpaFrReduceBlock - 1U) / kIpaFrReduceBlock);
@@ -939,28 +1609,21 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
             check_ipa_cuda(cudaGetLastError(), "lr_dots final launch");
         }
 
-        check_ipa_cuda(
-            cudaMemcpy(&round_host, ws.d_round_out.get(), sizeof(IpaRoundGpuOut),
-                       cudaMemcpyDeviceToHost),
-            "ipa round output D2H");
-
-        for (uint win = 0U; win < kIpaPippWindows; ++win) {
-            const G1Jacobian_t& wl = round_host.win_out[win];
-            const G1Jacobian_t& wr = round_host.win_out[kIpaPippWindows + win];
-            for (std::size_t limb = 0; limb < 12; ++limb) {
-                win_l[win].x[limb] = wl.x.val[limb];
-                win_l[win].y[limb] = wl.y.val[limb];
-                win_l[win].z[limb] = wl.z.val[limb];
-                win_r[win].x[limb] = wr.x.val[limb];
-                win_r[win].y[limb] = wr.y.val[limb];
-                win_r[win].z[limb] = wr.z.val[limb];
-            }
-        }
+        read_lr();
         const UnitFr cL = fr_to_unit_fr_checked(round_host.c_lr[0]);
         const UnitFr cR = fr_to_unit_fr_checked(round_host.c_lr[1]);
-        verilora_unit::g1_combine_ipa_lr_checked(
-            win_l.data(), win_r.data(), kIpaPippWindows, kIpaPippWinBits,
-            uprime_tbl, cL, cR, proof.L[k], proof.R[k]);
+        UnitFr l_k{}, r_k{};
+        if (blinded) {
+            l_k = verilora_unit::unit_prf_fr(
+                *sk_opt, eph_tag,
+                verilora_unit::unit_prf_ctx_ipa_eph(
+                    fs.state(), "L", static_cast<std::uint32_t>(k)));
+            r_k = verilora_unit::unit_prf_fr(
+                *sk_opt, eph_tag,
+                verilora_unit::unit_prf_ctx_ipa_eph(
+                    fs.state(), "R", static_cast<std::uint32_t>(k)));
+        }
+        finish_lr(cL, cR, l_k, r_k, proof.L[k], proof.R[k]);
 
         fs.absorb_g1_pair_aff96(prefix + ".ipa.LR." + std::to_string(k),
                                 proof.L[k], proof.R[k]);
@@ -970,6 +1633,14 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
                                  "IPA challenge x[" + std::to_string(k) + "] is zero");
         }
         const UnitFr xinv = verilora_unit::fr_inv(xk);
+        last_xk = xk;
+        last_xinv = xinv;
+        if (blinded) {
+            r_cur = verilora_unit::fr_add(
+                verilora_unit::fr_add(
+                    verilora_unit::fr_mul(verilora_unit::fr_sqr(xk), l_k), r_cur),
+                verilora_unit::fr_mul(verilora_unit::fr_sqr(xinv), r_k));
+        }
 
         const bool update_s = (k + 1U < d);
         const uint fold_n = update_s ? std::max(nh, m_len) : nh;
@@ -992,9 +1663,218 @@ UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
     check_ipa_cuda(
         cudaMemcpy(&a_final_fr, a_cur_ptr, sizeof(Fr_t), cudaMemcpyDeviceToHost),
         "ipa a_final D2H");
-    proof.a_final = fr_to_unit_fr_checked(a_final_fr);
-    fs.absorb_fr(prefix + ".ipa.a", proof.a_final);
+    const UnitFr a0 = fr_to_unit_fr_checked(a_final_fr);
+
+    if (!blinded) {
+        proof.a_final = a0;
+        fs.absorb_fr(prefix + ".ipa.a", proof.a_final);
+        return proof;
+    }
+
+    // Step 5 (VLUNIT v1.2): final Okamoto step reuses the same pair of MSMs.
+    Fr_t b_final_fr{};
+    check_ipa_cuda(
+        cudaMemcpy(&b_final_fr, ws.d_b[cur_ab].get(), sizeof(Fr_t),
+                   cudaMemcpyDeviceToHost),
+        "ipa b_final D2H");
+    const UnitFr b0 = fr_to_unit_fr_checked(b_final_fr);
+
+    const UnitFr d_a = verilora_unit::unit_prf_fr(
+        *sk_opt, eph_tag,
+        verilora_unit::unit_prf_ctx_ipa_eph(fs.state(), "da", 0U));
+    const UnitFr d_r = verilora_unit::unit_prf_fr(
+        *sk_opt, eph_tag,
+        verilora_unit::unit_prf_ctx_ipa_eph(fs.state(), "dr", 0U));
+
+    // After round d-1: `s_last` holds s_cur[0..half_w-1] (or nullptr when d==1).
+    // With nh_shift == 0:
+    //   sc_l[m] = s_last[m] * (d_a * last_xk)   -> multiplied by G_col[2m + 1]
+    //   sc_r[m] = s_last[m] * (d_a * last_xinv) -> multiplied by G_col[2m]
+    // Hence P_L + P_R == [d_a] G_final + [d_a * b0] U'.
+    // Note: ws.d_a[0] is guaranteed to have capacity >= cols >= 2 for all d >= 1.
+    Fr_t da_pair[2];
+    da_pair[0] = unit_fr_to_fr(verilora_unit::fr_mul(d_a, last_xk));
+    da_pair[1] = unit_fr_to_fr(verilora_unit::fr_mul(d_a, last_xinv));
+    check_ipa_cuda(
+        cudaMemcpy(ws.d_a[0].get(), da_pair, 2U * sizeof(Fr_t),
+                   cudaMemcpyHostToDevice),
+        "ipa okamoto da_pair H2D");
+
+    const Fr_t* s_last_ptr = (d == 1U) ? nullptr : ws.d_s[cur_s].get();
+    unit_ipa_expand_scalars_kernel<<<ipa_grid(half_w), 256>>>(
+        ws.d_a[0].get(), s_last_ptr, ws.d_sc_l.get(), ws.d_sc_r.get(), half_w, 0U);
+    check_ipa_cuda(cudaGetLastError(), "ipa okamoto expand_scalars launch");
+
+    launch_lr(0U);
+    read_lr();
+    UnitG1Affine part_l{}, part_r{};
+    const UnitFr zero_fr = verilora_unit::fr_zero();
+    finish_lr(verilora_unit::fr_mul(d_a, b0), zero_fr, d_r, zero_fr, part_l, part_r);
+    proof.A_zk = verilora_unit::g1_add(part_l, part_r);
+
+    fs.absorb_g1_aff96(prefix + ".ipa.A", proof.A_zk);
+    const UnitFr c = fs.challenge_one(prefix + ".ipa.c");
+    if (verilora_unit::fr_is_zero(c)) {
+        throw UnitProofError("ERR_DEGENERATE_CHALLENGE",
+                             "blinded IPA challenge c is zero");
+    }
+    proof.z_a = verilora_unit::fr_add(d_a, verilora_unit::fr_mul(c, a0));
+    proof.z_r = verilora_unit::fr_add(d_r, verilora_unit::fr_mul(c, r_cur));
+    fs.absorb_fr_vec(prefix + ".ipa.z", {proof.z_a, proof.z_r});
     return proof;
+}
+
+}  // namespace
+
+UnitIpaProof unit_ipa_prove_gpu(UnitTranscript& fs,
+                                const std::string& prefix,
+                                const std::uint8_t* target_bytes,
+                                std::size_t target_len,
+                                const FrTensor& tensor,
+                                uint rows,
+                                uint cols,
+                                const std::vector<UnitFr>& p_col,
+                                const std::vector<UnitFr>& p_row,
+                                const G1TensorJacobian& G_col,
+                                const UnitG1Affine& U_ipa) {
+    return unit_ipa_prove_gpu_impl(
+        fs, false, nullptr, prefix, target_bytes, target_len,
+        &tensor, nullptr, nullptr, nullptr, rows, cols, p_col, p_row, G_col, U_ipa, nullptr);
+}
+
+UnitIpaProof unit_ipa_prove_blinded_gpu(UnitTranscript& fs,
+                                        const std::string& sk,
+                                        const std::string& prefix,
+                                        const std::uint8_t* target_bytes,
+                                        std::size_t target_len,
+                                        const FrTensor& tensor,
+                                        const std::vector<UnitFr>& row_blinders,
+                                        uint rows,
+                                        uint cols,
+                                        const std::vector<UnitFr>& p_col,
+                                        const std::vector<UnitFr>& p_row,
+                                        const G1TensorJacobian& G_col,
+                                        const UnitG1Affine& U_ipa,
+                                        const UnitG1Affine& H_blind) {
+    return unit_ipa_prove_gpu_impl(
+        fs, true, &sk, prefix, target_bytes, target_len,
+        &tensor, nullptr, nullptr, &row_blinders, rows, cols, p_col, p_row, G_col, U_ipa,
+        &H_blind);
+}
+
+UnitFr unit_eval_tensor_mle_gpu(const FrTensor& tensor,
+                                uint rows,
+                                uint cols,
+                                const std::vector<UnitFr>& p_col,
+                                const std::vector<UnitFr>& p_row) {
+    const std::size_t d = p_col.size();
+    const std::size_t r_bits = p_row.size();
+    if (d == 0U || d > verilora_unit::kUnitMaxIpaRounds ||
+        r_bits > verilora_unit::kUnitMaxRowBits ||
+        d + r_bits > verilora_unit::kUnitMaxTotalBits) {
+        throw UnitProofError("ERR_BOUNDS", "unit_eval_tensor_mle_gpu invalid dimensions");
+    }
+    const std::uint64_t exp_cols = 1ULL << d;
+    const std::uint64_t exp_rows = 1ULL << r_bits;
+    if (static_cast<std::uint64_t>(cols) != exp_cols ||
+        static_cast<std::uint64_t>(rows) != exp_rows ||
+        static_cast<std::uint64_t>(tensor.size) != exp_rows * exp_cols) {
+        throw UnitProofError("ERR_BOUNDS", "unit_eval_tensor_mle_gpu shape mismatch");
+    }
+    const IpaEqFactors col_factors = build_eq_factors(p_col);
+    const IpaEqFactors row_factors = build_eq_factors(p_row);
+    IpaWorkspace& ws = get_ipa_workspace();
+    std::lock_guard<std::mutex> lock(ws.mu);
+    ws.bind_current_device();
+
+    if (rows > 1U) ws.d_w_row.ensure(rows, "mle d_w_row");
+    ws.d_a[0].ensure(cols, "mle d_a");
+    ws.d_b[0].ensure(cols, "mle d_b");
+    ws.d_claim_out.ensure(1U, "mle d_claim_out");
+    ws.d_partial_fr_l.ensure(kIpaMaxFrReduceBlocks, "mle d_partial");
+
+    int* d_noncanon = &ws.d_claim_out.get()->noncanonical;
+    unit_ipa_eq_expand_kernel<<<ipa_grid(cols), 256>>>(
+        col_factors, ws.d_b[0].get(), static_cast<uint>(d), d_noncanon);
+    check_ipa_cuda(cudaGetLastError(), "mle eq_expand col");
+
+    const Fr_t* a_cur_ptr = tensor.gpu_data;
+    if (rows > 1U) {
+        unit_ipa_eq_expand_kernel<<<ipa_grid(rows), 256>>>(
+            row_factors, ws.d_w_row.get(), static_cast<uint>(r_bits), nullptr);
+        check_ipa_cuda(cudaGetLastError(), "mle eq_expand row");
+        unit_ipa_fold_rows_kernel<<<ipa_grid(cols), 256>>>(
+            tensor.gpu_data, ws.d_w_row.get(), ws.d_a[0].get(), rows, cols, d_noncanon);
+        check_ipa_cuda(cudaGetLastError(), "mle fold_rows");
+        a_cur_ptr = ws.d_a[0].get();
+    }
+    const uint claim_blocks = std::min<uint>(
+        kIpaMaxFrReduceBlocks, (cols + kIpaFrReduceBlock - 1U) / kIpaFrReduceBlock);
+    if (claim_blocks == 1U) {
+        unit_ipa_claim_dot_kernel<<<1U, kIpaFrReduceBlock>>>(
+            a_cur_ptr, ws.d_b[0].get(), &ws.d_claim_out.get()->claim, cols, d_noncanon);
+        check_ipa_cuda(cudaGetLastError(), "mle claim_dot single");
+    } else {
+        unit_ipa_claim_dot_kernel<<<claim_blocks, kIpaFrReduceBlock>>>(
+            a_cur_ptr, ws.d_b[0].get(), ws.d_partial_fr_l.get(), cols, d_noncanon);
+        check_ipa_cuda(cudaGetLastError(), "mle claim_dot partial");
+        unit_ipa_fr_reduce_final_kernel<<<1U, kIpaFrFinalBlock>>>(
+            ws.d_partial_fr_l.get(), &ws.d_claim_out.get()->claim, claim_blocks);
+        check_ipa_cuda(cudaGetLastError(), "mle claim_dot final");
+    }
+    IpaClaimGpuOut claim_host{};
+    check_ipa_cuda(
+        cudaMemcpy(&claim_host, ws.d_claim_out.get(), sizeof(IpaClaimGpuOut),
+                   cudaMemcpyDeviceToHost),
+        "mle claim D2H");
+    if (claim_host.noncanonical != 0) {
+        throw UnitProofError("ERR_NONCANONICAL_FR", "non-canonical Fr in GPU MLE eval");
+    }
+    return fr_to_unit_fr_checked(claim_host.claim);
+}
+
+UnitIpaProof unit_ipa_prove_blind_claim_gpu(UnitTranscript& fs,
+                                            const std::string& sk,
+                                            const std::string& prefix,
+                                            const std::uint8_t* target_bytes,
+                                            std::size_t target_len,
+                                            const FrTensor& tensor,
+                                            const std::vector<UnitFr>& row_blinders,
+                                            uint rows,
+                                            uint cols,
+                                            const std::vector<UnitFr>& p_col,
+                                            const std::vector<UnitFr>& p_row,
+                                            const UnitG1Affine& C_claim,
+                                            const UnitFr& claim_blinder,
+                                            const G1TensorJacobian& G_col,
+                                            const UnitG1Affine& U_ipa,
+                                            const UnitG1Affine& H_blind) {
+    return unit_ipa_prove_gpu_impl(
+        fs, true, &sk, prefix, target_bytes, target_len,
+        &tensor, nullptr, nullptr, &row_blinders, rows, cols, p_col, p_row, G_col, U_ipa,
+        &H_blind, &C_claim, &claim_blinder);
+}
+
+UnitIpaProof unit_ipa_prove_blind_claim_vec_gpu(UnitTranscript& fs,
+                                                const std::string& sk,
+                                                const std::string& prefix,
+                                                const std::uint8_t* target_bytes,
+                                                std::size_t target_len,
+                                                const std::vector<UnitFr>& a_vec,
+                                                const UnitFr& row_blinder,
+                                                const std::vector<UnitFr>& b_vec,
+                                                const UnitG1Affine& C_claim,
+                                                const UnitFr& claim_blinder,
+                                                const G1TensorJacobian& G_col,
+                                                const UnitG1Affine& U_ipa,
+                                                const UnitG1Affine& H_blind) {
+    const std::vector<UnitFr> row_blinders{row_blinder};
+    const std::vector<UnitFr> empty_vec{};
+    return unit_ipa_prove_gpu_impl(
+        fs, true, &sk, prefix, target_bytes, target_len,
+        nullptr, &a_vec, &b_vec, &row_blinders,
+        1U, static_cast<uint>(a_vec.size()), empty_vec, empty_vec, G_col, U_ipa,
+        &H_blind, &C_claim, &claim_blinder);
 }
 
 }  // namespace verilora_gpu

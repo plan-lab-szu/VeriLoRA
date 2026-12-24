@@ -19,7 +19,9 @@ namespace verilora_gpu {
 // frozen Section 5.2 public lookup/RoPE tables on GPU (deterministic RAII lifetime).
 struct UnitProverContext {
     G1TensorJacobian G_col;
+    std::vector<verilora_unit::UnitG1Affine> G_col_mask_cpu;
     verilora_unit::UnitG1Affine U_ipa{};
+    verilora_unit::UnitG1Affine H_blind{};
     FrTensor pub_exp_vals;
     FrTensor pub_silu_vals;
     FrTensor pub_silu_grad_vals;

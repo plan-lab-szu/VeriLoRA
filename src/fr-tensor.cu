@@ -153,26 +153,82 @@ KERNEL void Fr_broadcast_mul(GLOBAL Fr_t* arr, Fr_t x, GLOBAL Fr_t* arr_out, uin
 
 // implement the class FrTensor
 
-FrTensor::FrTensor(uint size): size(size), gpu_data(nullptr)
+thread_local FrTensorScratchScope* FrTensorScratchScope::current = nullptr;
+
+FrTensorScratchScope::FrTensorScratchScope(bool enabled) noexcept : previous(current)
 {
-    cudaMalloc((void **)&gpu_data, sizeof(Fr_t) * size);
+    current = enabled ? this : nullptr;
 }
 
-FrTensor::FrTensor(uint size, const Fr_t* cpu_data): size(size), gpu_data(nullptr)
+FrTensorScratchScope::~FrTensorScratchScope() noexcept
 {
-    cudaMalloc((void **)&gpu_data, sizeof(Fr_t) * size);
+    current = previous;
+    clear();
+}
+
+void FrTensorScratchScope::clear() noexcept
+{
+    while (count) cudaFree(cached[--count].ptr);
+    elems = 0;
+}
+
+Fr_t* FrTensorScratchScope::acquire(uint size)
+{
+    for (uint i = count; i > 0; --i) {
+        if (cached[i-1].size != size) continue;
+        Fr_t* ptr = cached[i-1].ptr;
+        cached[i-1] = cached[--count];
+        elems -= size;
+        return ptr;
+    }
+    Fr_t* ptr = nullptr;
+    cudaError_t rc = cudaMalloc(&ptr, sizeof(Fr_t) * size);
+    if (rc == cudaErrorMemoryAllocation && count) {
+        (void)cudaGetLastError();
+        clear();
+        rc = cudaMalloc(&ptr, sizeof(Fr_t) * size);
+    }
+    if (rc != cudaSuccess) {
+        throw std::runtime_error(std::string("FrTensor allocation: ") + cudaGetErrorString(rc));
+    }
+    return ptr;
+}
+
+bool FrTensorScratchScope::recycle(Fr_t* ptr, uint size) noexcept
+{
+    // Bound retained storage independently of the number of layers.
+    constexpr uint limit = (256U << 20) / sizeof(Fr_t);
+    if (!ptr || size < 128 || size > (16U << 20) / sizeof(Fr_t) ||
+        count == sizeof(cached)/sizeof(cached[0]) || elems + size > limit) return false;
+    cached[count++] = Entry{ptr, size};
+    elems += size;
+    return true;
+}
+
+FrTensor::FrTensor(uint size): size(size), gpu_data(nullptr)
+{
+    if (FrTensorScratchScope::current) {
+        gpu_data = FrTensorScratchScope::current->acquire(size);
+    } else {
+        cudaMalloc((void **)&gpu_data, sizeof(Fr_t) * size);
+    }
+}
+
+FrTensor::FrTensor(uint size, const Fr_t* cpu_data): FrTensor(size)
+{
     cudaMemcpy(gpu_data, cpu_data, sizeof(Fr_t) * size, cudaMemcpyHostToDevice);
 }
 
-FrTensor::FrTensor(const FrTensor& t): size(t.size), gpu_data(nullptr)
+FrTensor::FrTensor(const FrTensor& t): FrTensor(t.size)
 {
-    cudaMalloc((void **)&gpu_data, sizeof(Fr_t) * size);
     cudaMemcpy(gpu_data, t.gpu_data, sizeof(Fr_t) * size, cudaMemcpyDeviceToDevice);
 }
 
 FrTensor::~FrTensor()
 {
-    cudaFree(gpu_data);
+    if (!FrTensorScratchScope::current || !FrTensorScratchScope::current->recycle(gpu_data, size)) {
+        cudaFree(gpu_data);
+    }
     gpu_data = nullptr;
 }
 

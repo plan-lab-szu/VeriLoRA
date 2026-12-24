@@ -604,13 +604,79 @@ class S2StageBuilder {
         return gs;
     }
 
-    void build_embed() {
-        UnitScheduledRecord& rec = push_record(kRecEmbedRowSelect);
-        rec.emb_tid = cfg_.tid_w_embed();
-        rec.emb_out_tid = cfg_.tid_h(0U);
-        rec.emb_T = T_;
-        rec.emb_D = cfg_.hidden_dim;
-        rec.emb_V = cfg_.vocab_size;
+    void build_embed(bool include_dataset_row_select) {
+        if (!cfg_.is_v13) {
+            if (include_dataset_row_select) {
+                UnitScheduledRecord& drec = push_record(kRecDatasetRowSelect);
+                drec.ds_batch_size = cfg_.batch_size;
+                drec.ds_seq_len = cfg_.seq_len;
+            }
+            UnitScheduledRecord& rec = push_record(kRecEmbedRowSelect);
+            rec.emb_tid = cfg_.tid_w_embed();
+            rec.emb_out_tid = cfg_.tid_h(0U);
+            rec.emb_T = T_;
+            rec.emb_D = cfg_.hidden_dim;
+            rec.emb_V = cfg_.vocab_size;
+            return;
+        }
+
+        // VLUNIT v1.3 Stage 0: private one-hot token & target indicator validation,
+        // optional private dataset row-select binding, and private embedding lookup.
+        const std::uint32_t V = cfg_.vocab_size;
+        const std::uint32_t Vp = unit_next_pow2_u32(V);
+        const std::uint32_t D = cfg_.hidden_dim;
+        const std::uint32_t oh_tok = cfg_.tid_onehot_tokens();
+        const std::uint32_t oh_tgt = cfg_.tid_onehot_targets();
+        const std::uint32_t h0 = cfg_.tid_h(0U);
+
+        auto constrain_onehot = [&](std::uint32_t oh_tid) {
+            if (V < Vp) {
+                UnitScheduledRecord& mz = push_record(kRecMaskZero);
+                mz.rows = T_;
+                mz.cols = V;
+                mz.had_out = view_direct(oh_tid);
+            }
+            emit_hadamard(T_, V, view_direct(oh_tid), view_direct(oh_tid), view_direct(oh_tid));
+            emit_matmul(T_, V, 1U, view_direct(oh_tid),
+                        view_public(kPubOnesV), view_public(kPubOnesT));
+        };
+        constrain_onehot(oh_tok);
+        constrain_onehot(oh_tgt);
+
+        if (include_dataset_row_select) {
+            const std::uint32_t tok_idx = emit_commit(kRoleAct, 1U, T_, false);
+            const std::uint32_t tgt_idx = emit_commit(kRoleAct, 1U, T_, false);
+            emit_matmul(T_, V, 1U, view_direct(oh_tok),
+                        view_public(kPubColIndexV), view_direct(tok_idx));
+            emit_matmul(T_, V, 1U, view_direct(oh_tgt),
+                        view_public(kPubColIndexV), view_direct(tgt_idx));
+            UnitScheduledRecord& drec = push_record(kRecDatasetRowSelect);
+            drec.ds_batch_size = cfg_.batch_size;
+            drec.ds_seq_len = cfg_.seq_len;
+            drec.ds_tok_idx_tid = tok_idx;
+            drec.ds_tgt_idx_tid = tgt_idx;
+        }
+
+        if (!cfg_.vocab_sharded2()) {
+            emit_matmul(T_, V, D, view_direct(oh_tok),
+                        view_direct(cfg_.tid_w_embed()), view_direct(h0));
+        } else {
+            const std::uint32_t V0 = cfg_.vocab_shard0_rows();
+            const std::uint32_t V1 = cfg_.vocab_shard1_rows();
+            const std::uint32_t h0_s0 = emit_commit(kRoleAct, T_, D, false);
+            const std::uint32_t h0_s1 = emit_commit(kRoleAct, T_, D, false);
+            emit_matmul(T_, V0, D, view_col_select(oh_tok, 0U, V0),
+                        view_direct(cfg_.tid_w_embed()), view_direct(h0_s0));
+            emit_matmul(T_, V1, D, view_col_select(oh_tok, 1U, V0),
+                        view_direct(cfg_.tid_w_embed_s1()), view_direct(h0_s1));
+            const UnitFr one = fr_one();
+            const UnitFr neg_one = fr_neg(one);
+            emit_affine(T_, D, fr_zero(), {
+                {one, view_direct(h0)},
+                {neg_one, view_direct(h0_s0)},
+                {neg_one, view_direct(h0_s1)},
+            });
+        }
     }
 
     void build_layer(std::uint32_t l) {
@@ -636,8 +702,8 @@ class S2StageBuilder {
         const std::uint32_t w_up = base + 6U;
         const std::uint32_t w_gate = base + 7U;
         const std::uint32_t w_down = base + 8U;
-        const std::uint32_t lora_a = base + 9U;
-        const std::uint32_t lora_b = base + 10U;
+        const std::uint32_t lora_a_state = base + 9U;
+        const std::uint32_t lora_b_state = base + 10U;
         const std::uint32_t lora_da = base + 11U;
         const std::uint32_t lora_db = base + 12U;
 
@@ -647,6 +713,18 @@ class S2StageBuilder {
         const UnitFr neg_512 = fr_neg(fr_from_u64(512ULL));
         const UnitFr silu_off = fr_from_u64(8388608ULL);
         const UnitFr neg_256 = fr_neg(fr_from_u64(256ULL));
+
+        // State rescale bridge (kUnitFlagStateRescale): the boundary LORA_A/LORA_B hold the
+        // Q(16+e) state S; the circuit uses A_q = centered_div(S, 2^e).
+        std::uint32_t lora_a = lora_a_state;
+        std::uint32_t lora_b = lora_b_state;
+        if (cfg_.state_shift != 0U) {
+            const std::uint32_t s_e = 1U << cfg_.state_shift;
+            lora_a = emit_commit(kRoleAct, R, D, true);
+            emit_rescale(view_direct(lora_a_state), view_direct(lora_a), R, D, s_e, 4);
+            lora_b = emit_commit(kRoleAct, D, R, true);
+            emit_rescale(view_direct(lora_b_state), view_direct(lora_b), D, R, s_e, 4);
+        }
 
         // ---- Sub-stage 1: Forward Backbone ----
         auto rms1 = emit_rms_norm_fwd(x_tid, w_g1);
@@ -898,8 +976,22 @@ class S2StageBuilder {
         const std::uint32_t hf = rms_f.second;
 
         // 2. Output head: logits = hf @ W_LM_HEAD^T / Q (logical (T, V), phys (T, V_p))
-        const std::uint32_t logits = emit_matmul_rescaled_new(
-            view_direct(hf), view_direct(w_lm, true), T_, D, V, kRoleAct, Q);
+        std::uint32_t logits = 0U;
+        if (!cfg_.vocab_sharded2()) {
+            logits = emit_matmul_rescaled_new(
+                view_direct(hf), view_direct(w_lm, true), T_, D, V, kRoleAct, Q);
+        } else {
+            const std::uint32_t V0 = cfg_.vocab_shard0_rows();
+            const std::uint32_t V1 = cfg_.vocab_shard1_rows();
+            const std::uint32_t w_lm_s1 = cfg_.tid_w_lm_head_s1();
+            const std::uint32_t logits_raw = emit_commit_zp(kRoleRaw, T_, V);
+            logits = emit_commit_zp(kRoleAct, T_, V);
+            emit_matmul(T_, D, V0, view_direct(hf), view_direct(w_lm, true),
+                        view_col_select(logits_raw, 0U, V0));
+            emit_matmul(T_, D, V1, view_direct(hf), view_direct(w_lm_s1, true),
+                        view_col_select(logits_raw, 1U, V0));
+            emit_rescale(view_direct(logits_raw), view_direct(logits), T_, V, Q, 4);
+        }
 
         // 3. VocabSoftmaxCE (all vocab matrices Padded2D logical (T, V), phys (T, V_p))
         const std::uint32_t sel = emit_commit_zp(kRoleSoftmaxAux, T_, V);
@@ -1007,13 +1099,16 @@ class S2StageBuilder {
         });
 
         // 5. Target loss & scalar LOSS_MEAN (1, 2) binding
+        const UnitTensorView onehot_tgt_view =
+            cfg_.is_v13 ? view_direct(cfg_.tid_onehot_targets())
+                        : view_public(kPubOneHotTargets);
         const std::uint32_t tgt_prod = emit_commit_zp(kRoleSoftmaxAux, T_, V);
         const std::uint32_t tgt_shifted = emit_commit(kRoleSoftmaxAux, 1U, T_, false);
         const std::uint32_t loss_rows = emit_commit(kRoleAct, 1U, T_, false);
         const std::uint32_t loss_sum = emit_commit(kRoleRaw, 1U, 2U, false);
 
         emit_hadamard(T_, V, view_direct(tgt_prod), view_direct(shifted),
-                      view_public(kPubOneHotTargets));
+                      onehot_tgt_view);
         emit_matmul(T_, V, 1U, view_direct(tgt_prod),
                     view_public(kPubOnesV), view_direct(tgt_shifted));
         emit_affine(1U, T_, fr_zero(), {
@@ -1024,20 +1119,47 @@ class S2StageBuilder {
         emit_matmul(1U, T_, 2U, view_direct(loss_rows),
                     view_public(kPubOnesTCol0), view_direct(loss_sum));
         emit_rescale(view_direct(loss_sum), view_direct(loss_mean_tid), 1U, 2U, T_, 4);
-        emit_affine(1U, 2U, fr_zero(), {
-            {one, view_direct(loss_mean_tid)},
-            {fr_neg(unit_fr_from_i64(loss_mean_q)), view_public(kPubOneCol0)},
-        });
+        if (!cfg_.is_v13) {
+            emit_affine(1U, 2U, fr_zero(), {
+                {one, view_direct(loss_mean_tid)},
+                {fr_neg(unit_fr_from_i64(loss_mean_q)), view_public(kPubOneCol0)},
+            });
+        } else {
+            // Keep LOSS_MEAN[0] private while enforcing LOSS_MEAN[1] == 0.
+            emit_hadamard(1U, 2U, view_direct(loss_mean_tid),
+                          view_direct(loss_mean_tid), view_public(kPubOneCol0));
+        }
 
         // 6. Output head & final RMSNorm backward -> GH[L]
         const std::uint32_t d_logits = emit_commit_zp(kRoleGradAux, T_, V);
         emit_affine(T_, V, fr_zero(), {
             {one, view_direct(d_logits)},
             {neg_one, view_direct(p_ce)},
-            {qp_fr, view_public(kPubOneHotTargets)},
+            {qp_fr, onehot_tgt_view},
         });
-        const std::uint32_t d_hf = emit_matmul_rescaled_new(
-            view_direct(d_logits), view_direct(w_lm), T_, V, D, kRoleGradAux, QP);
+        std::uint32_t d_hf = 0U;
+        if (!cfg_.vocab_sharded2()) {
+            d_hf = emit_matmul_rescaled_new(
+                view_direct(d_logits), view_direct(w_lm), T_, V, D, kRoleGradAux, QP);
+        } else {
+            const std::uint32_t V0 = cfg_.vocab_shard0_rows();
+            const std::uint32_t V1 = cfg_.vocab_shard1_rows();
+            const std::uint32_t w_lm_s1 = cfg_.tid_w_lm_head_s1();
+            const std::uint32_t d_hf_s0 = emit_commit(kRoleRaw, T_, D, false);
+            const std::uint32_t d_hf_s1 = emit_commit(kRoleRaw, T_, D, false);
+            const std::uint32_t d_hf_raw = emit_commit(kRoleRaw, T_, D, false);
+            d_hf = emit_commit(kRoleGradAux, T_, D, false);
+            emit_matmul(T_, V0, D, view_col_select(d_logits, 0U, V0),
+                        view_direct(w_lm), view_direct(d_hf_s0));
+            emit_matmul(T_, V1, D, view_col_select(d_logits, 1U, V0),
+                        view_direct(w_lm_s1), view_direct(d_hf_s1));
+            emit_affine(T_, D, fr_zero(), {
+                {one, view_direct(d_hf_raw)},
+                {neg_one, view_direct(d_hf_s0)},
+                {neg_one, view_direct(d_hf_s1)},
+            });
+            emit_rescale(view_direct(d_hf_raw), view_direct(d_hf), T_, D, QP, 4);
+        }
         const std::uint32_t gh_f = emit_rms_norm_bwd(h_final, w_gf, d_hf, inv_f);
         emit_affine(T_, D, fr_zero(), {
             {one, view_direct(gh_final)},
@@ -1069,10 +1191,11 @@ class S2StageBuilder {
 
 UnitS2StageSchedule build_s2_embed_schedule(const UnitS2Config& cfg,
                                             std::uint32_t& next_tid_inout,
-                                            std::uint32_t& next_seq_inout) {
+                                            std::uint32_t& next_seq_inout,
+                                            bool include_dataset_row_select) {
     cfg.validate_bounds();
     S2StageBuilder b(cfg, 0U, kUnitLayerGlobal, next_tid_inout, next_seq_inout);
-    b.build_embed();
+    b.build_embed(include_dataset_row_select);
     return b.finish(next_tid_inout, next_seq_inout);
 }
 
@@ -1101,11 +1224,12 @@ UnitS2StageSchedule build_s2_head_ce_schedule(const UnitS2Config& cfg,
     return b.finish(next_tid_inout, next_seq_inout);
 }
 
-std::uint32_t count_s2_unit_records(const UnitS2Config& cfg) {
+std::uint32_t count_s2_unit_records(const UnitS2Config& cfg,
+                                    bool include_dataset_row_select) {
     cfg.validate_bounds();
     std::uint32_t tid = cfg.boundary_count();
     std::uint32_t seq = 0U;
-    (void)build_s2_embed_schedule(cfg, tid, seq);
+    (void)build_s2_embed_schedule(cfg, tid, seq, include_dataset_row_select);
     const std::uint32_t seq_after_embed = seq;
 
     // Layer 0 (has REC_LAYER_BOUNDARY iff L > 1) gives exact per-layer count.

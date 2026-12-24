@@ -7,7 +7,9 @@
 #include "unit-layer-driver.cuh"
 #include "unit-prover-registry.cuh"
 #include "unit-schedule.hpp"
+#include "unit-timing.hpp"
 #include "unit-transcript.hpp"
+#include "unit-zk-primitives.hpp"
 
 #include <array>
 #include <cstdint>
@@ -65,6 +67,55 @@ class UnitProverBackend {
         std::uint32_t tid,
         const std::vector<verilora_unit::UnitFr>& p_col,
         const std::vector<verilora_unit::UnitFr>& p_row);
+    // Optional VLUNIT v1.2 blinding hooks (default implementations preserve
+    // unblinded v1.0 / v1.1 behavior byte-for-byte).
+    virtual std::vector<verilora_unit::UnitG1Affine> commit_inline_rows(
+        std::uint32_t seq_idx,
+        std::uint32_t sub_id,
+        const FrTensor& phys_tensor,
+        uint phys_rows,
+        uint phys_cols,
+        std::vector<verilora_unit::UnitFr>* blinders_out) const;
+    virtual verilora_unit::UnitIpaProof prove_ipa_inline_blinded(
+        const std::string& prefix,
+        const std::uint8_t* target_bytes,
+        std::size_t target_len,
+        const FrTensor& phys_tensor,
+        const std::vector<verilora_unit::UnitFr>& row_blinders,
+        uint phys_rows,
+        uint phys_cols,
+        const std::vector<verilora_unit::UnitFr>& p_col,
+        const std::vector<verilora_unit::UnitFr>& p_row);
+    virtual const std::vector<verilora_unit::UnitFr>* tensor_blinders(
+        std::uint32_t /*tid*/) const {
+        return nullptr;
+    }
+    // Optional VLUNIT v1.3 zero-knowledge masking & T4.4 timing hooks.
+    virtual bool is_zk_masked() const { return false; }
+    virtual const std::string& blinding_key() const;
+    virtual verilora_unit::UnitTranscript& transcript_mut();
+    virtual verilora_unit::UnitTimingBreakdown* timing() const { return nullptr; }
+    virtual verilora_unit::UnitIpaProof prove_ipa_blind_claim_registered_bytes(
+        const std::string& prefix,
+        const std::uint8_t* target_bytes,
+        std::size_t target_len,
+        std::uint32_t tid,
+        const std::vector<verilora_unit::UnitFr>& p_col,
+        const std::vector<verilora_unit::UnitFr>& p_row,
+        const verilora_unit::UnitG1Affine& C_claim,
+        const verilora_unit::UnitFr& claim_blinder);
+    virtual verilora_unit::UnitIpaProof prove_ipa_blind_claim_inline(
+        const std::string& prefix,
+        const std::uint8_t* target_bytes,
+        std::size_t target_len,
+        const FrTensor& phys_tensor,
+        const std::vector<verilora_unit::UnitFr>& row_blinders,
+        uint phys_rows,
+        uint phys_cols,
+        const std::vector<verilora_unit::UnitFr>& p_col,
+        const std::vector<verilora_unit::UnitFr>& p_row,
+        const verilora_unit::UnitG1Affine& C_claim,
+        const verilora_unit::UnitFr& claim_blinder);
 };
 
 // Standalone fixture backend (for KAT A/B and T1.4a per-record unit tests).
@@ -95,6 +146,7 @@ class UnitStandaloneProverBackend : public UnitProverBackend {
 
     const UnitProverContext& ctx() const override { return ctx_; }
     std::uint32_t batch_size() const override { return batch_size_; }
+    verilora_unit::UnitTranscript& transcript_mut() override { return fs_; }
     const verilora_unit::UnitTensorMeta& meta(std::uint32_t tid) const override;
     const FrTensor& witness(std::uint32_t tid) const override;
     void absorb(const std::string& tag,

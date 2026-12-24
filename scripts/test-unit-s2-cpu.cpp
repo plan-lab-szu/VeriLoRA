@@ -1,6 +1,8 @@
 #include "unit-bls12-381.hpp"
+#include "unit-ext-commit.hpp"
 #include "unit-format.hpp"
 #include "unit-ipa.hpp"
+#include "unit-prf.hpp"
 #include "unit-schedule.hpp"
 #include "unit-transcript.hpp"
 #include "unit-verifier-core.hpp"
@@ -366,6 +368,20 @@ void test_s2_schedules() {
 
     verify_cfg(make_tiny_cfg(2U), "TINY2");
 
+    {
+        // State rescale bridge: exactly 12 extra records per layer, none when e == 0.
+        UnitS2Config plain = make_tiny_cfg(2U);
+        UnitS2Config rs = plain;
+        rs.state_shift = 16U;
+        verify_cfg(rs, "TINY2_STATE_RESCALE");
+        require_true(count_s2_unit_records(rs) == count_s2_unit_records(plain) + 12U * plain.num_layers,
+                     "state rescale must add exactly 12 records per layer");
+        rs.state_shift = 1U;
+        require_true(count_s2_unit_records(rs) == count_s2_unit_records(plain) + 12U * plain.num_layers,
+                     "state rescale record count independent of e");
+        std::cout << "CPU_S2_STATE_RESCALE_DELTA_ACCEPT\n";
+    }
+
     UnitS2Config mid{};
     mid.num_layers = 2U;
     mid.batch_size = 1U;
@@ -625,6 +641,503 @@ void test_embed_boundary_and_eviction_cpu() {
     std::cout << "CPU_S2_EMBED_BOUNDARY_EVICTION_ACCEPT\n";
 }
 
+void test_v12_statement_and_ext_codecs() {
+    const UnitS2Config cfg = make_tiny_cfg(2U);
+    const std::uint32_t max_cols = 64U;
+    std::vector<UnitG1Affine> G_col(max_cols);
+    for (std::uint32_t j = 0; j < max_cols; ++j) {
+        G_col[j] = derive_safe_generator(1U, "hyrax-col", j);
+    }
+    const UnitG1Affine H_blind = derive_safe_generator(1U, "hyrax-blind", 0U);
+
+    // 1. Schedule check: v1.2 external bindings adds exactly 1 REC_DATASET_ROW_SELECT at seq 0.
+    const std::uint32_t n_no_ext = count_s2_unit_records(cfg, false);
+    const std::uint32_t n_ext = count_s2_unit_records(cfg, true);
+    require_true(n_ext == n_no_ext + 1U, "v1.2 ext schedule count == v1.1 + 1");
+    std::uint32_t next_tid = cfg.boundary_count();
+    std::uint32_t next_seq = 0U;
+    const UnitS2StageSchedule emb_ext = build_s2_embed_schedule(cfg, next_tid, next_seq, true);
+    require_true(emb_ext.records.size() == 2U, "v1.2 embed stage has 2 records");
+    require_true(emb_ext.records[0].record_type == kRecDatasetRowSelect &&
+                     emb_ext.records[0].seq_idx == 0U &&
+                     emb_ext.records[1].record_type == kRecEmbedRowSelect &&
+                     emb_ext.records[1].seq_idx == 1U,
+                 "v1.2 embed schedule ordering");
+
+    // 2. Build a VLUNIT v1.2 statement with flags = 0x01 (blinded only).
+    UnitStatementV11 st1{};
+    st1.is_v12 = true;
+    st1.flags = kUnitFlagBlindedCommitments;
+    st1.cfg = cfg;
+    st1.model_digest.fill(0x5AU);
+    st1.model_revision = "tiny-v12";
+    st1.token_ids = {1U, 2U, 3U, 4U};
+    st1.targets = {2U, 3U, 4U, 5U};
+    st1.loss_mean_q = 42000LL;
+    const auto metas = unit_expected_v11_boundaries(cfg);
+    st1.boundaries.resize(metas.size());
+    for (std::size_t i = 0; i < metas.size(); ++i) {
+        st1.boundaries[i].meta = metas[i];
+        st1.boundaries[i].row_commitments.assign(metas[i].phys_rows, G_col[i % max_cols]);
+    }
+    const std::vector<std::uint8_t> st1_bytes = st1.serialize();
+    const UnitStatementV11 st1_rt =
+        UnitStatementV11::deserialize(st1_bytes.data(), st1_bytes.size());
+    require_true(st1_rt.is_v12 && st1_rt.flags == kUnitFlagBlindedCommitments &&
+                     !st1_rt.has_external_ext,
+                 "v1.2 flags=0x01 round-trip");
+
+    // Reject invalid v1.2 flags (0x00, 0x02, 0x04).
+    for (std::uint32_t bad_flag : {0x00U, 0x02U, 0x04U, 0x05U}) {
+        UnitStatementV11 bad = st1;
+        bad.flags = bad_flag;
+        require_reject_code([&]() { (void)bad.serialize(); },
+                            "ERR_UNSUPPORTED_FLAGS",
+                            "v1.2 invalid statement flag " + std::to_string(bad_flag));
+    }
+
+    // 3. Build VLUBASE, VLUDATA (blinded & unblinded), VLUBND, and v1.2 statement (flags = 0x03).
+    UnitBaseCommitArchive base{};
+    base.flags = kUnitFlagBlindedCommitments;
+    base.num_layers = cfg.num_layers;
+    base.hidden_dim = cfg.hidden_dim;
+    base.ffn_dim = cfg.ffn_dim;
+    base.num_heads = cfg.num_heads;
+    base.head_dim = cfg.head_dim;
+    base.vocab_size = cfg.vocab_size;
+    base.model_digest = st1.model_digest;
+    base.model_revision = st1.model_revision;
+    base.tensors.push_back(st1.boundaries[0]);
+    base.tensors.push_back(st1.boundaries[1]);
+    base.tensors.push_back(st1.boundaries[2]);
+    for (std::uint32_t l = 0; l < cfg.num_layers; ++l) {
+        const std::uint32_t b = cfg.layer_base_tid(l);
+        for (std::uint32_t k = 0; k < 9U; ++k) {
+            base.tensors.push_back(st1.boundaries[b + k]);
+        }
+    }
+    const std::vector<std::uint8_t> base_bytes = base.serialize();
+    const std::array<std::uint8_t, 32> base_sha =
+        unit_sha256_bytes(base_bytes.data(), base_bytes.size());
+    const UnitBaseCommitArchive base_rt =
+        UnitBaseCommitArchive::deserialize(base_bytes.data(), base_bytes.size());
+    require_true(base_rt.tensors.size() == 9U * cfg.num_layers + 3U, "VLUBASE round-trip");
+    require_true(!base_rt.witness_bound_blinders && base_rt.serialize() == base_bytes,
+                 "legacy VLUBASE byte-identical round-trip");
+    auto tagged_base = base;
+    tagged_base.witness_bound_blinders = true;
+    const auto tagged_bytes = tagged_base.serialize();
+    const auto tagged_rt = UnitBaseCommitArchive::deserialize(tagged_bytes.data(), tagged_bytes.size());
+    require_true(tagged_bytes[7] == 2 && tagged_rt.witness_bound_blinders &&
+                 tagged_rt.serialize() == tagged_bytes, "VLUBASE v2 round-trip");
+
+    // Dataset of 5 samples (phys_rows = 8), S = 4, V = 6.
+    const std::uint32_t N_ds = 5U;
+    std::vector<std::uint32_t> ds_toks(N_ds * cfg.seq_len);
+    std::vector<std::uint32_t> ds_tgts(N_ds * cfg.seq_len);
+    for (std::uint32_t u = 0; u < N_ds; ++u) {
+        for (std::uint32_t t = 0; t < cfg.seq_len; ++t) {
+            ds_toks[u * cfg.seq_len + t] = (u + t) % cfg.vocab_size;
+            ds_tgts[u * cfg.seq_len + t] = (u + t + 1U) % cfg.vocab_size;
+        }
+    }
+    const std::string ds_key_a(32U, '\x31');
+    const std::string ds_key_b(32U, '\x32');
+    const UnitDatasetCommit ds_unblind = unit_commit_dataset_cpu(
+        N_ds, cfg.seq_len, cfg.vocab_size, ds_toks, ds_tgts, "", G_col, H_blind);
+    const UnitDatasetCommit ds_a = unit_commit_dataset_cpu(
+        N_ds, cfg.seq_len, cfg.vocab_size, ds_toks, ds_tgts, ds_key_a, G_col, H_blind);
+    const UnitDatasetCommit ds_b = unit_commit_dataset_cpu(
+        N_ds, cfg.seq_len, cfg.vocab_size, ds_toks, ds_tgts, ds_key_b, G_col, H_blind);
+    require_true(ds_unblind.flags == 0U && ds_a.flags == kUnitFlagBlindedCommitments,
+                 "VLUDATA flags");
+    require_true(ds_a.dataset_digest == ds_b.dataset_digest &&
+                     ds_a.dataset_digest == ds_unblind.dataset_digest,
+                 "VLUDATA digest independent of blinding key");
+    require_true(ds_a.row_commitments != ds_b.row_commitments &&
+                     ds_a.row_commitments != ds_unblind.row_commitments,
+                 "VLUDATA hiding across keys");
+    const std::vector<std::uint8_t> ds_bytes = ds_a.serialize();
+    const std::array<std::uint8_t, 32> ds_sha =
+        unit_sha256_bytes(ds_bytes.data(), ds_bytes.size());
+    const UnitDatasetCommit ds_rt =
+        UnitDatasetCommit::deserialize(ds_bytes.data(), ds_bytes.size());
+    require_true(ds_rt.row_commitments == ds_a.row_commitments, "VLUDATA round-trip");
+
+    // Audit bundle with kappa = 7.
+    UnitAuditBundle bnd{};
+    bnd.num_layers = cfg.num_layers;
+    bnd.lora_rows_per_mat = 1U;
+    bnd.step_id = 3ULL;
+    bnd.unit_id = 1U;
+    bnd.kappa = 7ULL;
+    bnd.sigma_id.fill(0xAAU);
+    bnd.seal_chain_root.fill(0xBBU);
+    bnd.sample_indices = {2U};
+    const UnitFr kappa_fr = fr_from_u64(bnd.kappa);
+    for (std::uint32_t l = 0; l < cfg.num_layers; ++l) {
+        const std::uint32_t b = cfg.layer_base_tid(l);
+        bnd.state_A.push_back(st1.boundaries[b + 9U].row_commitments[0]);
+        bnd.state_B.push_back(st1.boundaries[b + 10U].row_commitments[0]);
+        bnd.scaled_grad_A.push_back(g1_mul(st1.boundaries[b + 11U].row_commitments[0], kappa_fr));
+        bnd.scaled_grad_B.push_back(g1_mul(st1.boundaries[b + 12U].row_commitments[0], kappa_fr));
+    }
+    const std::vector<std::uint8_t> bnd_bytes = bnd.serialize();
+    const UnitAuditBundle bnd_rt =
+        UnitAuditBundle::deserialize(bnd_bytes.data(), bnd_bytes.size());
+    require_true(bnd_rt.scaled_grad_B == bnd.scaled_grad_B, "VLUBND round-trip");
+
+    // Assemble v1.2 statement with flags = 0x03.
+    UnitStatementV11 st3 = st1;
+    st3.flags = kUnitFlagBlindedCommitments | kUnitFlagExternalBindings;
+    st3.has_external_ext = true;
+    st3.external_ext.step_id = bnd.step_id;
+    st3.external_ext.unit_id = bnd.unit_id;
+    st3.external_ext.kappa = bnd.kappa;
+    st3.external_ext.sigma_id = bnd.sigma_id;
+    st3.external_ext.seal_chain_root = bnd.seal_chain_root;
+    st3.external_ext.base_archive_sha256 = base_sha;
+    st3.external_ext.dataset_commit_sha256 = ds_sha;
+    st3.external_ext.sample_indices = bnd.sample_indices;
+    const std::vector<std::uint8_t> st3_bytes = st3.serialize();
+    const UnitStatementV11 st3_rt =
+        UnitStatementV11::deserialize(st3_bytes.data(), st3_bytes.size());
+    require_true(st3_rt.has_external_bindings() &&
+                     st3_rt.external_ext.sample_indices == bnd.sample_indices &&
+                     st3_rt.external_ext.kappa == 7ULL,
+                 "v1.2 flags=0x03 statement round-trip");
+
+    // Verify all external bindings ACCEPT, then test all 4 mismatch error codes.
+    UnitExternalVerifyInputs ext{};
+    ext.has_base = true;
+    ext.base_archive = base_rt;
+    ext.base_archive_sha256 = base_sha;
+    ext.has_dataset = true;
+    ext.dataset_commit = ds_rt;
+    ext.dataset_commit_sha256 = ds_sha;
+    ext.has_bundle = true;
+    ext.audit_bundle = bnd_rt;
+    ext.verify_all_against_statement(st3_rt);
+
+    // Base tamper -> ERR_EXT_BASE_MISMATCH
+    {
+        UnitExternalVerifyInputs bad = ext;
+        bad.base_archive.tensors[0].row_commitments[0] = H_blind;
+        require_reject_code([&]() { bad.verify_all_against_statement(st3_rt); },
+                            "ERR_EXT_BASE_MISMATCH", "base commitment mismatch");
+    }
+    {
+        UnitExternalVerifyInputs bad = ext;
+        bad.base_archive_sha256[0] ^= 0x01U;
+        require_reject_code([&]() { bad.verify_all_against_statement(st3_rt); },
+                            "ERR_EXT_BASE_MISMATCH", "base archive sha256 mismatch");
+    }
+    // Dataset tamper -> ERR_EXT_DATA_MISMATCH
+    {
+        UnitExternalVerifyInputs bad = ext;
+        bad.dataset_commit_sha256[0] ^= 0x01U;
+        require_reject_code([&]() { bad.verify_all_against_statement(st3_rt); },
+                            "ERR_EXT_DATA_MISMATCH", "dataset sha256 mismatch");
+    }
+    {
+        UnitExternalVerifyInputs bad = ext;
+        bad.audit_bundle.sample_indices[0] = 4U;
+        require_reject_code([&]() { bad.verify_all_against_statement(st3_rt); },
+                            "ERR_EXT_DATA_MISMATCH", "bundle sample_indices mismatch");
+    }
+    // State tamper -> ERR_EXT_STATE_MISMATCH
+    {
+        UnitExternalVerifyInputs bad = ext;
+        bad.audit_bundle.state_A[1] = H_blind;
+        require_reject_code([&]() { bad.verify_all_against_statement(st3_rt); },
+                            "ERR_EXT_STATE_MISMATCH", "state_A commitment mismatch");
+    }
+    // Grad & kappa tamper -> ERR_EXT_GRAD_MISMATCH
+    {
+        UnitExternalVerifyInputs bad = ext;
+        bad.audit_bundle.scaled_grad_B[0] = H_blind;
+        require_reject_code([&]() { bad.verify_all_against_statement(st3_rt); },
+                            "ERR_EXT_GRAD_MISMATCH", "scaled_grad_B commitment mismatch");
+    }
+    {
+        UnitExternalVerifyInputs bad = ext;
+        bad.audit_bundle.kappa = 8ULL;
+        require_reject_code([&]() { bad.verify_all_against_statement(st3_rt); },
+                            "ERR_EXT_GRAD_MISMATCH", "bundle kappa mismatch");
+    }
+    // Downgrade rejection: external inputs supplied against flags=0x01 statement -> ERR_UNSUPPORTED_FLAGS.
+    {
+        require_reject_code([&]() { ext.verify_all_against_statement(st1_rt); },
+                            "ERR_UNSUPPORTED_FLAGS", "downgrade flags=0x01 with ext inputs");
+    }
+    // Direct C++ API short vectors must fail validation cleanly (no OOB).
+    {
+        UnitExternalVerifyInputs bad = ext;
+        bad.base_archive.tensors.pop_back();
+        require_reject_code([&]() { bad.verify_all_against_statement(st3_rt); },
+                            "ERR_EXT_BASE_MISMATCH", "direct API short base_archive.tensors");
+    }
+    {
+        UnitExternalVerifyInputs bad = ext;
+        bad.audit_bundle.state_A.pop_back();
+        require_reject_code([&]() { bad.verify_all_against_statement(st3_rt); },
+                            "ERR_EXT_STATE_MISMATCH", "direct API short audit_bundle.state_A");
+    }
+    // Oversized dataset dimensions rejected before allocation.
+    {
+        std::vector<std::uint32_t> empty_v;
+        require_reject_code(
+            [&]() {
+                (void)unit_commit_dataset_cpu(65536U, 1024U, 6U, empty_v, empty_v, "", G_col, H_blind);
+            },
+            "ERR_BOUNDS", "oversized dataset rejected before allocation");
+    }
+    std::cout << "CPU_V12_STATEMENT_AND_EXT_CODECS_ACCEPT\n";
+}
+
+void test_v12_dataset_row_select_cpu() {
+    const std::uint32_t max_cols = 64U;
+    std::vector<UnitG1Affine> G_col(max_cols);
+    for (std::uint32_t j = 0; j < max_cols; ++j) {
+        G_col[j] = derive_safe_generator(1U, "hyrax-col", j);
+    }
+    const UnitG1Affine U_ipa = derive_safe_generator(1U, "ipa-u", 0U);
+    const UnitG1Affine H_blind = derive_safe_generator(1U, "hyrax-blind", 0U);
+
+    auto run_case = [&](std::uint32_t B, bool blind_ds) {
+        UnitS2Config cfg = make_tiny_cfg(1U);
+        cfg.batch_size = B;
+        const std::uint32_t S = cfg.seq_len;
+        const std::uint32_t V = cfg.vocab_size;
+        const std::uint32_t N_ds = 6U;
+        std::vector<std::uint32_t> ds_toks(N_ds * S);
+        std::vector<std::uint32_t> ds_tgts(N_ds * S);
+        for (std::uint32_t u = 0; u < N_ds; ++u) {
+            for (std::uint32_t t = 0; t < S; ++t) {
+                ds_toks[u * S + t] = (u * 3U + t) % V;
+                ds_tgts[u * S + t] = (u * 3U + t + 1U) % V;
+            }
+        }
+        const std::string ds_key = blind_ds ? std::string(32U, '\x42') : std::string();
+        const std::string prover_key(32U, '\x77');
+
+        const UnitDatasetCommit ds = unit_commit_dataset_cpu(
+            N_ds, S, V, ds_toks, ds_tgts, ds_key, G_col, H_blind);
+        const std::vector<std::uint8_t> ds_bytes = ds.serialize();
+        const std::array<std::uint8_t, 32> ds_sha =
+            unit_sha256_bytes(ds_bytes.data(), ds_bytes.size());
+
+        const std::vector<std::uint32_t> sample_indices =
+            (B == 1U) ? std::vector<std::uint32_t>{3U} : std::vector<std::uint32_t>{1U, 4U};
+
+        UnitStatementV11 st{};
+        st.is_v12 = true;
+        st.flags = kUnitFlagBlindedCommitments | kUnitFlagExternalBindings;
+        st.cfg = cfg;
+        st.model_digest.fill(0x33U);
+        st.model_revision = "tiny-ds-test";
+        for (std::uint32_t b = 0; b < B; ++b) {
+            const std::uint32_t u = sample_indices[b];
+            for (std::uint32_t t = 0; t < S; ++t) {
+                st.token_ids.push_back(ds_toks[u * S + t]);
+                st.targets.push_back(ds_tgts[u * S + t]);
+            }
+        }
+        st.loss_mean_q = 777LL;
+        const auto metas = unit_expected_v11_boundaries(cfg);
+        st.boundaries.resize(metas.size());
+        for (std::size_t i = 0; i < metas.size(); ++i) {
+            st.boundaries[i].meta = metas[i];
+            st.boundaries[i].row_commitments.assign(metas[i].phys_rows, G_col[0]);
+        }
+
+        UnitBaseCommitArchive base{};
+        base.flags = kUnitFlagBlindedCommitments;
+        base.num_layers = cfg.num_layers;
+        base.hidden_dim = cfg.hidden_dim;
+        base.ffn_dim = cfg.ffn_dim;
+        base.num_heads = cfg.num_heads;
+        base.head_dim = cfg.head_dim;
+        base.vocab_size = cfg.vocab_size;
+        base.model_digest = st.model_digest;
+        base.model_revision = st.model_revision;
+        for (std::uint32_t i = 0; i < 3U; ++i) base.tensors.push_back(st.boundaries[i]);
+        const std::uint32_t lb0 = cfg.layer_base_tid(0U);
+        for (std::uint32_t k = 0; k < 9U; ++k) base.tensors.push_back(st.boundaries[lb0 + k]);
+        const std::vector<std::uint8_t> base_bytes = base.serialize();
+        const std::array<std::uint8_t, 32> base_sha =
+            unit_sha256_bytes(base_bytes.data(), base_bytes.size());
+
+        UnitAuditBundle bnd{};
+        bnd.num_layers = cfg.num_layers;
+        bnd.lora_rows_per_mat = 1U;
+        bnd.step_id = 1ULL;
+        bnd.unit_id = 0U;
+        bnd.kappa = 2ULL;
+        bnd.sigma_id.fill(0x11U);
+        bnd.seal_chain_root.fill(0x22U);
+        bnd.sample_indices = sample_indices;
+        const UnitFr kfr = fr_from_u64(bnd.kappa);
+        bnd.state_A = {st.boundaries[lb0 + 9U].row_commitments[0]};
+        bnd.state_B = {st.boundaries[lb0 + 10U].row_commitments[0]};
+        bnd.scaled_grad_A = {g1_mul(st.boundaries[lb0 + 11U].row_commitments[0], kfr)};
+        bnd.scaled_grad_B = {g1_mul(st.boundaries[lb0 + 12U].row_commitments[0], kfr)};
+
+        st.has_external_ext = true;
+        st.external_ext.step_id = bnd.step_id;
+        st.external_ext.unit_id = bnd.unit_id;
+        st.external_ext.kappa = bnd.kappa;
+        st.external_ext.sigma_id = bnd.sigma_id;
+        st.external_ext.seal_chain_root = bnd.seal_chain_root;
+        st.external_ext.base_archive_sha256 = base_sha;
+        st.external_ext.dataset_commit_sha256 = ds_sha;
+        st.external_ext.sample_indices = sample_indices;
+
+        const std::vector<std::uint8_t> st_bytes = st.serialize();
+        const std::array<std::uint8_t, 32> st_sha =
+            unit_sha256_bytes(st_bytes.data(), st_bytes.size());
+
+        UnitExternalVerifyInputs ext{};
+        ext.has_base = true;
+        ext.base_archive = base;
+        ext.base_archive_sha256 = base_sha;
+        ext.has_dataset = true;
+        ext.dataset_commit = ds;
+        ext.dataset_commit_sha256 = ds_sha;
+        ext.has_bundle = true;
+        ext.audit_bundle = bnd;
+
+        // Build honest REC_DATASET_ROW_SELECT (seq = 0).
+        UnitTranscript pfs;
+        pfs.absorb("statement.sha256", st_sha.data(), st_sha.size());
+        UnitByteWriter rh;
+        rh.write_u16(kRecDatasetRowSelect);
+        rh.write_u32(0U);
+        pfs.absorb("rec.hdr", rh.buf.data(), rh.buf.size());
+
+        UnitByteWriter mw;
+        mw.write_u32(ds.num_samples);
+        mw.write_u32(ds.phys_rows);
+        mw.write_u32(B);
+        mw.write_u32(S);
+        mw.write_bytes(ds_sha.data(), ds_sha.size());
+        for (std::uint32_t idx : sample_indices) mw.write_u32(idx);
+        pfs.absorb("dataset.meta", mw.buf.data(), mw.buf.size());
+
+        const std::uint32_t d_b = unit_log2_pow2(B);
+        const std::uint32_t d_c = unit_log2_pow2(2U * S);
+        const std::vector<UnitFr> r_b = (d_b > 0U) ? pfs.challenge("dataset.r_b", d_b)
+                                                   : std::vector<UnitFr>{};
+        const std::vector<UnitFr> r_c = pfs.challenge("dataset.r_c", d_c);
+        const std::vector<UnitFr> w_b =
+            (B == 1U) ? std::vector<UnitFr>{fr_one()} : unit_mle_weights(r_b);
+
+        const std::uint32_t width = 2U * S;
+        std::vector<UnitFr> agg_row(width, fr_zero());
+        UnitFr agg_rho = fr_zero();
+        const std::vector<UnitFr> ds_blinders =
+            blind_ds ? unit_derive_data_blinders(ds_key, ds.dataset_digest, ds.phys_rows)
+                     : std::vector<UnitFr>(ds.phys_rows, fr_zero());
+        for (std::uint32_t b = 0; b < B; ++b) {
+            const std::uint32_t u = sample_indices[b];
+            agg_rho = fr_add(agg_rho, fr_mul(w_b[b], ds_blinders[u]));
+            for (std::uint32_t t = 0; t < S; ++t) {
+                agg_row[t] = fr_add(agg_row[t], fr_mul(w_b[b], fr_from_u64(ds_toks[u * S + t])));
+                agg_row[S + t] =
+                    fr_add(agg_row[S + t], fr_mul(w_b[b], fr_from_u64(ds_tgts[u * S + t])));
+            }
+        }
+
+        UnitByteWriter target_w;
+        static const char kDsTag[] = "dataset.row";
+        target_w.write_bytes(kDsTag, sizeof(kDsTag) - 1U);
+        target_w.write_bytes(ds_sha.data(), ds_sha.size());
+        const UnitIpaProof open_data = unit_ipa_prove_blinded_cpu(
+            pfs, prover_key, "dataset.open", target_w.buf.data(), target_w.buf.size(),
+            agg_row, {agg_rho}, 1U, width, r_c, {}, G_col, U_ipa, H_blind);
+
+        UnitByteWriter payload;
+        payload.write_bytes(mw.buf.data(), mw.buf.size());
+        const std::vector<std::uint8_t> open_wire = unit_ipa_serialize(open_data);
+        payload.write_bytes(open_wire.data(), open_wire.size());
+
+        UnitByteWriter frame_w;
+        UnitRecordFrameHeader fh{};
+        fh.record_type = kRecDatasetRowSelect;
+        fh.record_flags = 0U;
+        fh.seq_idx = 0U;
+        fh.payload_len = static_cast<std::uint32_t>(payload.buf.size());
+        fh.serialize(frame_w);
+        frame_w.write_bytes(payload.buf.data(), payload.buf.size());
+        const std::vector<std::uint8_t> frame = frame_w.buf;
+
+        std::uint32_t ds_next_tid = cfg.boundary_count();
+        std::uint32_t ds_next_seq = 0U;
+        const UnitS2StageSchedule sched =
+            build_s2_embed_schedule(cfg, ds_next_tid, ds_next_seq, true);
+
+        // Honest verify (both unbatched and batched stage flush).
+        for (bool batch_ipa : {false, true}) {
+            UnitRecordVerifierSession sess(st_sha, st, G_col, U_ipa, batch_ipa, &H_blind, &ext);
+            UnitByteReader r(frame.data(), frame.size());
+            sess.verify_next_frame(r, &sched.records[0]);
+            if (batch_ipa) sess.flush_v11_stage_and_evict(0U);
+            require_true(sess.transcript().state() == pfs.state(),
+                         "dataset row select transcript matches prover");
+        }
+
+        // Tamper 1: wrong sample_index in payload -> ERR_EXT_DATA_MISMATCH.
+        {
+            std::vector<std::uint8_t> bad = frame;
+            // Frame hdr = 12B, meta = 4*4 + 32 = 48B, first sample_index at offset 60.
+            bad[60] ^= 0x01U;
+            UnitRecordVerifierSession sess(st_sha, st, G_col, U_ipa, false, &H_blind, &ext);
+            UnitByteReader r(bad.data(), bad.size());
+            require_reject_code([&]() { sess.verify_next_frame(r, &sched.records[0]); },
+                                "ERR_EXT_DATA_MISMATCH", "tampered dataset sample_index");
+        }
+        // Tamper 2: tampered open_data z_a -> ERR_OPENING_REJECTED (unbatched & batched).
+        for (bool batch_ipa : {false, true}) {
+            std::vector<std::uint8_t> bad = frame;
+            bad[bad.size() - 40U] ^= 0x01U;  // flip bit inside z_a
+            UnitRecordVerifierSession sess(st_sha, st, G_col, U_ipa, batch_ipa, &H_blind, &ext);
+            UnitByteReader r(bad.data(), bad.size());
+            require_reject_code(
+                [&]() {
+                    sess.verify_next_frame(r, &sched.records[0]);
+                    if (batch_ipa) sess.flush_v11_stage_and_evict(0U);
+                },
+                "ERR_OPENING_REJECTED",
+                batch_ipa ? "tampered open_data z_a batched" : "tampered open_data z_a");
+        }
+        // Tamper 3: statement token_ids modified (out-of-C_D injection) -> ERR_EXT_DATA_MISMATCH.
+        {
+            UnitStatementV11 bad_st = st;
+            bad_st.token_ids[0] = (bad_st.token_ids[0] + 1U) % V;
+            UnitRecordVerifierSession sess(st_sha, bad_st, G_col, U_ipa, false, &H_blind, &ext);
+            UnitByteReader r(frame.data(), frame.size());
+            require_reject_code([&]() { sess.verify_next_frame(r, &sched.records[0]); },
+                                "ERR_EXT_DATA_MISMATCH", "out-of-C_D token_id injection");
+        }
+        // Tamper 4: VLUDATA row commitment mutated -> ERR_OPENING_REJECTED.
+        {
+            UnitExternalVerifyInputs bad_ext = ext;
+            bad_ext.dataset_commit.row_commitments[sample_indices[0]] =
+                g1_add(bad_ext.dataset_commit.row_commitments[sample_indices[0]], H_blind);
+            UnitRecordVerifierSession sess(st_sha, st, G_col, U_ipa, false, &H_blind, &bad_ext);
+            UnitByteReader r(frame.data(), frame.size());
+            require_reject_code([&]() { sess.verify_next_frame(r, &sched.records[0]); },
+                                "ERR_OPENING_REJECTED", "tampered VLUDATA row commitment");
+        }
+    };
+
+    run_case(1U, true);
+    run_case(1U, false);
+    run_case(2U, true);
+    run_case(2U, false);
+    std::cout << "CPU_V12_DATASET_ROW_SELECT_ACCEPT\n";
+}
+
 }  // namespace
 
 int main() {
@@ -634,6 +1147,8 @@ int main() {
         test_s2_sentinels_and_views();
         test_s2_schedules();
         test_embed_boundary_and_eviction_cpu();
+        test_v12_statement_and_ext_codecs();
+        test_v12_dataset_row_select_cpu();
         std::cout << "UNIT_S2_CPU_ACCEPT\n";
         return 0;
     } catch (const std::exception& err) {

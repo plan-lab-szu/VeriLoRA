@@ -272,7 +272,7 @@ void test_views_and_lookup_tables() {
             "ERR_VIEW_MISMATCH", "VIEW_ROW_SELECT out of bounds");
     }
 
-    // 4. Lookup range & mapping batch inversion vs naive + zero-denom guard.
+    // 4. Lookup evaluations vs naive inversion + zero-denominator guard.
     {
         const UnitFr beta = fs.challenge_one("lu.beta");
         const auto v2 = fs.challenge("lu.v2", 13);
@@ -290,6 +290,25 @@ void test_views_and_lookup_tables() {
         require_reject_code(
             [&]() { (void)unit_eval_range_table(-4096, 8192U, bad_beta, v2); },
             "ERR_LOOKUP_ZERO_DENOM", "range zero denom");
+
+        // Exercise both ends of the tree, including every parallel join level.
+        for (unsigned bits : {1U, 2U, 12U, 16U}) {
+            const unsigned n = 1U << bits;
+            const unsigned sel = (n - 1U) & 0xa5a5U;
+            std::vector<UnitFr> vertex(bits);
+            for (unsigned b = 0; b < bits; ++b) vertex[b] = fr_from_u64((sel >> b) & 1U);
+            const auto at = unit_eval_range_table(-10, n, beta, vertex);
+            const UnitFr t = fr_from_i64(static_cast<std::int64_t>(sel) - 10);
+            require_true(at.T_eval == t && at.B_eval == fr_inv(fr_add(t, beta)),
+                         "range vertex evaluation");
+            // Zero-weight leaves still have to reject a pole.
+            for (unsigned i : {0U, n / 2U, n - 1U}) {
+                require_reject_code(
+                    [&]() { (void)unit_eval_range_table(-10, n, fr_sub(fr_from_u64(10),
+                                                                        fr_from_u64(i)), vertex); },
+                    "ERR_LOOKUP_ZERO_DENOM", "range boundary pole");
+            }
+        }
 
         // EXP mapping table differential + zero-denom rejection
         const UnitFr rc = fs.challenge_one("lum.rc");

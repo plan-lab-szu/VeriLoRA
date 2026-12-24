@@ -1,5 +1,8 @@
 # Roadmap
 
+> **Note:** this document is kept as the historical NDSS 2026 full-paper
+> roadmap reference. See [README.md](../README.md) for the current status.
+
 Goal: make the implementation match the protocol and security statements of the
 NDSS 2026 VeriLoRA paper. This roadmap covers correctness and completeness;
 performance work comes afterwards.

@@ -1,0 +1,50 @@
+{
+  "num_layers": 1,
+  "batch_size": 1,
+  "seq_len": 512,
+  "hidden_dim": 4096,
+  "ffn_dim": 11008,
+  "num_heads": 32,
+  "head_dim": 128,
+  "lora_rank": 8,
+  "vocab_size": 32000,
+  "format_version": "1.3",
+  "vocab_sharded2": true,
+  "total_records": 5297,
+  "total_tensors": 3444,
+  "stmt_bytes": 10520139,
+  "proof_bytes": 199227100,
+  "peak_gpu_alloc_bytes": 12120358912,
+  "statement_sha256": "6abfd3743575969cfb6d72eae9cd08a90e733fb7171a59c88ca758352095e8b7",
+  "transcript_digest": "1771f5b87c084cf6baf7660ce1cc7168723d7e08945a4f164d0f888bd4bf88d0",
+  "pass1_embed_s": 3.513609,
+  "pass1_fwd_s": 18.280748,
+  "pass1_head_ce_s": 18.802034,
+  "pass1_bwd_s": 26.473759,
+  "pass2_embed_s": 2.462925,
+  "pass2_layers_s": 711.611054,
+  "pass2_head_ce_s": 77.150868,
+  "total_s": 861.332702,
+  "by_phase_s": {
+    "embed": 2.473306,
+    "forward": 249.422273,
+    "loss": 56.240128,
+    "backward": 306.200205
+  },
+  "by_category_s": {
+    "witness": 47.647443,
+    "sumcheck": 12.058154,
+    "lookup": 57.202234,
+    "commit": 263.144168,
+    "opening": 230.051594,
+    "hash": 3.759931,
+    "transfer": 0.472386
+  },
+  "phase_x_category_s": {
+    "embed": {"witness": 0.000491, "sumcheck": 0.110945, "lookup": 0.000000, "commit": 1.424393, "opening": 0.847472, "hash": 0.002347, "transfer": 0.087658},
+    "forward": {"witness": 11.603495, "sumcheck": 6.991372, "lookup": 20.602051, "commit": 104.151337, "opening": 104.127149, "hash": 1.834281, "transfer": 0.112587},
+    "loss": {"witness": 16.071615, "sumcheck": 0.631388, "lookup": 0.901450, "commit": 28.454264, "opening": 10.005566, "hash": 0.055487, "transfer": 0.120358},
+    "backward": {"witness": 19.971841, "sumcheck": 4.324450, "lookup": 35.698734, "commit": 129.114173, "opening": 115.071407, "hash": 1.867816, "transfer": 0.151783}
+  },
+  "layer_prove_s": [711.570584]
+}

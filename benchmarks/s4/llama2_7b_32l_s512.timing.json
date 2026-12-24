@@ -1,0 +1,50 @@
+{
+  "num_layers": 32,
+  "batch_size": 1,
+  "seq_len": 512,
+  "hidden_dim": 4096,
+  "ffn_dim": 11008,
+  "num_heads": 32,
+  "head_dim": 128,
+  "lora_rank": 8,
+  "vocab_size": 32000,
+  "format_version": "1.3",
+  "vocab_sharded2": true,
+  "total_records": 161165,
+  "total_tensors": 105093,
+  "stmt_bytes": 135495399,
+  "proof_bytes": 6136631184,
+  "peak_gpu_alloc_bytes": 12128747520,
+  "statement_sha256": "411dfbdb6c41193138f8f92d6d83efcc9555afaee7ec17c36d312bd06d09096b",
+  "transcript_digest": "a8538a6fe5fe387d312d18954403c154f2bf094c3f9e9004da944ea307cbfe3b",
+  "pass1_embed_s": 1.884878,
+  "pass1_fwd_s": 597.407087,
+  "pass1_head_ce_s": 16.070976,
+  "pass1_bwd_s": 830.577596,
+  "pass2_embed_s": 2.533297,
+  "pass2_layers_s": 17688.043442,
+  "pass2_head_ce_s": 75.168588,
+  "total_s": 19250.141741,
+  "by_phase_s": {
+    "embed": 2.050368,
+    "forward": 7803.453752,
+    "loss": 53.192545,
+    "backward": 8141.359953
+  },
+  "by_category_s": {
+    "witness": 1052.894377,
+    "sumcheck": 59.281098,
+    "lookup": 353.246987,
+    "commit": 7479.160344,
+    "opening": 6930.172341,
+    "hash": 114.865572,
+    "transfer": 10.435898
+  },
+  "phase_x_category_s": {
+    "embed": {"witness": 0.000418, "sumcheck": 0.122677, "lookup": 0.000000, "commit": 0.944347, "opening": 0.893225, "hash": 0.002320, "transfer": 0.087380},
+    "forward": {"witness": 388.569083, "sumcheck": 35.136742, "lookup": 207.533313, "commit": 3711.883208, "opening": 3398.540091, "hash": 57.535076, "transfer": 4.256240},
+    "loss": {"witness": 14.536964, "sumcheck": 0.618945, "lookup": 0.887314, "commit": 27.327477, "opening": 9.637589, "hash": 0.054314, "transfer": 0.129943},
+    "backward": {"witness": 649.787913, "sumcheck": 23.402735, "lookup": 144.826360, "commit": 3739.005312, "opening": 3521.101436, "hash": 57.273862, "transfer": 5.962336}
+  },
+  "layer_prove_s": [525.319723, 519.086563, 522.391391, 521.039853, 519.281413, 522.228463, 535.371257, 530.424433, 622.074620, 589.902000, 582.679847, 578.314853, 592.371917, 591.621634, 588.631703, 596.221681, 669.266286, 563.844349, 515.525294, 517.938397, 516.365115, 513.571252, 515.600422, 516.464893, 515.784303, 519.505441, 518.211067, 523.384426, 624.791662, 568.458124, 571.120220, 580.281283]
+}

@@ -2,8 +2,10 @@
 
 #include "safe-generators.cuh"
 #include "unit-ipa-gpu.cuh"
+#include "unit-prf.hpp"
 #include "unit-relation-prover.cuh"
 #include "unit-schedule.hpp"
+#include "unit-zk-primitives.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -254,6 +256,106 @@ __global__ void s2_embed_gather_kernel(const Fr_t* w_embed,
     const uint c = static_cast<uint>(gid % D);
     const std::size_t row = static_cast<std::size_t>(token_ids[t]);
     out[gid] = w_embed[row * D + c];
+}
+
+__global__ void s2_embed_gather_sharded2_masked_kernel(const Fr_t* w_shard,
+                                                       const uint* token_ids,
+                                                       Fr_t* out,
+                                                       uint T,
+                                                       uint D,
+                                                       uint row_start,
+                                                       uint slice_rows) {
+    const std::size_t gid =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(T) * D;
+    if (gid >= total) return;
+    const uint t = static_cast<uint>(gid / D);
+    const uint c = static_cast<uint>(gid % D);
+    const uint tok = token_ids[t];
+    if (tok >= row_start && tok < row_start + slice_rows) {
+        out[gid] = w_shard[static_cast<std::size_t>(tok - row_start) * D + c];
+    } else {
+        out[gid] = s2_fr_zero();
+    }
+}
+
+__global__ void s2_embed_gather_sharded2_kernel(const Fr_t* w_s0,
+                                                const Fr_t* w_s1,
+                                                const uint* token_ids,
+                                                Fr_t* out,
+                                                uint T,
+                                                uint D,
+                                                uint V0) {
+    const std::size_t gid =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(T) * D;
+    if (gid >= total) return;
+    const uint t = static_cast<uint>(gid / D);
+    const uint c = static_cast<uint>(gid % D);
+    const uint tok = token_ids[t];
+    if (tok < V0) {
+        out[gid] = w_s0[static_cast<std::size_t>(tok) * D + c];
+    } else {
+        out[gid] = w_s1[static_cast<std::size_t>(tok - V0) * D + c];
+    }
+}
+
+__global__ void s2_build_onehot_kernel(const uint* ids,
+                                       Fr_t* out,
+                                       uint T,
+                                       uint V,
+                                       uint Vp) {
+    const std::size_t gid =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(T) * Vp;
+    if (gid >= total) return;
+    const uint r = static_cast<uint>(gid / Vp);
+    const uint c = static_cast<uint>(gid % Vp);
+    out[gid] = (c < V && c == ids[r]) ? Fr_t{1, 0, 0, 0, 0, 0, 0, 0} : s2_fr_zero();
+}
+
+__global__ void s2_merge_vocab_shards_cols_kernel(const Fr_t* s0,
+                                                  const Fr_t* s1,
+                                                  Fr_t* dst,
+                                                  uint T,
+                                                  uint V0,
+                                                  uint V1,
+                                                  uint V0p,
+                                                  uint V1p,
+                                                  uint Vp) {
+    const std::size_t gid =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(T) * Vp;
+    if (gid >= total) return;
+    const uint r = static_cast<uint>(gid / Vp);
+    const uint c = static_cast<uint>(gid % Vp);
+    if (c < V0) {
+        dst[gid] = s0[static_cast<std::size_t>(r) * V0p + c];
+    } else if (c < V0 + V1) {
+        dst[gid] = s1[static_cast<std::size_t>(r) * V1p + (c - V0)];
+    } else {
+        dst[gid] = s2_fr_zero();
+    }
+}
+
+__global__ void s2_extract_vocab_shard_cols_kernel(const Fr_t* src,
+                                                   Fr_t* dst,
+                                                   uint T,
+                                                   uint Vp,
+                                                   uint col_start,
+                                                   uint slice_cols,
+                                                   uint slice_phys_cols) {
+    const std::size_t gid =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(T) * slice_phys_cols;
+    if (gid >= total) return;
+    const uint r = static_cast<uint>(gid / slice_phys_cols);
+    const uint c = static_cast<uint>(gid % slice_phys_cols);
+    if (c < slice_cols) {
+        dst[gid] = src[static_cast<std::size_t>(r) * Vp + (col_start + c)];
+    } else {
+        dst[gid] = s2_fr_zero();
+    }
 }
 
 __global__ void s2_transpose_padded_kernel(const Fr_t* src,
@@ -1112,6 +1214,170 @@ std::vector<std::int32_t> read_i32_bin_checked(const std::string& path,
     return data;
 }
 
+std::vector<std::int64_t> read_i64_bin_checked(const std::string& path,
+                                               std::size_t expected_elems) {
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        throw UnitProofError("ERR_IO", "failed to open i64 tensor file: " + path);
+    }
+    const std::streamoff sz = ifs.tellg();
+    if (sz < 0 || static_cast<std::size_t>(sz) != expected_elems * sizeof(std::int64_t)) {
+        throw UnitProofError("ERR_BOUNDS",
+                             "i64 tensor file size mismatch: " + path +
+                                 " expected_bytes=" +
+                                 std::to_string(expected_elems * sizeof(std::int64_t)) +
+                                 " got=" + std::to_string(sz));
+    }
+    ifs.seekg(0, std::ios::beg);
+    std::vector<std::int64_t> data(expected_elems);
+    if (!ifs.read(reinterpret_cast<char*>(data.data()),
+                  static_cast<std::streamsize>(sz))) {
+        throw UnitProofError("ERR_IO", "failed reading i64 tensor file: " + path);
+    }
+    return data;
+}
+
+bool file_exists_regular(const std::string& path) {
+    struct stat st{};
+    return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+std::unique_ptr<FrTensor> load_lora_state_override(const std::string& dir,
+                                                   const std::string& base_name,
+                                                   uint rows,
+                                                   uint cols) {
+    const std::string prefix = (dir.back() == '/') ? dir : (dir + "/");
+    const std::size_t elems = static_cast<std::size_t>(rows) * cols;
+    const std::string i64_path = prefix + base_name + ".i64";
+    if (file_exists_regular(i64_path)) {
+        const std::vector<std::int64_t> raw = read_i64_bin_checked(i64_path, elems);
+        std::vector<Fr_t> host_fr(elems);
+        for (std::size_t i = 0; i < elems; ++i) {
+            host_fr[i] = unit_fr_to_fr(unit_fr_from_i64(raw[i]));
+        }
+        return std::unique_ptr<FrTensor>(new FrTensor(static_cast<uint>(elems), host_fr.data()));
+    }
+    const std::string i32_path = prefix + base_name + "-int.bin";
+    const std::vector<std::int32_t> raw = read_i32_bin_checked(i32_path, elems);
+    return upload_i32_padded(raw, rows, cols, rows, cols);
+}
+
+bool is_base_weight_tid(const UnitS2Config& cfg,
+                        std::uint32_t tid,
+                        std::size_t* archive_idx_out = nullptr) {
+    const std::uint32_t g_base = cfg.vocab_sharded2() ? 5U : 3U;
+    if (tid < g_base) {
+        if (archive_idx_out) *archive_idx_out = static_cast<std::size_t>(tid);
+        return true;
+    }
+    for (std::uint32_t l = 0; l < cfg.num_layers; ++l) {
+        const std::uint32_t base = cfg.layer_base_tid(l);
+        if (tid >= base && tid < base + 9U) {
+            if (archive_idx_out) {
+                *archive_idx_out = g_base + static_cast<std::size_t>(l) * 9U + (tid - base);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+// Each thread hashes one complete chunk of the canonical little-endian Fr
+// array. This is the same SHA-256, including the final length block, as the
+// CPU reader. Chunk digests are kept in input order and HMAC stays on CPU.
+__device__ __forceinline__ uint s2_rotr(uint x, uint shift) {
+    return __funnelshift_r(x, x, shift);
+}
+
+__global__ void s2_witness_chunks_kernel(const Fr_t* input, uint count,
+                                          const verilora_sha256::Constants constants,
+                                          uint* digests) {
+    constexpr uint elems = verilora_unit::detail::kWitnessChunkElems;
+    constexpr uint blocks = elems / 2;
+    static_assert(elems % 2 == 0 && sizeof(Fr_t) == 32, "expected full SHA-256 blocks");
+    const uint id = blockIdx.x*blockDim.x + threadIdx.x;
+    if (id >= count) return;
+    const Fr_t* chunk = input + std::size_t(id)*elems;
+    uint state[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) state[i] = constants.iv[i];
+    #pragma unroll 1
+    for (uint i = 0; i <= blocks; ++i) {
+        uint w[16];
+        if (i == blocks) {
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) w[j] = 0;
+            w[0] = 0x80000000U;
+            w[15] = elems*32U*8U;
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                w[j] = __byte_perm(chunk[2*i+j/8].val[j%8], 0, 0x0123);
+            }
+        }
+        uint a = state[0], b = state[1], c = state[2], d = state[3];
+        uint e = state[4], f = state[5], g = state[6], h = state[7];
+        #pragma unroll
+        for (int t = 0; t < 64; ++t) {
+            if (t >= 16) {
+                const uint x = w[(t-15)%16], y = w[(t-2)%16];
+                const uint s0 = s2_rotr(x, 7) ^ s2_rotr(x, 18) ^ (x >> 3);
+                const uint s1 = s2_rotr(y, 17) ^ s2_rotr(y, 19) ^ (y >> 10);
+                w[t%16] += s0 + w[(t-7)%16] + s1;
+            }
+            const uint s1 = s2_rotr(e, 6) ^ s2_rotr(e, 11) ^ s2_rotr(e, 25);
+            const uint t1 = h + s1 + ((e & f) ^ (~e & g)) + constants.k[t] + w[t%16];
+            const uint s0 = s2_rotr(a, 2) ^ s2_rotr(a, 13) ^ s2_rotr(a, 22);
+            const uint t2 = s0 + ((a & b) ^ (a & c) ^ (b & c));
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+    }
+    #pragma unroll
+    for (uint k = 0; k < 8; ++k) digests[8*id+k] = __byte_perm(state[k], 0, 0x0123);
+}
+
+std::string tensor_row_key(const std::string& sk, const std::string& scope, const FrTensor& tensor,
+                           std::uint32_t rows, std::uint32_t cols) {
+    return unit_witness_row_key(sk, unit_witness_tag_gpu(sk, scope, tensor, rows, cols));
+}
+
+std::vector<UnitFr> derive_v12_boundary_blinders(
+    const UnitS2Config& cfg,
+    const std::vector<UnitTensorMeta>& bmetas,
+    const std::string& blinding_key,
+    const std::array<std::uint8_t, 32>& model_digest,
+    std::uint64_t step_id,
+    std::uint32_t unit_id,
+    std::uint32_t tid, const FrTensor& phys, bool legacy_base) {
+    const UnitTensorMeta& m = bmetas[tid];
+    if (is_base_weight_tid(cfg, tid)) {
+        const auto key = legacy_base ? blinding_key : tensor_row_key(blinding_key,
+            "ext-base|" + unit_prf_ctx_ext_base(model_digest, m.layer_idx, m.role_id, 0), phys, m.phys_rows, m.phys_cols);
+        return unit_derive_base_blinders(key, model_digest, m.layer_idx, m.role_id, m.phys_rows);
+    }
+    for (std::uint32_t l = 0; l < cfg.num_layers; ++l) {
+        const std::uint32_t base = cfg.layer_base_tid(l);
+        if (tid == base + 9U || tid == base + 10U) {
+            // Start LoRA state S_{step_id - 1} (step_id >= 1).
+            const auto key = tensor_row_key(blinding_key, "ext-state|" +
+                unit_prf_ctx_ext_state(step_id - 1, m.layer_idx, m.role_id, 0), phys, m.phys_rows, m.phys_cols);
+            return unit_derive_state_blinders(key, step_id - 1, m.layer_idx, m.role_id, m.phys_rows);
+        }
+        if (tid == base + 11U || tid == base + 12U) {
+            // Raw micro-batch LoRA gradient g_{step_id, unit_id}.
+            const auto key = tensor_row_key(blinding_key, "ext-grad|" +
+                unit_prf_ctx_ext_grad(step_id, unit_id, m.layer_idx, m.role_id, 0), phys, m.phys_rows, m.phys_cols);
+            return unit_derive_grad_blinders(key, step_id, unit_id, m.layer_idx, m.role_id, m.phys_rows);
+        }
+    }
+    const auto key = tensor_row_key(blinding_key, "row-inter|" + unit_prf_ctx_row_inter(step_id, unit_id, tid, 0),
+                                    phys, m.phys_rows, m.phys_cols);
+    return unit_derive_inter_blinders(key, step_id, unit_id, tid, m.phys_rows);
+}
+
 std::unique_ptr<FrTensor> load_or_synth_tensor(const UnitS2RunConfig& run_cfg,
                                                const std::string& filename,
                                                std::uint64_t synth_tag,
@@ -1155,6 +1421,102 @@ std::unique_ptr<FrTensor> load_or_synth_tensor(const UnitS2RunConfig& run_cfg,
     return upload_i32_padded(mat, log_r, log_c, phys_r, phys_c);
 }
 
+std::unique_ptr<FrTensor> load_or_synth_tensor_row_slice(const UnitS2RunConfig& run_cfg,
+                                                         const std::string& filename,
+                                                         std::uint64_t synth_tag,
+                                                         uint full_rows,
+                                                         uint cols,
+                                                         uint row_start,
+                                                         uint slice_rows,
+                                                         std::int32_t synth_amp) {
+    if (slice_rows == 0U || row_start + slice_rows > full_rows) {
+        throw UnitProofError("ERR_BOUNDS", "load_or_synth_tensor_row_slice out of bounds");
+    }
+    const uint phys_r = (slice_rows == 1U) ? 1U : unit_next_pow2_u32(slice_rows);
+    const uint phys_c = std::max<uint>(2U, unit_next_pow2_u32(cols));
+    std::vector<std::int32_t> mat(static_cast<std::size_t>(slice_rows) * cols);
+    if (!run_cfg.weight_dir.empty()) {
+        const std::string path =
+            (run_cfg.weight_dir.back() == '/')
+                ? (run_cfg.weight_dir + filename)
+                : (run_cfg.weight_dir + "/" + filename);
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (!ifs) {
+            throw UnitProofError("ERR_IO", "failed to open Q16 weight file: " + path);
+        }
+        const std::streamoff sz = ifs.tellg();
+        const std::size_t expected_bytes =
+            static_cast<std::size_t>(full_rows) * cols * sizeof(std::int32_t);
+        if (sz < 0 || static_cast<std::size_t>(sz) != expected_bytes) {
+            throw UnitProofError("ERR_BOUNDS", "Q16 weight file size mismatch: " + path);
+        }
+        const std::size_t byte_off =
+            static_cast<std::size_t>(row_start) * cols * sizeof(std::int32_t);
+        const std::size_t read_bytes = mat.size() * sizeof(std::int32_t);
+        ifs.seekg(static_cast<std::streamoff>(byte_off), std::ios::beg);
+        if (!ifs.read(reinterpret_cast<char*>(mat.data()),
+                      static_cast<std::streamsize>(read_bytes))) {
+            throw UnitProofError("ERR_IO", "failed reading Q16 weight slice: " + path);
+        }
+    } else {
+        const std::int64_t span = 2LL * synth_amp + 1LL;
+        for (uint r = 0; r < slice_rows; ++r) {
+            for (uint c = 0; c < cols; ++c) {
+                const std::size_t global_i =
+                    static_cast<std::size_t>(row_start + r) * cols + c;
+                const std::uint64_t h =
+                    splitmix64((synth_tag << 32) ^ static_cast<std::uint64_t>(global_i));
+                const std::int32_t delta = static_cast<std::int32_t>(
+                    static_cast<std::int64_t>(h % static_cast<std::uint64_t>(span)) - synth_amp);
+                mat[static_cast<std::size_t>(r) * cols + c] = delta;
+            }
+        }
+    }
+    return upload_i32_padded(mat, slice_rows, cols, phys_r, phys_c);
+}
+
+std::unique_ptr<FrTensor> build_onehot_gpu(const uint* d_ids, uint T, uint V) {
+    const uint Vp = unit_next_pow2_u32(V);
+    const std::uint64_t total = static_cast<std::uint64_t>(T) * Vp;
+    std::unique_ptr<FrTensor> out(new FrTensor(static_cast<uint>(total)));
+    s2_build_onehot_kernel<<<s2_grid(total), 256>>>(d_ids, out->gpu_data, T, V, Vp);
+    check_s2_cuda(cudaGetLastError(), "build_onehot launch");
+    check_s2_cuda(cudaDeviceSynchronize(), "build_onehot sync");
+    return out;
+}
+
+std::unique_ptr<FrTensor> extract_vocab_shard_cols_gpu(const FrTensor& full_mat,
+                                                       uint T,
+                                                       uint Vp,
+                                                       uint col_start,
+                                                       uint slice_cols) {
+    const uint slice_phys = std::max<uint>(2U, unit_next_pow2_u32(slice_cols));
+    const std::uint64_t total = static_cast<std::uint64_t>(T) * slice_phys;
+    std::unique_ptr<FrTensor> out(new FrTensor(static_cast<uint>(total)));
+    s2_extract_vocab_shard_cols_kernel<<<s2_grid(total), 256>>>(
+        full_mat.gpu_data, out->gpu_data, T, Vp, col_start, slice_cols, slice_phys);
+    check_s2_cuda(cudaGetLastError(), "extract_vocab_shard_cols launch");
+    check_s2_cuda(cudaDeviceSynchronize(), "extract_vocab_shard_cols sync");
+    return out;
+}
+
+std::unique_ptr<FrTensor> merge_vocab_shards_cols_gpu(const FrTensor& s0,
+                                                      const FrTensor& s1,
+                                                      uint T,
+                                                      uint V0,
+                                                      uint V1,
+                                                      uint Vp) {
+    const uint V0p = std::max<uint>(2U, unit_next_pow2_u32(V0));
+    const uint V1p = std::max<uint>(2U, unit_next_pow2_u32(V1));
+    const std::uint64_t total = static_cast<std::uint64_t>(T) * Vp;
+    std::unique_ptr<FrTensor> out(new FrTensor(static_cast<uint>(total)));
+    s2_merge_vocab_shards_cols_kernel<<<s2_grid(total), 256>>>(
+        s0.gpu_data, s1.gpu_data, out->gpu_data, T, V0, V1, V0p, V1p, Vp);
+    check_s2_cuda(cudaGetLastError(), "merge_vocab_shards_cols launch");
+    check_s2_cuda(cudaDeviceSynchronize(), "merge_vocab_shards_cols sync");
+    return out;
+}
+
 struct LayerWeightsGpu {
     std::unique_ptr<FrTensor> w_g1;
     std::unique_ptr<FrTensor> w_g2;
@@ -1165,8 +1527,13 @@ struct LayerWeightsGpu {
     std::unique_ptr<FrTensor> w_up;
     std::unique_ptr<FrTensor> w_gate;
     std::unique_ptr<FrTensor> w_down;
-    std::unique_ptr<FrTensor> lora_a;
+    std::unique_ptr<FrTensor> lora_a;  // boundary tensor (Q16 state, or Q(16+e) state S)
     std::unique_ptr<FrTensor> lora_b;
+    // kUnitFlagStateRescale: centered_div(S, 2^e), used by all circuit computations.
+    std::unique_ptr<FrTensor> lora_a_q;
+    std::unique_ptr<FrTensor> lora_b_q;
+    const FrTensor& eff_a() const { return lora_a_q ? *lora_a_q : *lora_a; }
+    const FrTensor& eff_b() const { return lora_b_q ? *lora_b_q : *lora_b; }
 };
 
 LayerWeightsGpu load_layer_weights_gpu(const UnitS2RunConfig& run_cfg, std::uint32_t l) {
@@ -1197,10 +1564,23 @@ LayerWeightsGpu load_layer_weights_gpu(const UnitS2RunConfig& run_cfg, std::uint
                                      base_tag + 7ULL, FF, D, true, false, 1024);
     lw.w_down = load_or_synth_tensor(run_cfg, p + "mlp.down_proj.weight-int.bin",
                                      base_tag + 8ULL, D, FF, true, false, 1024);
-    lw.lora_a = load_or_synth_tensor(run_cfg, p + "lora_a-int.bin",
-                                     base_tag + 9ULL, R, D, false, false, 512);
-    lw.lora_b = load_or_synth_tensor(run_cfg, p + "lora_b-int.bin",
-                                     base_tag + 10ULL, D, R, false, false, 512);
+    if (!run_cfg.lora_state_dir.empty()) {
+        lw.lora_a = load_lora_state_override(run_cfg.lora_state_dir, p + "lora_a", R, D);
+        lw.lora_b = load_lora_state_override(run_cfg.lora_state_dir, p + "lora_b", D, R);
+    } else {
+        lw.lora_a = load_or_synth_tensor(run_cfg, p + "lora_a-int.bin",
+                                         base_tag + 9ULL, R, D, false, false, 512);
+        lw.lora_b = load_or_synth_tensor(run_cfg, p + "lora_b-int.bin",
+                                         base_tag + 10ULL, D, R, false, false, 512);
+    }
+    if (c.state_shift != 0U) {
+        if (!unit_is_pow2(R) || !unit_is_pow2(D)) {
+            throw UnitProofError("ERR_BOUNDS", "state rescale requires power-of-two rank and hidden_dim");
+        }
+        const std::int64_t s_e = static_cast<std::int64_t>(1) << c.state_shift;
+        lw.lora_a_q = gpu_rescale_centered_only(*lw.lora_a, R, D, s_e);
+        lw.lora_b_q = gpu_rescale_centered_only(*lw.lora_b, D, R, s_e);
+    }
     return lw;
 }
 
@@ -1555,13 +1935,13 @@ LayerFwdPack compute_layer_fwd_only(const UnitProverContext& ctx,
     auto vbase = gpu_rescale_centered_only(*vb_raw, T, D, Q);
     vb_raw.reset();
 
-    auto lora_a_t = gpu_transpose_padded(*lw.lora_a, R, D, D);
+    auto lora_a_t = gpu_transpose_padded(lw.eff_a(), R, D, D);
     auto low_raw = gpu_matmul_phys(*out.n1, *lora_a_t, T, D, R);
     out.low = gpu_rescale_centered_only(*low_raw, T, R, Q);
     lora_a_t.reset();
     low_raw.reset();
 
-    auto lora_b_t = gpu_transpose_padded(*lw.lora_b, D, R, R);
+    auto lora_b_t = gpu_transpose_padded(lw.eff_b(), D, R, R);
     auto delta_raw = gpu_matmul_phys(*out.low, *lora_b_t, T, R, D);
     auto delta = gpu_rescale_centered_only(*delta_raw, T, D, Q);
     lora_b_t.reset();
@@ -1850,7 +2230,7 @@ LayerBwdOut compute_layer_bwd_only(const UnitProverContext& ctx,
     db_raw.reset();
     db_unsc.reset();
 
-    auto dl_raw = gpu_matmul_phys(gv, *lw.lora_b, T, D, R);
+    auto dl_raw = gpu_matmul_phys(gv, lw.eff_b(), T, D, R);
     auto dl = gpu_rescale_centered_only(*dl_raw, T, R, Q);
     auto dl_t = gpu_transpose_padded(*dl, T, R, R);
     auto da_raw = gpu_matmul_phys(*dl_t, *fwd.n1, R, T, D);
@@ -1879,7 +2259,7 @@ LayerBwdOut compute_layer_bwd_only(const UnitProverContext& ctx,
     w_v_t.reset();
     gn1_v_raw.reset();
 
-    auto gn1_l_raw = gpu_matmul_phys(*dl, *lw.lora_a, T, R, D);
+    auto gn1_l_raw = gpu_matmul_phys(*dl, lw.eff_a(), T, R, D);
     auto gn1_l = gpu_rescale_centered_only(*gn1_l_raw, T, D, Q);
     dl.reset();
     gn1_l_raw.reset();
@@ -1915,7 +2295,8 @@ HeadCeWitness compute_head_ce_from_logits(const UnitProverContext& ctx,
                                           const std::vector<std::uint32_t>& targets,
                                           const uint* d_targets,
                                           const UnitS2Config& cfg,
-                                          bool full_aux) {
+                                          bool full_aux,
+                                          const FrTensor* w_lm_head_s1 = nullptr) {
     const uint T = cfg.total_tokens();
     const uint V = cfg.vocab_size;
     const uint Vp = unit_next_pow2_u32(V);
@@ -2118,8 +2499,22 @@ HeadCeWitness compute_head_ce_from_logits(const UnitProverContext& ctx,
         w.den_ce.reset();
         w.half_ce.reset();
 
-        auto d_hf_raw = gpu_matmul_phys(*w.d_logits, w_lm_head, T, V, cfg.hidden_dim);
-        w.d_logits.reset();
+        std::unique_ptr<FrTensor> d_hf_raw;
+        if (w_lm_head_s1 != nullptr && cfg.vocab_sharded2()) {
+            const uint V0 = cfg.vocab_shard0_rows();
+            const uint V1 = cfg.vocab_shard1_rows();
+            auto dl_s0 = extract_vocab_shard_cols_gpu(*w.d_logits, T, Vp, 0U, V0);
+            auto dl_s1 = extract_vocab_shard_cols_gpu(*w.d_logits, T, Vp, V0, V1);
+            w.d_logits.reset();
+            auto p0 = gpu_matmul_phys(*dl_s0, w_lm_head, T, V0, cfg.hidden_dim);
+            dl_s0.reset();
+            auto p1 = gpu_matmul_phys(*dl_s1, *w_lm_head_s1, T, V1, cfg.hidden_dim);
+            dl_s1.reset();
+            d_hf_raw = gpu_add2(*p0, *p1);
+        } else {
+            d_hf_raw = gpu_matmul_phys(*w.d_logits, w_lm_head, T, V, cfg.hidden_dim);
+            w.d_logits.reset();
+        }
         w.d_hf = gpu_rescale_centered_only(*d_hf_raw, T, cfg.hidden_dim, QP);
         d_hf_raw.reset();
         w.gh_final = compute_rms_norm_bwd_only(h_final, w_gamma_final, *w.d_hf, inv_f, cfg);
@@ -2388,16 +2783,44 @@ class S2StreamingProverBackend : public UnitProverBackend {
                              const std::vector<std::uint32_t>& targets,
                              const uint* d_targets,
                              const std::vector<UnitTensorMeta>& boundary_metas,
-                             const std::array<std::uint8_t, 32>& statement_sha256)
+                             const std::vector<std::vector<UnitFr>>& boundary_blinders,
+                             const std::array<std::uint8_t, 32>& statement_sha256,
+                             bool blinded = false,
+                             const std::string& blinding_key = std::string(),
+                             std::uint64_t step_id = 1ULL,
+                             std::uint32_t unit_id = 0U,
+                             bool is_v13 = false,
+                             UnitTimingBreakdown* timing = nullptr)
         : ctx_(ctx),
           cfg_(cfg),
-          eval_ctx_(UnitEvalContext::for_v11(cfg, &rope_cpu, &targets)),
+          eval_ctx_(UnitEvalContext::for_v11(cfg, &rope_cpu, is_v13 ? nullptr : &targets)),
           rope_cos_gpu_(rope_cos_gpu),
           rope_sin_gpu_(rope_sin_gpu),
           token_ids_(token_ids),
+          targets_(targets),
           d_targets_(d_targets),
-          boundary_metas_(boundary_metas) {
-        fs_.absorb("statement.sha256", statement_sha256.data(), statement_sha256.size());
+          boundary_metas_(boundary_metas),
+          blinded_(blinded),
+          is_v13_(is_v13),
+          blinding_key_(blinding_key),
+          boundary_blinders_(boundary_blinders),
+          step_id_(step_id),
+          unit_id_(unit_id),
+          timing_(timing) {
+        if (blinded_ && (blinding_key_.empty() || step_id_ == 0ULL)) {
+            throw UnitProofError("ERR_BOUNDS",
+                                 "S2StreamingProverBackend blinded mode requires key and step_id >= 1");
+        }
+        if (is_v13_ && !blinded_) {
+            throw UnitProofError("ERR_UNSUPPORTED_FLAGS",
+                                 "S2StreamingProverBackend v1.3 requires blinded mode");
+        }
+        if (is_v13_) {
+            fs_.absorb("VeriLoRA-Unit-v1.3|statement",
+                       statement_sha256.data(), statement_sha256.size());
+        } else {
+            fs_.absorb("statement.sha256", statement_sha256.data(), statement_sha256.size());
+        }
     }
 
     // Mount a global boundary witness onto GPU for the current stage.
@@ -2412,6 +2835,271 @@ class S2StreamingProverBackend : public UnitProverBackend {
             throw UnitProofError("ERR_BOUNDS", "mount_boundary size mismatch tid=" + std::to_string(tid));
         }
         boundary_witnesses_[tid] = std::move(phys);
+    }
+
+    // Emit VLUNIT v1.2 REC_DATASET_ROW_SELECT (0x0E) binding (token_ids, targets) to C_D.
+    void emit_dataset_row_select(std::uint32_t seq_idx,
+                                 const UnitDatasetCommit& ds,
+                                 const std::array<std::uint8_t, 32>& ds_sha,
+                                 const std::vector<std::uint32_t>& sample_indices,
+                                 const std::string& ds_blinding_key,
+                                 std::vector<std::uint8_t>& stream_out) {
+        if (!blinded_) {
+            throw UnitProofError("ERR_UNSUPPORTED_FLAGS",
+                                 "REC_DATASET_ROW_SELECT requires VLUNIT v1.2 blinded mode");
+        }
+        const std::uint32_t B = cfg_.batch_size;
+        const std::uint32_t S = cfg_.seq_len;
+        if (sample_indices.size() != B || ds.seq_len != S || ds.vocab_size != cfg_.vocab_size) {
+            throw UnitProofError("ERR_EXT_DATA_MISMATCH",
+                                 "dataset row select shape or sample_indices mismatch");
+        }
+        const bool ds_blinded = (ds.flags & kUnitFlagBlindedCommitments) != 0U;
+        if (ds_blinded && ds_blinding_key.empty()) {
+            throw UnitProofError("ERR_EXT_DATA_MISMATCH",
+                                 "blinded VLUDATA requires --dataset-key-file");
+        }
+        for (std::uint32_t idx : sample_indices) {
+            if (idx >= ds.num_samples) {
+                throw UnitProofError("ERR_EXT_DATA_MISMATCH",
+                                     "sample_index out of VLUDATA bounds");
+            }
+        }
+
+        UnitByteWriter rh;
+        rh.write_u16(kRecDatasetRowSelect);
+        rh.write_u32(seq_idx);
+        fs_.absorb("rec.hdr", rh.buf.data(), rh.buf.size());
+
+        UnitByteWriter mw;
+        mw.write_u32(ds.num_samples);
+        mw.write_u32(ds.phys_rows);
+        mw.write_u32(B);
+        mw.write_u32(S);
+        mw.write_bytes(ds_sha.data(), ds_sha.size());
+        for (std::uint32_t idx : sample_indices) mw.write_u32(idx);
+        fs_.absorb("dataset.meta", mw.buf.data(), mw.buf.size());
+
+        const std::uint32_t d_b = unit_log2_pow2(B);
+        const std::uint32_t d_c = unit_log2_pow2(2U * S);
+        const std::vector<UnitFr> r_b =
+            (d_b > 0U) ? fs_.challenge("dataset.r_b", d_b) : std::vector<UnitFr>{};
+        const std::vector<UnitFr> r_c = fs_.challenge("dataset.r_c", d_c);
+        const std::vector<UnitFr> w_b =
+            (B == 1U) ? std::vector<UnitFr>{fr_one()} : unit_mle_weights(r_b);
+
+        const std::uint32_t width = 2U * S;
+        std::vector<UnitFr> agg_row(width, fr_zero());
+        UnitFr agg_rho = fr_zero();
+        for (std::uint32_t b = 0; b < B; ++b) {
+            if (ds_blinded) {
+                const UnitFr rho_u = unit_prf_fr(
+                    ds_blinding_key, "ext-data",
+                    unit_prf_ctx_ext_data(ds.dataset_digest, sample_indices[b]));
+                agg_rho = fr_add(agg_rho, fr_mul(w_b[b], rho_u));
+            }
+            for (std::uint32_t t = 0; t < S; ++t) {
+                const std::size_t off = static_cast<std::size_t>(b) * S + t;
+                agg_row[t] = fr_add(agg_row[t], fr_mul(w_b[b], fr_from_u64(token_ids_[off])));
+                agg_row[S + t] =
+                    fr_add(agg_row[S + t], fr_mul(w_b[b], fr_from_u64(targets_[off])));
+            }
+        }
+
+        std::vector<Fr_t> h_agg(width);
+        for (std::uint32_t c = 0; c < width; ++c) h_agg[c] = unit_fr_to_fr(agg_row[c]);
+        FrTensor d_agg(width, h_agg.data());
+
+        UnitByteWriter target_w;
+        static const char kDsTag[] = "dataset.row";
+        target_w.write_bytes(kDsTag, sizeof(kDsTag) - 1U);
+        target_w.write_bytes(ds_sha.data(), ds_sha.size());
+
+        const UnitIpaProof open_data = unit_ipa_prove_blinded_gpu(
+            fs_, blinding_key_, "dataset.open",
+            target_w.buf.data(), target_w.buf.size(),
+            d_agg, std::vector<UnitFr>{agg_rho}, 1U, width, r_c, {},
+            ctx_.G_col, ctx_.U_ipa, ctx_.H_blind);
+
+        UnitByteWriter pw;
+        pw.write_bytes(mw.buf.data(), mw.buf.size());
+        const std::vector<std::uint8_t> open_wire = unit_ipa_serialize(open_data);
+        pw.write_bytes(open_wire.data(), open_wire.size());
+
+        UnitByteWriter fw;
+        UnitRecordFrameHeader hdr{};
+        hdr.record_type = kRecDatasetRowSelect;
+        hdr.record_flags = 0U;
+        hdr.seq_idx = seq_idx;
+        hdr.payload_len = static_cast<std::uint32_t>(pw.buf.size());
+        hdr.serialize(fw);
+        fw.write_bytes(pw.buf.data(), pw.buf.size());
+        stream_out.insert(stream_out.end(), fw.buf.begin(), fw.buf.end());
+    }
+
+    // Emit VLUNIT v1.3 REC_DATASET_ROW_SELECT (0x0E) binding private (tok_idx, tgt_idx) to VLUDATA v2.
+    void emit_dataset_row_select_v13(std::uint32_t seq_idx,
+                                     const UnitDatasetCommit& ds,
+                                     const std::array<std::uint8_t, 32>& ds_sha,
+                                     const std::vector<std::uint32_t>& sample_indices,
+                                     const std::string& ds_blinding_key,
+                                     std::uint32_t tok_idx_tid,
+                                     std::uint32_t tgt_idx_tid,
+                                     std::vector<std::uint8_t>& stream_out) {
+        if (!is_v13_ || !ds.is_v2) {
+            throw UnitProofError("ERR_EXT_DATA_MISMATCH",
+                                 "VLUNIT v1.3 REC_DATASET_ROW_SELECT requires VLUDATA v2");
+        }
+        const std::uint32_t B = cfg_.batch_size;
+        const std::uint32_t S = cfg_.seq_len;
+        const std::uint32_t T = B * S;
+        if (sample_indices.size() != B || ds.seq_len != S || ds.vocab_size != cfg_.vocab_size ||
+            ds_blinding_key.empty()) {
+            throw UnitProofError("ERR_EXT_DATA_MISMATCH",
+                                 "v1.3 dataset row select shape/key/sample_indices mismatch");
+        }
+        for (std::uint32_t idx : sample_indices) {
+            if (idx >= ds.num_samples) {
+                throw UnitProofError("ERR_EXT_DATA_MISMATCH",
+                                     "sample_index out of VLUDATA v2 bounds");
+            }
+        }
+
+        UnitByteWriter rh;
+        rh.write_u16(kRecDatasetRowSelect);
+        rh.write_u32(seq_idx);
+        fs_.absorb("rec.hdr", rh.buf.data(), rh.buf.size());
+
+        UnitByteWriter mw;
+        mw.write_u32(ds.num_samples);
+        mw.write_u32(ds.phys_rows);
+        mw.write_u32(B);
+        mw.write_u32(S);
+        mw.write_bytes(ds_sha.data(), ds_sha.size());
+        for (std::uint32_t idx : sample_indices) mw.write_u32(idx);
+        mw.write_u32(tok_idx_tid);
+        mw.write_u32(tgt_idx_tid);
+        fs_.absorb("dataset.v13.meta", mw.buf.data(), mw.buf.size());
+
+        const std::uint32_t d_b = unit_log2_pow2(B);
+        const std::uint32_t d_s = unit_log2_pow2(S);
+        const std::uint32_t d_c = d_s + 1U;
+        const std::vector<UnitFr> r_b =
+            (d_b > 0U) ? fs_.challenge("dataset.r_b", d_b) : std::vector<UnitFr>{};
+        const std::vector<UnitFr> r_c = fs_.challenge("dataset.r_c", d_c);
+        const std::vector<UnitFr> w_b =
+            (B == 1U) ? std::vector<UnitFr>{fr_one()} : unit_mle_weights(r_b);
+
+        const std::uint32_t width = 2U * S;
+        std::vector<UnitFr> agg_row(width, fr_zero());
+        UnitFr agg_rho = fr_zero();
+        for (std::uint32_t b = 0; b < B; ++b) {
+            const UnitFr rho_u = unit_prf_fr(
+                ds_blinding_key, "ext-data",
+                unit_prf_ctx_ext_data(ds.dataset_digest, sample_indices[b]));
+            agg_rho = fr_add(agg_rho, fr_mul(w_b[b], rho_u));
+            for (std::uint32_t t = 0; t < S; ++t) {
+                const std::size_t off = static_cast<std::size_t>(b) * S + t;
+                agg_row[t] = fr_add(agg_row[t], fr_mul(w_b[b], fr_from_u64(token_ids_[off])));
+                agg_row[S + t] =
+                    fr_add(agg_row[S + t], fr_mul(w_b[b], fr_from_u64(targets_[off])));
+            }
+        }
+        const std::vector<UnitFr> w_c = unit_mle_weights(r_c);
+        UnitFr y_D = fr_zero();
+        for (std::uint32_t c = 0; c < width; ++c) {
+            y_D = fr_add(y_D, fr_mul(agg_row[c], w_c[c]));
+        }
+
+        std::vector<UnitFr> p_idx_col;
+        p_idx_col.reserve(d_s + d_b);
+        p_idx_col.insert(p_idx_col.end(), r_c.begin(),
+                         r_c.begin() + static_cast<std::ptrdiff_t>(d_s));
+        p_idx_col.insert(p_idx_col.end(), r_b.begin(), r_b.end());
+
+        const UnitFr y_tok = unit_eval_tensor_mle_gpu(witness(tok_idx_tid), 1U, T, p_idx_col, {});
+        const UnitFr y_tgt = unit_eval_tensor_mle_gpu(witness(tgt_idx_tid), 1U, T, p_idx_col, {});
+        const UnitFr r_hi = r_c[d_s];
+        const UnitFr one_minus_rhi = fr_sub(fr_one(), r_hi);
+        if (y_D != fr_add(fr_mul(one_minus_rhi, y_tok), fr_mul(r_hi, y_tgt))) {
+            throw UnitProofError("ERR_EXT_DATA_MISMATCH",
+                                 "v1.3 dataset row select prover self-check failed");
+        }
+
+        auto mk_sc = [&](const std::string& tag, const UnitFr& val) {
+            UnitScalarOpening op{};
+            op.value = val;
+            op.blinder = unit_zk_nonce_fr(blinding_key_, tag, fs_, 0U);
+            op.commit = unit_scalar_commit(val, op.blinder, ctx_.U_ipa, ctx_.H_blind);
+            return op;
+        };
+        const UnitScalarOpening o_yD = mk_sc("dataset.yD", y_D);
+        const UnitScalarOpening o_ytok = mk_sc("dataset.ytok", y_tok);
+        const UnitScalarOpening o_ytgt = mk_sc("dataset.ytgt", y_tgt);
+        const UnitBatchPoK2BaseProof pok = unit_zk_prove_batch_pok2(
+            fs_, blinding_key_, "dataset.pok", {o_yD, o_ytok, o_ytgt}, ctx_.U_ipa, ctx_.H_blind);
+
+        std::vector<Fr_t> h_agg(width);
+        for (std::uint32_t c = 0; c < width; ++c) h_agg[c] = unit_fr_to_fr(agg_row[c]);
+        FrTensor d_agg(width, h_agg.data());
+
+        UnitByteWriter target_w;
+        static const char kDsTag[] = "dataset.v13.row";
+        target_w.write_bytes(kDsTag, sizeof(kDsTag) - 1U);
+        target_w.write_bytes(ds_sha.data(), ds_sha.size());
+
+        UnitIpaProof open_d{}, open_tok{}, open_tgt{};
+        {
+            UnitScopedTimer t_op(timing_, kCatOpening);
+            open_d = unit_ipa_prove_blind_claim_gpu(
+                fs_, blinding_key_, "dataset.open.d",
+                target_w.buf.data(), target_w.buf.size(),
+                d_agg, std::vector<UnitFr>{agg_rho}, 1U, width, r_c, {},
+                o_yD.commit, o_yD.blinder, ctx_.G_col, ctx_.U_ipa, ctx_.H_blind);
+            const auto vtok48 = view_direct(tok_idx_tid).encode48();
+            const auto vtgt48 = view_direct(tgt_idx_tid).encode48();
+            open_tok = prove_ipa_blind_claim_registered_bytes(
+                "dataset.open.tok", vtok48.data(), vtok48.size(), tok_idx_tid,
+                p_idx_col, {}, o_ytok.commit, o_ytok.blinder);
+            open_tgt = prove_ipa_blind_claim_registered_bytes(
+                "dataset.open.tgt", vtgt48.data(), vtgt48.size(), tgt_idx_tid,
+                p_idx_col, {}, o_ytgt.commit, o_ytgt.blinder);
+        }
+
+        const UnitFr delta = fr_sub(
+            o_yD.blinder,
+            fr_add(fr_mul(one_minus_rhi, o_ytok.blinder), fr_mul(r_hi, o_ytgt.blinder)));
+        const UnitG1Affine D = g1_msm(
+            {o_yD.commit, o_ytok.commit, o_ytgt.commit},
+            {fr_one(), fr_neg(one_minus_rhi), fr_neg(r_hi)});
+        const UnitSchnorrHProof lin = unit_zk_prove_schnorr_h(
+            fs_, blinding_key_, "dataset.lin", D, delta, ctx_.H_blind);
+
+        UnitByteWriter pw;
+        pw.write_bytes(mw.buf.data(), mw.buf.size());
+        pw.write_g1(o_yD.commit);
+        pw.write_g1(o_ytok.commit);
+        pw.write_g1(o_ytgt.commit);
+        const auto pok_b = pok.serialize();
+        pw.write_bytes(pok_b.data(), pok_b.size());
+        const auto od_b = unit_ipa_serialize(open_d);
+        const auto otok_b = unit_ipa_serialize(open_tok);
+        const auto otgt_b = unit_ipa_serialize(open_tgt);
+        pw.write_bytes(od_b.data(), od_b.size());
+        pw.write_bytes(otok_b.data(), otok_b.size());
+        pw.write_bytes(otgt_b.data(), otgt_b.size());
+        const auto lin_b = lin.serialize();
+        pw.write_bytes(lin_b.data(), lin_b.size());
+
+        UnitByteWriter fw;
+        UnitRecordFrameHeader hdr{};
+        hdr.record_type = kRecDatasetRowSelect;
+        hdr.record_flags = 0U;
+        hdr.seq_idx = seq_idx;
+        hdr.payload_len = static_cast<std::uint32_t>(pw.buf.size());
+        hdr.serialize(fw);
+        fw.write_bytes(pw.buf.data(), pw.buf.size());
+        stream_out.insert(stream_out.end(), fw.buf.begin(), fw.buf.end());
     }
 
     // Commit and register a stage-local intermediate tensor (emits REC_COMMIT_TENSOR frame).
@@ -2430,8 +3118,21 @@ class S2StreamingProverBackend : public UnitProverBackend {
         }
         UnitTensorDecl decl{};
         decl.meta = m;
-        decl.row_commitments = unit_commit_rows_gpu(
-            ctx_.G_col, *phys, m.phys_rows, m.phys_cols);
+        std::vector<UnitFr> row_blinders;
+        {
+            UnitScopedTimer t_cm(timing_, kCatCommit);
+            if (blinded_) {
+                const auto key = tensor_row_key(blinding_key_,
+                    "row-inter|" + unit_prf_ctx_row_inter(step_id_, unit_id_, m.tensor_id, 0),
+                    *phys, m.phys_rows, m.phys_cols);
+                row_blinders = unit_derive_inter_blinders(key, step_id_, unit_id_, m.tensor_id, m.phys_rows);
+                decl.row_commitments = unit_commit_rows_blinded_gpu(
+                    ctx_.G_col, ctx_.H_blind, *phys, row_blinders, m.phys_rows, m.phys_cols);
+            } else {
+                decl.row_commitments = unit_commit_rows_gpu(
+                    ctx_.G_col, *phys, m.phys_rows, m.phys_cols);
+            }
+        }
         decl.validate(m.layer_idx, false);
 
         UnitByteWriter pw;
@@ -2446,35 +3147,42 @@ class S2StreamingProverBackend : public UnitProverBackend {
         hdr.serialize(fw);
         fw.write_bytes(pw.buf.data(), pw.buf.size());
 
-        UnitByteWriter rh;
-        rh.write_u16(kRecCommitTensor);
-        rh.write_u32(seq_idx);
-        fs_.absorb("rec.hdr", rh.buf.data(), rh.buf.size());
+        {
+            UnitScopedTimer t_h(timing_, kCatHash);
+            UnitByteWriter rh;
+            rh.write_u16(kRecCommitTensor);
+            rh.write_u32(seq_idx);
+            fs_.absorb("rec.hdr", rh.buf.data(), rh.buf.size());
 
-        UnitByteWriter mw;
-        mw.write_u32(decl.meta.tensor_id);
-        mw.write_u16(decl.meta.role_id);
-        mw.write_u16(decl.meta.layer_idx);
-        mw.write_u8(decl.meta.layout_kind);
-        mw.write_u32(decl.meta.logical_rows);
-        mw.write_u32(decl.meta.logical_cols);
-        mw.write_u32(decl.meta.phys_rows);
-        mw.write_u32(decl.meta.phys_cols);
-        fs_.absorb("commit.meta", mw.buf.data(), mw.buf.size());
-        for (std::size_t r = 0; r < decl.row_commitments.size(); ++r) {
-            fs_.absorb_g1_aff96("commit.row." + std::to_string(r), decl.row_commitments[r]);
+            UnitByteWriter mw;
+            mw.write_u32(decl.meta.tensor_id);
+            mw.write_u16(decl.meta.role_id);
+            mw.write_u16(decl.meta.layer_idx);
+            mw.write_u8(decl.meta.layout_kind);
+            mw.write_u32(decl.meta.logical_rows);
+            mw.write_u32(decl.meta.logical_cols);
+            mw.write_u32(decl.meta.phys_rows);
+            mw.write_u32(decl.meta.phys_cols);
+            fs_.absorb("commit.meta", mw.buf.data(), mw.buf.size());
+            for (std::size_t r = 0; r < decl.row_commitments.size(); ++r) {
+                fs_.absorb_g1_aff96("commit.row." + std::to_string(r), decl.row_commitments[r]);
+            }
         }
 
         stream_out.insert(stream_out.end(), fw.buf.begin(), fw.buf.end());
         LocalSlot slot{};
         slot.meta = m;
         slot.witness = std::move(phys);
+        slot.row_blinders = std::move(row_blinders);
         local_slots_[m.tensor_id] = std::move(slot);
     }
 
     void release_local_witness(std::uint32_t tid) {
         auto it = local_slots_.find(tid);
-        if (it != local_slots_.end()) it->second.witness.reset();
+        if (it != local_slots_.end()) {
+            it->second.witness.reset();
+            it->second.row_blinders.clear();
+        }
     }
 
     // Clear ALL stage-local metadata/witnesses and mounted boundary GPU tensors!
@@ -2499,6 +3207,10 @@ class S2StreamingProverBackend : public UnitProverBackend {
     const FrTensor& rope_sin_gpu() const override { return rope_sin_gpu_; }
     const std::uint32_t* targets_gpu() const override { return d_targets_; }
     const std::vector<std::uint32_t>* token_ids_host() const override { return &token_ids_; }
+    bool is_zk_masked() const override { return is_v13_; }
+    const std::string& blinding_key() const override { return blinding_key_; }
+    UnitTranscript& transcript_mut() override { return fs_; }
+    UnitTimingBreakdown* timing() const override { return timing_; }
 
     const UnitTensorMeta& meta(std::uint32_t tid) const override {
         if (tid < boundary_metas_.size()) return boundary_metas_[tid];
@@ -2546,6 +3258,46 @@ class S2StreamingProverBackend : public UnitProverBackend {
     UnitFr challenge_one(const std::string& tag) override {
         return fs_.challenge_one(tag);
     }
+    const std::vector<UnitFr>* tensor_blinders(std::uint32_t tid) const override {
+        if (!blinded_) return nullptr;
+        if (tid < boundary_metas_.size()) {
+            if (boundary_blinders_.at(tid).size() != boundary_metas_[tid].phys_rows) {
+                throw UnitProofError("ERR_BOUNDS",
+                                     "S2 prover missing boundary blinders tid=" +
+                                         std::to_string(tid));
+            }
+            return &boundary_blinders_[tid];
+        }
+        auto it = local_slots_.find(tid);
+        if (it == local_slots_.end() || it->second.row_blinders.empty()) {
+            throw UnitProofError("ERR_BOUNDS",
+                                 "S2 prover missing local blinders tid=" +
+                                     std::to_string(tid));
+        }
+        return &it->second.row_blinders;
+    }
+
+    std::vector<UnitG1Affine> commit_inline_rows(
+        std::uint32_t seq_idx,
+        std::uint32_t sub_id,
+        const FrTensor& phys_tensor,
+        uint phys_rows,
+        uint phys_cols,
+        std::vector<UnitFr>* blinders_out) const override {
+        if (!blinded_) {
+            if (blinders_out) blinders_out->clear();
+            return unit_commit_rows_gpu(ctx_.G_col, phys_tensor, phys_rows, phys_cols);
+        }
+        const auto key = tensor_row_key(blinding_key_, "row-inline-inv|" +
+            unit_prf_ctx_row_inline_inv(step_id_, unit_id_, seq_idx, sub_id, 0), phys_tensor, phys_rows, phys_cols);
+        std::vector<UnitFr> rb = unit_derive_inline_inv_blinders(
+            key, step_id_, unit_id_, seq_idx, sub_id, phys_rows);
+        std::vector<UnitG1Affine> rows = unit_commit_rows_blinded_gpu(
+            ctx_.G_col, ctx_.H_blind, phys_tensor, rb, phys_rows, phys_cols);
+        if (blinders_out) *blinders_out = std::move(rb);
+        return rows;
+    }
+
     UnitIpaProof prove_ipa_registered(const std::string& prefix,
                                       const UnitTensorView& view,
                                       const std::vector<UnitFr>& p_col,
@@ -2553,6 +3305,13 @@ class S2StreamingProverBackend : public UnitProverBackend {
         const UnitTensorMeta& m = meta(view.tensor_id);
         const FrTensor& w = witness(view.tensor_id);
         const auto v48 = view.encode48();
+        if (blinded_) {
+            const std::vector<UnitFr>* rb = tensor_blinders(view.tensor_id);
+            return unit_ipa_prove_blinded_gpu(fs_, blinding_key_, prefix,
+                                              v48.data(), v48.size(), w, *rb,
+                                              m.phys_rows, m.phys_cols, p_col, p_row,
+                                              ctx_.G_col, ctx_.U_ipa, ctx_.H_blind);
+        }
         return unit_ipa_prove_gpu(fs_, prefix, v48.data(), v48.size(), w,
                                   m.phys_rows, m.phys_cols, p_col, p_row,
                                   ctx_.G_col, ctx_.U_ipa);
@@ -2565,15 +3324,38 @@ class S2StreamingProverBackend : public UnitProverBackend {
                                   uint phys_cols,
                                   const std::vector<UnitFr>& p_col,
                                   const std::vector<UnitFr>& p_row) override {
+        if (blinded_) {
+            throw UnitProofError("ERR_UNSUPPORTED_FLAGS",
+                                 "unblinded prove_ipa_inline called in VLUNIT v1.2 blinded mode");
+        }
         return unit_ipa_prove_gpu(fs_, prefix, target_bytes, target_len, phys_tensor,
                                   phys_rows, phys_cols, p_col, p_row,
                                   ctx_.G_col, ctx_.U_ipa);
+    }
+    UnitIpaProof prove_ipa_inline_blinded(const std::string& prefix,
+                                          const std::uint8_t* target_bytes,
+                                          std::size_t target_len,
+                                          const FrTensor& phys_tensor,
+                                          const std::vector<UnitFr>& row_blinders,
+                                          uint phys_rows,
+                                          uint phys_cols,
+                                          const std::vector<UnitFr>& p_col,
+                                          const std::vector<UnitFr>& p_row) override {
+        if (!blinded_) {
+            return prove_ipa_inline(prefix, target_bytes, target_len, phys_tensor,
+                                    phys_rows, phys_cols, p_col, p_row);
+        }
+        return unit_ipa_prove_blinded_gpu(fs_, blinding_key_, prefix,
+                                          target_bytes, target_len, phys_tensor, row_blinders,
+                                          phys_rows, phys_cols, p_col, p_row,
+                                          ctx_.G_col, ctx_.U_ipa, ctx_.H_blind);
     }
 
    private:
     struct LocalSlot {
         UnitTensorMeta meta{};
         std::unique_ptr<FrTensor> witness;
+        std::vector<UnitFr> row_blinders;
     };
 
     const UnitProverContext& ctx_;
@@ -2582,8 +3364,16 @@ class S2StreamingProverBackend : public UnitProverBackend {
     const FrTensor& rope_cos_gpu_;
     const FrTensor& rope_sin_gpu_;
     const std::vector<std::uint32_t>& token_ids_;
+    const std::vector<std::uint32_t>& targets_;
     const uint* d_targets_ = nullptr;
     std::vector<UnitTensorMeta> boundary_metas_;
+    bool blinded_ = false;
+    bool is_v13_ = false;
+    std::string blinding_key_;
+    const std::vector<std::vector<UnitFr>>& boundary_blinders_;
+    std::uint64_t step_id_ = 1ULL;
+    std::uint32_t unit_id_ = 0U;
+    UnitTimingBreakdown* timing_ = nullptr;
     UnitTranscript fs_;
     std::unordered_map<std::uint32_t, std::unique_ptr<FrTensor>> boundary_witnesses_;
     std::unordered_map<std::uint32_t, LocalSlot> local_slots_;
@@ -2596,6 +3386,21 @@ class S2StageExecutor {
                     const UnitS2StageSchedule& stg,
                     std::vector<std::uint8_t>& out_stream)
         : backend_(backend), stg_(stg), out_(out_stream) {}
+
+    void prove_dataset_row_select(const UnitDatasetCommit& ds,
+                                  const std::array<std::uint8_t, 32>& ds_sha,
+                                  const std::vector<std::uint32_t>& sample_indices,
+                                  const std::string& ds_blinding_key) {
+        const UnitScheduledRecord& srec = next_expect(kRecDatasetRowSelect);
+        if (backend_.is_zk_masked()) {
+            backend_.emit_dataset_row_select_v13(
+                srec.seq_idx, ds, ds_sha, sample_indices, ds_blinding_key,
+                srec.ds_tok_idx_tid, srec.ds_tgt_idx_tid, out_);
+        } else {
+            backend_.emit_dataset_row_select(
+                srec.seq_idx, ds, ds_sha, sample_indices, ds_blinding_key, out_);
+        }
+    }
 
     std::uint32_t commit_next(std::unique_ptr<FrTensor> phys) {
         const UnitScheduledRecord& srec = next_expect(kRecCommitTensor);
@@ -3094,10 +3899,24 @@ void prove_s2_layer_stage(S2StreamingProverBackend& backend,
     const std::uint32_t w_up = base + 6U;
     const std::uint32_t w_gate = base + 7U;
     const std::uint32_t w_down = base + 8U;
-    const std::uint32_t lora_a = base + 9U;
-    const std::uint32_t lora_b = base + 10U;
+    std::uint32_t lora_a = base + 9U;
+    std::uint32_t lora_b = base + 10U;
+    if (cfg.state_shift != 0U) {
+        // State rescale bridge: A_q = centered_div(S_A, 2^e), B_q likewise (schedule order:
+        // commit A_q, rescale, commit B_q, rescale).
+        const uint s_e = 1U << cfg.state_shift;
+        auto aq = gpu_rescale_centered_only(backend.witness(base + 9U), R, D, s_e);
+        const std::uint32_t aq_tid = ex.commit_next(std::move(aq));
+        ex.prove_rescale(backend.witness(base + 9U), R, D, s_e);
+        auto bq = gpu_rescale_centered_only(backend.witness(base + 10U), D, R, s_e);
+        const std::uint32_t bq_tid = ex.commit_next(std::move(bq));
+        ex.prove_rescale(backend.witness(base + 10U), D, R, s_e);
+        lora_a = aq_tid;
+        lora_b = bq_tid;
+    }
 
     // ---- Sub-stage 1: Forward Backbone ----
+    if (backend.timing()) backend.timing()->set_phase(kPhaseForward);
     auto rms1 = ex.prove_rms_norm_fwd(x_tid, w_g1, cfg);
     const std::uint32_t inv1 = rms1.first;
     const std::uint32_t n1 = rms1.second;
@@ -3277,6 +4096,7 @@ void prove_s2_layer_stage(S2StreamingProverBackend& backend,
     backend.release_local_witness(mlp);
 
     // ---- Sub-stage 4: Backward MLP & RMSNorm2 ----
+    if (backend.timing()) backend.timing()->set_phase(kPhaseBackward);
     auto w_down_t = gpu_transpose_padded(backend.witness(w_down), FF, D, D);
     const std::uint32_t ghidden = ex.prove_matmul_rescaled_new(
         backend.witness(dy_tid), *w_down_t, T, D, FF, Q);
@@ -3535,6 +4355,7 @@ void prove_s2_head_ce_stage(S2StreamingProverBackend& backend,
     const std::uint32_t h_final = cfg.tid_h(L);
     const std::uint32_t w_gf = cfg.tid_w_gamma_final();
     const std::uint32_t w_lm = cfg.tid_w_lm_head();
+    if (backend.timing()) backend.timing()->set_phase(kPhaseLoss);
 
     // 1. Final RMSNorm
     auto rms_f = ex.prove_rms_norm_fwd(h_final, w_gf, cfg);
@@ -3542,19 +4363,51 @@ void prove_s2_head_ce_stage(S2StreamingProverBackend& backend,
     const std::uint32_t hf = rms_f.second;
 
     // 2. Output head: logits = hf @ W_LM_HEAD^T / Q
-    auto w_lm_t = gpu_transpose_padded(backend.witness(w_lm), V, D, D);
-    update_peak_gpu(peak_gpu_alloc_bytes);
-    const std::uint32_t logits = ex.prove_matmul_rescaled_new(
-        backend.witness(hf), *w_lm_t, T, D, V, Q);
-    update_peak_gpu(peak_gpu_alloc_bytes);
-    w_lm_t.reset();
+    std::uint32_t logits = 0U;
+    if (!cfg.vocab_sharded2()) {
+        auto w_lm_t = gpu_transpose_padded(backend.witness(w_lm), V, D, D);
+        update_peak_gpu(peak_gpu_alloc_bytes);
+        logits = ex.prove_matmul_rescaled_new(
+            backend.witness(hf), *w_lm_t, T, D, V, Q);
+        update_peak_gpu(peak_gpu_alloc_bytes);
+        w_lm_t.reset();
+    } else {
+        const uint V0 = cfg.vocab_shard0_rows();
+        const uint V1 = cfg.vocab_shard1_rows();
+        const uint Vp = unit_next_pow2_u32(V);
+        const std::uint32_t w_lm_s1 = cfg.tid_w_lm_head_s1();
+        std::unique_ptr<FrTensor> lr_s0;
+        {
+            auto w0_t = gpu_transpose_padded(backend.witness(w_lm), V0, D, D);
+            lr_s0 = gpu_matmul_phys(backend.witness(hf), *w0_t, T, D, V0);
+            update_peak_gpu(peak_gpu_alloc_bytes);
+        }
+        std::unique_ptr<FrTensor> lr_s1;
+        {
+            auto w1_t = gpu_transpose_padded(backend.witness(w_lm_s1), V1, D, D);
+            lr_s1 = gpu_matmul_phys(backend.witness(hf), *w1_t, T, D, V1);
+            update_peak_gpu(peak_gpu_alloc_bytes);
+        }
+        auto logits_raw_t = merge_vocab_shards_cols_gpu(*lr_s0, *lr_s1, T, V0, V1, Vp);
+        lr_s0.reset();
+        lr_s1.reset();
+        auto logits_t = gpu_rescale_centered_only(*logits_raw_t, T, V, Q);
+        const std::uint32_t logits_raw = ex.commit_zp_next(std::move(logits_raw_t));
+        logits = ex.commit_zp_next(std::move(logits_t));
+        ex.prove_next(kRecMatmul);  // shard 0
+        ex.prove_next(kRecMatmul);  // shard 1
+        ex.prove_rescale(backend.witness(logits_raw), T, V, Q);
+        backend.release_local_witness(logits_raw);
+    }
     backend.release_local_witness(hf);
 
     // 3. VocabSoftmaxCE witnesses
+    const FrTensor* w_lm_s1_ptr =
+        cfg.vocab_sharded2() ? &backend.witness(cfg.tid_w_lm_head_s1()) : nullptr;
     auto ce = compute_head_ce_from_logits(
         backend.ctx(), backend.witness(logits), backend.witness(w_lm),
         backend.witness(h_final), backend.witness(w_gf), backend.witness(inv_f),
-        targets, d_targets, cfg, true);
+        targets, d_targets, cfg, true, w_lm_s1_ptr);
 
     const std::uint32_t sel = ex.commit_zp_next(std::move(ce.sel));
     const std::uint32_t shifted = ex.commit_zp_next(std::move(ce.shifted));
@@ -3660,15 +4513,48 @@ void prove_s2_head_ce_stage(S2StreamingProverBackend& backend,
     backend.release_local_witness(loss_rows);
     ex.prove_rescale(backend.witness(loss_sum), 1U, 2U, T);
     backend.release_local_witness(loss_sum);
-    ex.prove_next(kRecAffineEqual);  // LOSS_MEAN == loss_mean_q * PUB_ONE_COL0
+    if (cfg.is_v13) {
+        ex.prove_next(kRecHadamard);  // LOSS_MEAN == LOSS_MEAN * PUB_ONE_COL0 (hides loss_mean_q)
+    } else {
+        ex.prove_next(kRecAffineEqual);  // LOSS_MEAN == loss_mean_q * PUB_ONE_COL0
+    }
 
     // 6. Output head & final RMSNorm backward -> GH[L]
+    if (backend.timing()) backend.timing()->set_phase(kPhaseBackward);
     const std::uint32_t d_logits = ex.commit_zp_next(std::move(ce.d_logits));
     ex.prove_next(kRecAffineEqual);  // d_logits = p_ce - QP * one_hot_targets
     backend.release_local_witness(p_ce);
 
-    const std::uint32_t d_hf = ex.prove_matmul_rescaled_new(
-        backend.witness(d_logits), backend.witness(w_lm), T, V, D, QP);
+    std::uint32_t d_hf = 0U;
+    if (!cfg.vocab_sharded2()) {
+        d_hf = ex.prove_matmul_rescaled_new(
+            backend.witness(d_logits), backend.witness(w_lm), T, V, D, QP);
+    } else {
+        const uint V0 = cfg.vocab_shard0_rows();
+        const uint V1 = cfg.vocab_shard1_rows();
+        const uint Vp = unit_next_pow2_u32(V);
+        const std::uint32_t w_lm_s1 = cfg.tid_w_lm_head_s1();
+        auto dl_s0 = extract_vocab_shard_cols_gpu(backend.witness(d_logits), T, Vp, 0U, V0);
+        auto d_hf_s0_t = gpu_matmul_phys(*dl_s0, backend.witness(w_lm), T, V0, D);
+        dl_s0.reset();
+        auto dl_s1 = extract_vocab_shard_cols_gpu(backend.witness(d_logits), T, Vp, V0, V1);
+        auto d_hf_s1_t = gpu_matmul_phys(*dl_s1, backend.witness(w_lm_s1), T, V1, D);
+        dl_s1.reset();
+        auto d_hf_raw_t = gpu_add2(*d_hf_s0_t, *d_hf_s1_t);
+        auto d_hf_t = gpu_rescale_centered_only(*d_hf_raw_t, T, D, QP);
+
+        const std::uint32_t d_hf_s0 = ex.commit_next(std::move(d_hf_s0_t));
+        const std::uint32_t d_hf_s1 = ex.commit_next(std::move(d_hf_s1_t));
+        const std::uint32_t d_hf_raw = ex.commit_next(std::move(d_hf_raw_t));
+        d_hf = ex.commit_next(std::move(d_hf_t));
+        ex.prove_next(kRecMatmul);       // d_hf_s0 = d_logits_s0 @ w_lm
+        ex.prove_next(kRecMatmul);       // d_hf_s1 = d_logits_s1 @ w_lm_s1
+        ex.prove_next(kRecAffineEqual);  // d_hf_raw = d_hf_s0 + d_hf_s1
+        backend.release_local_witness(d_hf_s0);
+        backend.release_local_witness(d_hf_s1);
+        ex.prove_rescale(backend.witness(d_hf_raw), T, D, QP);
+        backend.release_local_witness(d_hf_raw);
+    }
     backend.release_local_witness(d_logits);
 
     const std::uint32_t gh_f = ex.prove_rms_norm_bwd(h_final, w_gf, d_hf, inv_f, cfg);
@@ -3726,10 +4612,15 @@ void write_timing_json(const std::string& path,
         << "  \"head_dim\": " << run_cfg.cfg.head_dim << ",\n"
         << "  \"lora_rank\": " << run_cfg.cfg.lora_rank << ",\n"
         << "  \"vocab_size\": " << run_cfg.cfg.vocab_size << ",\n"
+        << "  \"format_version\": \""
+        << (run_cfg.is_v13 ? "1.3" : (run_cfg.is_v12 ? "1.2" : "1.1")) << "\",\n"
+        << "  \"vocab_sharded2\": " << (run_cfg.cfg.vocab_sharded2() ? "true" : "false") << ",\n"
         << "  \"total_records\": " << res.total_records << ",\n"
-        << "  \"total_tensors\": " << res.total_tensors << ",\n"
-        << "  \"loss_mean_q\": " << res.loss_mean_q << ",\n"
-        << "  \"stmt_bytes\": " << res.stmt_bytes << ",\n"
+        << "  \"total_tensors\": " << res.total_tensors << ",\n";
+    if (!run_cfg.is_v13) {
+        ofs << "  \"loss_mean_q\": " << res.loss_mean_q << ",\n";
+    }
+    ofs << "  \"stmt_bytes\": " << res.stmt_bytes << ",\n"
         << "  \"proof_bytes\": " << res.proof_bytes << ",\n"
         << "  \"peak_gpu_alloc_bytes\": " << res.peak_gpu_alloc_bytes << ",\n"
         << "  \"statement_sha256\": \""
@@ -3745,7 +4636,9 @@ void write_timing_json(const std::string& path,
         << "  \"pass2_embed_s\": " << res.pass2_embed_s << ",\n"
         << "  \"pass2_layers_s\": " << res.pass2_layers_s << ",\n"
         << "  \"pass2_head_ce_s\": " << res.pass2_head_ce_s << ",\n"
-        << "  \"total_s\": " << res.total_s << ",\n"
+        << "  \"total_s\": " << res.total_s << ",\n";
+    res.timing.write_json_fields(ofs, "  ");
+    ofs << ",\n"
         << "  \"layer_prove_s\": [";
     for (std::size_t i = 0; i < res.layer_prove_s.size(); ++i) {
         if (i > 0U) ofs << ", ";
@@ -3759,11 +4652,132 @@ void write_timing_json(const std::string& path,
 
 }  // namespace
 
+verilora_unit::UnitWitnessTag unit_witness_tag_gpu(
+    const std::string& sk, const std::string& scope, const FrTensor& tensor,
+    std::uint32_t rows, std::uint32_t cols) {
+    static_assert(sizeof(Fr_t) == 32, "unexpected device Fr layout");
+    if (static_cast<std::uint64_t>(rows)*cols != tensor.size || sk.empty() || !tensor.size) {
+        throw UnitProofError("ERR_BOUNDS", "invalid witness blinding input");
+    }
+    constexpr auto step = verilora_unit::detail::kWitnessChunkElems;
+    const auto count = tensor.size / step;
+    if (count >= 128 && tensor.size % step == 0) {
+        static_assert(sizeof(verilora_sha256::Digest) == 32, "unexpected SHA-256 digest size");
+        std::vector<verilora_sha256::Digest> digests(count);
+        const auto bytes = digests.size()*sizeof(digests.front());
+        S2DevMemGuard output;
+        check_s2_cuda(cudaMalloc(&output.ptr, bytes), "witness digest allocation");
+        s2_witness_chunks_kernel<<<s2_grid(count, 32), 32>>>(
+            tensor.gpu_data, static_cast<uint>(count), verilora_sha256::Constants{},
+            static_cast<uint*>(output.ptr));
+        check_s2_cuda(cudaGetLastError(), "witness digest launch");
+        check_s2_cuda(cudaMemcpy(digests.data(), output.ptr, bytes, cudaMemcpyDeviceToHost),
+                      "witness digest readback");
+        return verilora_unit::detail::finish_witness_tag(sk, scope, rows, cols, digests);
+    }
+    return unit_witness_tag(sk, scope, rows, cols,
+        [&](std::size_t first, std::size_t n, std::uint8_t* dst) {
+            check_s2_cuda(cudaMemcpy(dst, tensor.gpu_data + first, 32*n, cudaMemcpyDeviceToHost),
+                          "read tensor for blinding");
+        });
+}
+
 UnitS2RunResult unit_run_s2_multilayer_proof(const UnitProverContext& ctx,
                                              const UnitS2RunConfig& run_cfg) {
     const auto t_total0 = Clock::now();
-    const UnitS2Config& cfg = run_cfg.cfg;
+    UnitS2Config cfg = run_cfg.cfg;
+    const bool is_v13 = run_cfg.is_v13;
+    const bool blinded = run_cfg.is_v12 || is_v13;
+    cfg.is_v13 = is_v13;
     cfg.validate_bounds();
+    if (cfg.state_shift != 0U && !is_v13) {
+        throw UnitProofError("ERR_UNSUPPORTED_FLAGS", "--state-shift requires VLUNIT v1.3");
+    }
+    const bool sharded = cfg.vocab_sharded2();
+
+    if (run_cfg.oracle_only && run_cfg.dump_oracle_dir.empty()) {
+        throw UnitProofError("ERR_IO", "--oracle-only requires --dump-oracle-dir");
+    }
+    if (blinded && !run_cfg.oracle_only) {
+        if (run_cfg.blinding_key.empty() || run_cfg.step_id == 0ULL) {
+            throw UnitProofError("ERR_BOUNDS",
+                                 "VLUNIT v1.2/v1.3 requires --blinding-key-file and --step-id >= 1");
+        }
+    }
+    if (run_cfg.has_external_bindings && !blinded) {
+        throw UnitProofError("ERR_UNSUPPORTED_FLAGS",
+                             "external bindings require VLUNIT v1.2/v1.3 (--v12 or --v13)");
+    }
+
+    bool has_base_archive = false;
+    UnitBaseCommitArchive base_archive{};
+    std::array<std::uint8_t, 32> base_archive_sha256{};
+    if (!run_cfg.oracle_only && !run_cfg.base_commit_path.empty()) {
+        base_archive = UnitBaseCommitArchive::deserialize_file(
+            run_cfg.base_commit_path, &base_archive_sha256);
+        const bool want_blinded = blinded;
+        const bool got_blinded = (base_archive.flags & kUnitFlagBlindedCommitments) != 0U;
+        if (want_blinded != got_blinded) {
+            throw UnitProofError("ERR_EXT_BASE_MISMATCH",
+                                 "VLUBASE blinding mode disagrees with prover mode");
+        }
+        const bool got_sharded = (base_archive.flags & kUnitFlagVocabSharded2) != 0U;
+        if (got_sharded != sharded) {
+            throw UnitProofError("ERR_EXT_BASE_MISMATCH",
+                                 "VLUBASE vocab_sharded2 flag disagrees with prover config");
+        }
+        if (base_archive.num_layers != cfg.num_layers ||
+            base_archive.hidden_dim != cfg.hidden_dim ||
+            base_archive.ffn_dim != cfg.ffn_dim ||
+            base_archive.num_heads != cfg.num_heads ||
+            base_archive.head_dim != cfg.head_dim ||
+            base_archive.vocab_size != cfg.vocab_size ||
+            base_archive.model_digest != run_cfg.model_digest ||
+            base_archive.model_revision != run_cfg.model_revision) {
+            throw UnitProofError("ERR_EXT_BASE_MISMATCH",
+                                 "VLUBASE header metadata does not match prover config");
+        }
+        has_base_archive = true;
+    }
+
+    UnitDatasetCommit dataset_commit{};
+    std::array<std::uint8_t, 32> dataset_commit_sha256{};
+    if (!run_cfg.oracle_only && run_cfg.has_external_bindings) {
+        if (!has_base_archive || run_cfg.dataset_commit_path.empty()) {
+            throw UnitProofError(
+                "ERR_UNSUPPORTED_FLAGS",
+                "VLUNIT v1.2/v1.3 external bindings require --base-commit and --dataset-commit");
+        }
+        if (run_cfg.kappa == 0ULL) {
+            throw UnitProofError("ERR_EXT_GRAD_MISMATCH", "VLUNIT v1.2/v1.3 requires --kappa >= 1");
+        }
+        if (run_cfg.sample_indices.size() != cfg.batch_size) {
+            throw UnitProofError("ERR_EXT_DATA_MISMATCH",
+                                 "--sample-indices count != batch_size");
+        }
+        dataset_commit = UnitDatasetCommit::deserialize_file(
+            run_cfg.dataset_commit_path, &dataset_commit_sha256);
+        if (is_v13 && !dataset_commit.is_v2) {
+            throw UnitProofError("ERR_EXT_DATA_MISMATCH",
+                                 "VLUNIT v1.3 requires VLUDATA v2 (--v2)");
+        }
+        if (dataset_commit.seq_len != cfg.seq_len ||
+            dataset_commit.vocab_size != cfg.vocab_size) {
+            throw UnitProofError("ERR_EXT_DATA_MISMATCH",
+                                 "VLUDATA seq_len/vocab_size disagrees with prover config");
+        }
+        for (std::uint32_t idx : run_cfg.sample_indices) {
+            if (idx >= dataset_commit.num_samples) {
+                throw UnitProofError("ERR_EXT_DATA_MISMATCH",
+                                     "sample_index >= VLUDATA.num_samples");
+            }
+        }
+        if ((dataset_commit.flags & kUnitFlagBlindedCommitments) != 0U &&
+            run_cfg.dataset_blinding_key.empty()) {
+            throw UnitProofError("ERR_EXT_DATA_MISMATCH",
+                                 "blinded VLUDATA requires --dataset-key-file");
+        }
+    }
 
     const uint L = cfg.num_layers;
     const uint T = cfg.total_tokens();
@@ -3803,12 +4817,17 @@ UnitS2RunResult unit_run_s2_multilayer_proof(const UnitProverContext& ctx,
 
     const std::vector<UnitTensorMeta> bmetas = unit_expected_v11_boundaries(cfg);
     std::vector<UnitTensorDecl> boundaries(bmetas.size());
+    std::vector<std::vector<UnitFr>> boundary_blinders(bmetas.size());
     std::vector<bool> boundary_done(bmetas.size(), false);
 
     auto commit_boundary = [&](std::uint32_t tid, const FrTensor& phys) {
         if (tid >= bmetas.size() || boundary_done[tid]) {
             throw UnitProofError("ERR_STATEMENT_SCHEMA",
                                  "invalid or duplicate boundary commit tid=" + std::to_string(tid));
+        }
+        if (run_cfg.oracle_only) {
+            boundary_done[tid] = true;
+            return;
         }
         const UnitTensorMeta& m = bmetas[tid];
         const std::uint64_t expected =
@@ -3826,9 +4845,26 @@ UnitS2RunResult unit_run_s2_multilayer_proof(const UnitProverContext& ctx,
                                          std::to_string(tid));
             }
         }
+        std::size_t arch_idx = 0U;
+        UnitScopedTimer t_cm(&res.timing, kCatCommit);
+        if (blinded) {
+            boundary_blinders[tid] = derive_v12_boundary_blinders(cfg, bmetas, run_cfg.blinding_key,
+                run_cfg.model_digest, run_cfg.step_id, run_cfg.unit_id, tid, phys,
+                has_base_archive && !base_archive.witness_bound_blinders);
+        }
+        if (has_base_archive && is_base_weight_tid(cfg, tid, &arch_idx)) {
+            boundaries[tid] = base_archive.tensors[arch_idx];
+            boundary_done[tid] = true;
+            return;
+        }
         UnitTensorDecl d{};
         d.meta = m;
-        d.row_commitments = unit_commit_rows_gpu(ctx.G_col, phys, m.phys_rows, m.phys_cols);
+        if (blinded) {
+            d.row_commitments = unit_commit_rows_blinded_gpu(
+                ctx.G_col, ctx.H_blind, phys, boundary_blinders[tid], m.phys_rows, m.phys_cols);
+        } else {
+            d.row_commitments = unit_commit_rows_gpu(ctx.G_col, phys, m.phys_rows, m.phys_cols);
+        }
         d.validate(m.layer_idx, false);
         boundaries[tid] = std::move(d);
         boundary_done[tid] = true;
@@ -3847,19 +4883,52 @@ UnitS2RunResult unit_run_s2_multilayer_proof(const UnitProverContext& ctx,
     //         (At most ONE layer resident on GPU at any time)
     // =========================================================================
 
-    // 1a. Embedding: W_EMBED -> H[0]
+    // 1a. Embedding: W_EMBED -> H[0] (and private one-hot token/target boundaries in v1.3)
     {
         const auto t0 = Clock::now();
-        auto w_emb = load_or_synth_tensor(
-            run_cfg, "embed_tokens.weight-int.bin", 1ULL, V, D, false, false, 4096);
-        commit_boundary(cfg.tid_w_embed(), *w_emb);
+        res.timing.set_phase(kPhaseEmbed);
         FrTensor h0(T * D);
-        s2_embed_gather_kernel<<<s2_grid(static_cast<std::uint64_t>(T) * D), 256>>>(
-            w_emb->gpu_data, d_tokens, h0.gpu_data, T, D);
-        check_s2_cuda(cudaGetLastError(), "pass1 embed gather launch");
-        check_s2_cuda(cudaDeviceSynchronize(), "pass1 embed gather sync");
+        if (!sharded) {
+            auto w_emb = load_or_synth_tensor(
+                run_cfg, "embed_tokens.weight-int.bin", 1ULL, V, D, false, false, 4096);
+            commit_boundary(cfg.tid_w_embed(), *w_emb);
+            {
+                UnitScopedTimer t_w(&res.timing, kCatWitness);
+                s2_embed_gather_kernel<<<s2_grid(static_cast<std::uint64_t>(T) * D), 256>>>(
+                    w_emb->gpu_data, d_tokens, h0.gpu_data, T, D);
+                check_s2_cuda(cudaGetLastError(), "pass1 embed gather launch");
+                check_s2_cuda(cudaDeviceSynchronize(), "pass1 embed gather sync");
+            }
+        } else {
+            const uint V0 = cfg.vocab_shard0_rows();
+            const uint V1 = cfg.vocab_shard1_rows();
+            auto w_s0 = load_or_synth_tensor_row_slice(
+                run_cfg, "embed_tokens.weight-int.bin", 1ULL, V, D, 0U, V0, 4096);
+            commit_boundary(cfg.tid_w_embed(), *w_s0);
+            auto w_s1 = load_or_synth_tensor_row_slice(
+                run_cfg, "embed_tokens.weight-int.bin", 1ULL, V, D, V0, V1, 4096);
+            commit_boundary(cfg.tid_w_embed_s1(), *w_s1);
+            {
+                UnitScopedTimer t_w(&res.timing, kCatWitness);
+                s2_embed_gather_sharded2_kernel<<<s2_grid(static_cast<std::uint64_t>(T) * D), 256>>>(
+                    w_s0->gpu_data, w_s1->gpu_data, d_tokens, h0.gpu_data, T, D, V0);
+                check_s2_cuda(cudaGetLastError(), "pass1 embed sharded gather launch");
+                check_s2_cuda(cudaDeviceSynchronize(), "pass1 embed sharded gather sync");
+            }
+        }
         commit_boundary(cfg.tid_h(0U), h0);
-        H_host[0] = download_fr(h0);
+        if (is_v13) {
+            auto oh_tok = build_onehot_gpu(d_tokens, T, V);
+            commit_boundary(cfg.tid_onehot_tokens(), *oh_tok);
+            oh_tok.reset();
+            auto oh_tgt = build_onehot_gpu(d_targets, T, V);
+            commit_boundary(cfg.tid_onehot_targets(), *oh_tgt);
+            oh_tgt.reset();
+        }
+        {
+            UnitScopedTimer t_tr(&res.timing, kCatTransfer);
+            H_host[0] = download_fr(h0);
+        }
         update_peak_gpu(res.peak_gpu_alloc_bytes);
         res.pass1_embed_s = std::chrono::duration<double>(Clock::now() - t0).count();
     }
@@ -3867,6 +4936,7 @@ UnitS2RunResult unit_run_s2_multilayer_proof(const UnitProverContext& ctx,
     // 1b. Forward through layers 0 .. L-1 (1 layer resident on GPU at a time)
     {
         const auto t0 = Clock::now();
+        res.timing.set_phase(kPhaseForward);
         for (uint l = 0; l < L; ++l) {
             LayerWeightsGpu lw = load_layer_weights_gpu(run_cfg, l);
             const uint base = cfg.layer_base_tid(l);
@@ -3882,11 +4952,22 @@ UnitS2RunResult unit_run_s2_multilayer_proof(const UnitProverContext& ctx,
             commit_boundary(base + 9U, *lw.lora_a);
             commit_boundary(base + 10U, *lw.lora_b);
 
-            auto h_in = upload_fr(H_host[l]);
-            auto fwd = compute_layer_fwd_only(
-                ctx, lw, *h_in, rope_cos_gpu, rope_sin_gpu, cfg, false);
+            std::unique_ptr<FrTensor> h_in;
+            {
+                UnitScopedTimer t_tr(&res.timing, kCatTransfer);
+                h_in = upload_fr(H_host[l]);
+            }
+            LayerFwdPack fwd{};
+            {
+                UnitScopedTimer t_w(&res.timing, kCatWitness);
+                fwd = compute_layer_fwd_only(
+                    ctx, lw, *h_in, rope_cos_gpu, rope_sin_gpu, cfg, false);
+            }
             commit_boundary(cfg.tid_h(l + 1U), *fwd.y);
-            H_host[l + 1U] = download_fr(*fwd.y);
+            {
+                UnitScopedTimer t_tr(&res.timing, kCatTransfer);
+                H_host[l + 1U] = download_fr(*fwd.y);
+            }
             update_peak_gpu(res.peak_gpu_alloc_bytes);
         }
         res.pass1_fwd_s = std::chrono::duration<double>(Clock::now() - t0).count();
@@ -3895,30 +4976,76 @@ UnitS2RunResult unit_run_s2_multilayer_proof(const UnitProverContext& ctx,
     // 1c. Final RMSNorm + 32k LM head + Cross-Entropy forward & backward -> LOSS_MEAN, GH[L]
     {
         const auto t0 = Clock::now();
+        res.timing.set_phase(kPhaseLoss);
         auto w_gf = load_or_synth_tensor(
             run_cfg, "model.norm.weight-int.bin", 2ULL, 1U, D, false, true, 1024);
-        auto w_lm = load_or_synth_tensor(
-            run_cfg, "lm_head.weight-int.bin", 3ULL, V, D, false, false, 1024);
         commit_boundary(cfg.tid_w_gamma_final(), *w_gf);
-        commit_boundary(cfg.tid_w_lm_head(), *w_lm);
+        std::unique_ptr<FrTensor> h_L;
+        {
+            UnitScopedTimer t_tr(&res.timing, kCatTransfer);
+            h_L = upload_fr(H_host[L]);
+        }
 
-        auto h_L = upload_fr(H_host[L]);
-        auto rms_f = compute_rms_norm_fwd_witness(*h_L, *w_gf, cfg, false);
-        auto w_lm_t = gpu_transpose_padded(*w_lm, V, D, D);
-        auto logits_raw = gpu_matmul_phys(*rms_f.out, *w_lm_t, T, D, V);
-        update_peak_gpu(res.peak_gpu_alloc_bytes);
-        w_lm_t.reset();
-        auto logits = gpu_rescale_centered_only(*logits_raw, T, V, cfg.fixed_point_q);
-        logits_raw.reset();
+        std::unique_ptr<FrTensor> w_lm;
+        std::unique_ptr<FrTensor> w_lm_s1;
+        std::unique_ptr<FrTensor> logits;
+        RmsNormFwdWitness rms_f{};
+        if (!sharded) {
+            w_lm = load_or_synth_tensor(
+                run_cfg, "lm_head.weight-int.bin", 3ULL, V, D, false, false, 1024);
+            commit_boundary(cfg.tid_w_lm_head(), *w_lm);
+            UnitScopedTimer t_w(&res.timing, kCatWitness);
+            rms_f = compute_rms_norm_fwd_witness(*h_L, *w_gf, cfg, false);
+            auto w_lm_t = gpu_transpose_padded(*w_lm, V, D, D);
+            auto logits_raw = gpu_matmul_phys(*rms_f.out, *w_lm_t, T, D, V);
+            update_peak_gpu(res.peak_gpu_alloc_bytes);
+            w_lm_t.reset();
+            logits = gpu_rescale_centered_only(*logits_raw, T, V, cfg.fixed_point_q);
+        } else {
+            const uint V0 = cfg.vocab_shard0_rows();
+            const uint V1 = cfg.vocab_shard1_rows();
+            const uint Vp = unit_next_pow2_u32(V);
+            w_lm = load_or_synth_tensor_row_slice(
+                run_cfg, "lm_head.weight-int.bin", 3ULL, V, D, 0U, V0, 1024);
+            commit_boundary(cfg.tid_w_lm_head(), *w_lm);
+            w_lm_s1 = load_or_synth_tensor_row_slice(
+                run_cfg, "lm_head.weight-int.bin", 3ULL, V, D, V0, V1, 1024);
+            commit_boundary(cfg.tid_w_lm_head_s1(), *w_lm_s1);
+            UnitScopedTimer t_w(&res.timing, kCatWitness);
+            rms_f = compute_rms_norm_fwd_witness(*h_L, *w_gf, cfg, false);
+            std::unique_ptr<FrTensor> lr_s0;
+            {
+                auto w0_t = gpu_transpose_padded(*w_lm, V0, D, D);
+                lr_s0 = gpu_matmul_phys(*rms_f.out, *w0_t, T, D, V0);
+                update_peak_gpu(res.peak_gpu_alloc_bytes);
+            }
+            std::unique_ptr<FrTensor> lr_s1;
+            {
+                auto w1_t = gpu_transpose_padded(*w_lm_s1, V1, D, D);
+                lr_s1 = gpu_matmul_phys(*rms_f.out, *w1_t, T, D, V1);
+                update_peak_gpu(res.peak_gpu_alloc_bytes);
+            }
+            auto logits_raw = merge_vocab_shards_cols_gpu(*lr_s0, *lr_s1, T, V0, V1, Vp);
+            lr_s0.reset();
+            lr_s1.reset();
+            logits = gpu_rescale_centered_only(*logits_raw, T, V, cfg.fixed_point_q);
+        }
 
-        auto ce = compute_head_ce_from_logits(
-            ctx, *logits, *w_lm, *h_L, *w_gf, *rms_f.inv,
-            run_cfg.targets, d_targets, cfg, false);
+        HeadCeWitness ce{};
+        {
+            UnitScopedTimer t_w(&res.timing, kCatWitness);
+            ce = compute_head_ce_from_logits(
+                ctx, *logits, *w_lm, *h_L, *w_gf, *rms_f.inv,
+                run_cfg.targets, d_targets, cfg, false, w_lm_s1.get());
+        }
         loss_mean_q = ce.loss_mean_q;
         commit_boundary(cfg.tid_gh(L), *ce.gh_final);
         commit_boundary(cfg.tid_loss_mean(), *ce.loss_mean);
-        GH_host[L] = download_fr(*ce.gh_final);
-        loss_mean_host = download_fr(*ce.loss_mean);
+        {
+            UnitScopedTimer t_tr(&res.timing, kCatTransfer);
+            GH_host[L] = download_fr(*ce.gh_final);
+            loss_mean_host = download_fr(*ce.loss_mean);
+        }
         update_peak_gpu(res.peak_gpu_alloc_bytes);
         res.pass1_head_ce_s = std::chrono::duration<double>(Clock::now() - t0).count();
     }
@@ -3926,25 +5053,37 @@ UnitS2RunResult unit_run_s2_multilayer_proof(const UnitProverContext& ctx,
     // 1d. Backward through layers L-1 down to 0 (1 layer resident on GPU at a time)
     {
         const auto t0 = Clock::now();
+        res.timing.set_phase(kPhaseBackward);
         for (uint rev = 0; rev < L; ++rev) {
             const uint l = L - 1U - rev;
             LayerWeightsGpu lw = load_layer_weights_gpu(run_cfg, l);
-            auto h_in = upload_fr(H_host[l]);
-            auto dy = upload_fr(GH_host[l + 1U]);
+            std::unique_ptr<FrTensor> h_in, dy;
+            {
+                UnitScopedTimer t_tr(&res.timing, kCatTransfer);
+                h_in = upload_fr(H_host[l]);
+                dy = upload_fr(GH_host[l + 1U]);
+            }
 
-            auto fwd = compute_layer_fwd_only(
-                ctx, lw, *h_in, rope_cos_gpu, rope_sin_gpu, cfg, true);
-            auto bwd = compute_layer_bwd_only(
-                ctx, lw, *h_in, fwd, *dy, rope_cos_gpu, rope_sin_gpu, cfg);
+            LayerBwdOut bwd{};
+            {
+                UnitScopedTimer t_w(&res.timing, kCatWitness);
+                auto fwd = compute_layer_fwd_only(
+                    ctx, lw, *h_in, rope_cos_gpu, rope_sin_gpu, cfg, true);
+                bwd = compute_layer_bwd_only(
+                    ctx, lw, *h_in, fwd, *dy, rope_cos_gpu, rope_sin_gpu, cfg);
+            }
 
             const uint base = cfg.layer_base_tid(l);
             commit_boundary(base + 11U, *bwd.lora_da);
             commit_boundary(base + 12U, *bwd.lora_db);
             commit_boundary(cfg.tid_gh(l), *bwd.gx);
 
-            dA_host[l] = download_fr(*bwd.lora_da);
-            dB_host[l] = download_fr(*bwd.lora_db);
-            GH_host[l] = download_fr(*bwd.gx);
+            {
+                UnitScopedTimer t_tr(&res.timing, kCatTransfer);
+                dA_host[l] = download_fr(*bwd.lora_da);
+                dB_host[l] = download_fr(*bwd.lora_db);
+                GH_host[l] = download_fr(*bwd.gx);
+            }
             update_peak_gpu(res.peak_gpu_alloc_bytes);
         }
         res.pass1_bwd_s = std::chrono::duration<double>(Clock::now() - t0).count();
@@ -4000,15 +5139,47 @@ UnitS2RunResult unit_run_s2_multilayer_proof(const UnitProverContext& ctx,
         if (!mf) throw UnitProofError("ERR_IO", "failed flushing/closing oracle_meta.json");
     }
 
-    // Serialize VLUSTM\x01\x01 statement & compute statement_sha256.
+    if (run_cfg.oracle_only) {
+        res.loss_mean_q = loss_mean_q;
+        res.total_s = std::chrono::duration<double>(Clock::now() - t_total0).count();
+        return res;
+    }
+
+    // Serialize VLUSTM\x01\x01 / \x01\x02 / \x01\x03 statement & compute statement_sha256.
     UnitStatementV11 stmt{};
+    stmt.is_v13 = is_v13;
+    stmt.is_v12 = !is_v13 && run_cfg.is_v12;
+    if (is_v13) {
+        stmt.flags = kUnitFlagBlindedCommitments | kUnitFlagZkMasked |
+                     (run_cfg.has_external_bindings ? kUnitFlagExternalBindings : 0U) |
+                     (sharded ? kUnitFlagVocabSharded2 : 0U) |
+                     (cfg.state_shift != 0U ? kUnitFlagStateRescale : 0U);
+    } else if (run_cfg.is_v12) {
+        stmt.flags = kUnitFlagBlindedCommitments |
+                     (run_cfg.has_external_bindings ? kUnitFlagExternalBindings : 0U);
+    } else {
+        stmt.flags = kUnitFlagsV1;
+    }
     stmt.scope_flags = run_cfg.weight_dir.empty() ? kUnitScopeFlagSynthWeights : 0U;
     stmt.cfg = cfg;
     stmt.model_digest = run_cfg.model_digest;
     stmt.model_revision = run_cfg.model_revision;
-    stmt.token_ids = run_cfg.token_ids;
-    stmt.targets = run_cfg.targets;
-    stmt.loss_mean_q = loss_mean_q;
+    if (!is_v13) {
+        stmt.token_ids = run_cfg.token_ids;
+        stmt.targets = run_cfg.targets;
+        stmt.loss_mean_q = loss_mean_q;
+    }
+    if (run_cfg.has_external_bindings) {
+        stmt.has_external_ext = true;
+        stmt.external_ext.step_id = run_cfg.step_id;
+        stmt.external_ext.unit_id = run_cfg.unit_id;
+        stmt.external_ext.kappa = run_cfg.kappa;
+        stmt.external_ext.sigma_id = run_cfg.sigma_id;
+        stmt.external_ext.seal_chain_root = run_cfg.seal_chain_root;
+        stmt.external_ext.base_archive_sha256 = base_archive_sha256;
+        stmt.external_ext.dataset_commit_sha256 = dataset_commit_sha256;
+        stmt.external_ext.sample_indices = run_cfg.sample_indices;
+    }
     stmt.boundaries = std::move(boundaries);
 
     const std::vector<std::uint8_t> stmt_bytes = stmt.serialize();
@@ -4044,7 +5215,9 @@ UnitS2RunResult unit_run_s2_multilayer_proof(const UnitProverContext& ctx,
 
     S2StreamingProverBackend backend(
         ctx, cfg, rope_cpu, rope_cos_gpu, rope_sin_gpu,
-        run_cfg.token_ids, run_cfg.targets, d_targets, bmetas, stmt_sha);
+        run_cfg.token_ids, run_cfg.targets, d_targets, bmetas, boundary_blinders, stmt_sha,
+        blinded, run_cfg.blinding_key,
+        run_cfg.step_id, run_cfg.unit_id, is_v13, &res.timing);
 
     std::uint32_t next_tid = cfg.boundary_count();
     std::uint32_t next_seq = 0U;
@@ -4054,7 +5227,7 @@ UnitS2RunResult unit_run_s2_multilayer_proof(const UnitProverContext& ctx,
         if (!buf.empty()) {
             pf.write(reinterpret_cast<const char*>(buf.data()),
                      static_cast<std::streamsize>(buf.size()));
-            if (!pf) throw UnitProofError("ERR_IO", "failed writing v1.1 proof stage bytes");
+            if (!pf) throw UnitProofError("ERR_IO", "failed writing v1.1/v1.2/v1.3 proof stage bytes");
             body_bytes += static_cast<std::uint64_t>(buf.size());
             buf.clear();
         }
@@ -4063,16 +5236,92 @@ UnitS2RunResult unit_run_s2_multilayer_proof(const UnitProverContext& ctx,
     // Stage 0: EMBED
     {
         const auto t0 = Clock::now();
-        const UnitS2StageSchedule emb = build_s2_embed_schedule(cfg, next_tid, next_seq);
-        backend.mount_boundary(
-            cfg.tid_w_embed(),
-            load_or_synth_tensor(run_cfg, "embed_tokens.weight-int.bin", 1ULL, V, D, false, false, 4096));
-        backend.mount_boundary(cfg.tid_h(0U), upload_fr(H_host[0]));
-        std::vector<std::uint8_t> stage_buf;
-        S2StageExecutor ex(backend, emb, stage_buf);
-        ex.prove_next(kRecEmbedRowSelect);
-        ex.finish();
-        flush_stage_bytes(stage_buf);
+        res.timing.set_phase(kPhaseEmbed);
+        const UnitS2StageSchedule emb =
+            build_s2_embed_schedule(cfg, next_tid, next_seq, run_cfg.has_external_bindings);
+        if (!is_v13) {
+            backend.mount_boundary(
+                cfg.tid_w_embed(),
+                load_or_synth_tensor(run_cfg, "embed_tokens.weight-int.bin", 1ULL, V, D, false, false, 4096));
+            backend.mount_boundary(cfg.tid_h(0U), upload_fr(H_host[0]));
+            std::vector<std::uint8_t> stage_buf;
+            S2StageExecutor ex(backend, emb, stage_buf);
+            if (run_cfg.has_external_bindings) {
+                ex.prove_dataset_row_select(dataset_commit, dataset_commit_sha256,
+                                            run_cfg.sample_indices, run_cfg.dataset_blinding_key);
+            }
+            ex.prove_next(kRecEmbedRowSelect);
+            ex.finish();
+            flush_stage_bytes(stage_buf);
+        } else {
+            const uint Vp = unit_next_pow2_u32(V);
+            backend.mount_boundary(cfg.tid_onehot_tokens(), build_onehot_gpu(d_tokens, T, V));
+            backend.mount_boundary(cfg.tid_onehot_targets(), build_onehot_gpu(d_targets, T, V));
+            backend.mount_boundary(cfg.tid_h(0U), upload_fr(H_host[0]));
+            if (!sharded) {
+                backend.mount_boundary(
+                    cfg.tid_w_embed(),
+                    load_or_synth_tensor(run_cfg, "embed_tokens.weight-int.bin", 1ULL, V, D, false, false, 4096));
+            } else {
+                const uint V0 = cfg.vocab_shard0_rows();
+                const uint V1 = cfg.vocab_shard1_rows();
+                backend.mount_boundary(
+                    cfg.tid_w_embed(),
+                    load_or_synth_tensor_row_slice(run_cfg, "embed_tokens.weight-int.bin", 1ULL, V, D, 0U, V0, 4096));
+                backend.mount_boundary(
+                    cfg.tid_w_embed_s1(),
+                    load_or_synth_tensor_row_slice(run_cfg, "embed_tokens.weight-int.bin", 1ULL, V, D, V0, V1, 4096));
+            }
+            std::vector<std::uint8_t> stage_buf;
+            S2StageExecutor ex(backend, emb, stage_buf);
+            auto prove_onehot = [&]() {
+                if (V < Vp) ex.prove_next(kRecMaskZero);
+                ex.prove_next(kRecHadamard);
+                ex.prove_next(kRecMatmul);
+            };
+            prove_onehot();  // ONEHOT_TOKENS
+            prove_onehot();  // ONEHOT_TARGETS
+            if (run_cfg.has_external_bindings) {
+                std::vector<Fr_t> h_tok_idx(T), h_tgt_idx(T);
+                for (uint t = 0; t < T; ++t) {
+                    h_tok_idx[t] = unit_fr_to_fr(fr_from_u64(run_cfg.token_ids[t]));
+                    h_tgt_idx[t] = unit_fr_to_fr(fr_from_u64(run_cfg.targets[t]));
+                }
+                const std::uint32_t tok_idx_tid = ex.commit_next(upload_fr(h_tok_idx));
+                const std::uint32_t tgt_idx_tid = ex.commit_next(upload_fr(h_tgt_idx));
+                ex.prove_next(kRecMatmul);  // oh_tok @ kPubColIndexV = tok_idx
+                ex.prove_next(kRecMatmul);  // oh_tgt @ kPubColIndexV = tgt_idx
+                ex.prove_dataset_row_select(dataset_commit, dataset_commit_sha256,
+                                            run_cfg.sample_indices, run_cfg.dataset_blinding_key);
+                backend.release_local_witness(tok_idx_tid);
+                backend.release_local_witness(tgt_idx_tid);
+            }
+            if (!sharded) {
+                ex.prove_next(kRecMatmul);  // oh_tok @ W_EMBED = H[0]
+            } else {
+                const uint V0 = cfg.vocab_shard0_rows();
+                const uint V1 = cfg.vocab_shard1_rows();
+                std::unique_ptr<FrTensor> h0_s0_t(new FrTensor(T * D));
+                std::unique_ptr<FrTensor> h0_s1_t(new FrTensor(T * D));
+                s2_embed_gather_sharded2_masked_kernel<<<s2_grid(static_cast<std::uint64_t>(T) * D), 256>>>(
+                    backend.witness(cfg.tid_w_embed()).gpu_data, d_tokens,
+                    h0_s0_t->gpu_data, T, D, 0U, V0);
+                s2_embed_gather_sharded2_masked_kernel<<<s2_grid(static_cast<std::uint64_t>(T) * D), 256>>>(
+                    backend.witness(cfg.tid_w_embed_s1()).gpu_data, d_tokens,
+                    h0_s1_t->gpu_data, T, D, V0, V1);
+                check_s2_cuda(cudaGetLastError(), "pass2 embed sharded masked launch");
+                check_s2_cuda(cudaDeviceSynchronize(), "pass2 embed sharded masked sync");
+                const std::uint32_t h0_s0 = ex.commit_next(std::move(h0_s0_t));
+                const std::uint32_t h0_s1 = ex.commit_next(std::move(h0_s1_t));
+                ex.prove_next(kRecMatmul);
+                ex.prove_next(kRecMatmul);
+                ex.prove_next(kRecAffineEqual);
+                backend.release_local_witness(h0_s0);
+                backend.release_local_witness(h0_s1);
+            }
+            ex.finish();
+            flush_stage_bytes(stage_buf);
+        }
         update_peak_gpu(res.peak_gpu_alloc_bytes);
         backend.clear_stage();
         res.pass2_embed_s = std::chrono::duration<double>(Clock::now() - t0).count();
@@ -4120,14 +5369,29 @@ UnitS2RunResult unit_run_s2_multilayer_proof(const UnitProverContext& ctx,
     // Stage L + 1: HEAD_CE
     {
         const auto t0 = Clock::now();
+        res.timing.set_phase(kPhaseLoss);
         const UnitS2StageSchedule head =
             build_s2_head_ce_schedule(cfg, loss_mean_q, next_tid, next_seq);
         backend.mount_boundary(
             cfg.tid_w_gamma_final(),
             load_or_synth_tensor(run_cfg, "model.norm.weight-int.bin", 2ULL, 1U, D, false, true, 1024));
-        backend.mount_boundary(
-            cfg.tid_w_lm_head(),
-            load_or_synth_tensor(run_cfg, "lm_head.weight-int.bin", 3ULL, V, D, false, false, 1024));
+        if (!sharded) {
+            backend.mount_boundary(
+                cfg.tid_w_lm_head(),
+                load_or_synth_tensor(run_cfg, "lm_head.weight-int.bin", 3ULL, V, D, false, false, 1024));
+        } else {
+            const uint V0 = cfg.vocab_shard0_rows();
+            const uint V1 = cfg.vocab_shard1_rows();
+            backend.mount_boundary(
+                cfg.tid_w_lm_head(),
+                load_or_synth_tensor_row_slice(run_cfg, "lm_head.weight-int.bin", 3ULL, V, D, 0U, V0, 1024));
+            backend.mount_boundary(
+                cfg.tid_w_lm_head_s1(),
+                load_or_synth_tensor_row_slice(run_cfg, "lm_head.weight-int.bin", 3ULL, V, D, V0, V1, 1024));
+        }
+        if (is_v13) {
+            backend.mount_boundary(cfg.tid_onehot_targets(), build_onehot_gpu(d_targets, T, V));
+        }
         backend.mount_boundary(cfg.tid_h(L), upload_fr(H_host[L]));
         backend.mount_boundary(cfg.tid_gh(L), upload_fr(GH_host[L]));
         backend.mount_boundary(cfg.tid_loss_mean(), upload_fr(loss_mean_host));
@@ -4142,10 +5406,11 @@ UnitS2RunResult unit_run_s2_multilayer_proof(const UnitProverContext& ctx,
         res.pass2_head_ce_s = std::chrono::duration<double>(Clock::now() - t0).count();
     }
 
-    const std::uint32_t expected_total = count_s2_unit_records(cfg);
+    const std::uint32_t expected_total =
+        count_s2_unit_records(cfg, run_cfg.has_external_bindings);
     if (next_seq != expected_total) {
         throw UnitProofError("ERR_UNEXPECTED_RECORD",
-                             "v1.1 total record count mismatch: emitted=" +
+                             "v1.1/v1.2 total record count mismatch: emitted=" +
                                  std::to_string(next_seq) + " expected=" +
                                  std::to_string(expected_total));
     }
@@ -4153,27 +5418,39 @@ UnitS2RunResult unit_run_s2_multilayer_proof(const UnitProverContext& ctx,
     backend.absorb_summary_record_count(next_seq);
     const std::array<std::uint8_t, 32> final_digest = backend.transcript().state();
 
-    // Write 40-byte VLUEOF\x01\x01 footer, then seek to 0 and write 56-byte VLUPRF\x01\x01 header.
+    // Write 40-byte VLUEOF footer, then seek to 0 and write 56-byte VLUPRF header.
     UnitProofFooter ftr{};
     ftr.transcript_digest = final_digest;
     UnitByteWriter fw;
-    ftr.serialize_v11(fw);
+    if (is_v13) {
+        ftr.serialize_v13(fw);
+    } else if (run_cfg.is_v12) {
+        ftr.serialize_v12(fw);
+    } else {
+        ftr.serialize_v11(fw);
+    }
     pf.write(reinterpret_cast<const char*>(fw.buf.data()),
              static_cast<std::streamsize>(fw.buf.size()));
 
     UnitProofHeader hdr{};
-    hdr.flags = kUnitFlagsV1;
+    hdr.flags = stmt.flags;
     hdr.statement_sha256 = stmt_sha;
     hdr.record_count = next_seq;
     hdr.body_byte_length = body_bytes;
     UnitByteWriter hw;
-    hdr.serialize_v11(hw);
+    if (is_v13) {
+        hdr.serialize_v13(hw);
+    } else if (run_cfg.is_v12) {
+        hdr.serialize_v12(hw);
+    } else {
+        hdr.serialize_v11(hw);
+    }
     pf.seekp(0, std::ios::beg);
     pf.write(reinterpret_cast<const char*>(hw.buf.data()),
              static_cast<std::streamsize>(hw.buf.size()));
     pf.flush();
     pf.close();
-    if (!pf) throw UnitProofError("ERR_IO", "failed finalizing v1.1 proof file");
+    if (!pf) throw UnitProofError("ERR_IO", "failed finalizing v1.1/v1.2 proof file");
 
     res.total_records = next_seq;
     res.total_tensors = next_tid;
@@ -4185,6 +5462,187 @@ UnitS2RunResult unit_run_s2_multilayer_proof(const UnitProverContext& ctx,
         write_timing_json(run_cfg.timing_json_path, run_cfg, res);
     }
     return res;
+}
+
+UnitBaseCommitArchive unit_commit_base_archive_gpu(
+    const UnitProverContext& ctx,
+    const UnitS2Config& cfg,
+    const std::string& weight_dir,
+    const std::array<std::uint8_t, 32>& model_digest,
+    const std::string& model_revision,
+    const std::string& blinding_key,
+    UnitBaseCommitTiming* timing_out) {
+    const auto t_total0 = Clock::now();
+    cfg.validate_bounds();
+    const uint L = cfg.num_layers;
+    const uint D = cfg.hidden_dim;
+    const uint FF = cfg.ffn_dim;
+    const uint V = cfg.vocab_size;
+    const bool blinded = !blinding_key.empty();
+
+    UnitS2RunConfig tmp_cfg{};
+    tmp_cfg.cfg = cfg;
+    tmp_cfg.weight_dir = weight_dir;
+    tmp_cfg.model_digest = model_digest;
+    tmp_cfg.model_revision = model_revision;
+
+    const bool sharded = cfg.vocab_sharded2();
+    const std::size_t g_base = sharded ? 5U : 3U;
+    const std::vector<UnitTensorMeta> metas = unit_expected_base_archive_metas(cfg);
+    UnitBaseCommitArchive archive{};
+    archive.flags = (blinded ? kUnitFlagBlindedCommitments : 0U) |
+                    (sharded ? kUnitFlagVocabSharded2 : 0U);
+    archive.witness_bound_blinders = blinded;
+    archive.generator_suite_id = kGeneratorSuiteSha256TaiCofactorV1;
+    archive.num_layers = L;
+    archive.hidden_dim = D;
+    archive.ffn_dim = FF;
+    archive.num_heads = cfg.num_heads;
+    archive.head_dim = cfg.head_dim;
+    archive.vocab_size = V;
+    archive.model_digest = model_digest;
+    archive.model_revision = model_revision;
+    archive.tensors.resize(metas.size());
+
+    auto commit_slot = [&](std::size_t idx, const FrTensor& phys) {
+        const UnitTensorMeta& m = metas[idx];
+        const std::uint64_t expected =
+            static_cast<std::uint64_t>(m.phys_rows) * static_cast<std::uint64_t>(m.phys_cols);
+        if (static_cast<std::uint64_t>(phys.size) != expected) {
+            throw UnitProofError("ERR_BOUNDS",
+                                 "base archive tensor size mismatch idx=" + std::to_string(idx));
+        }
+        UnitTensorDecl d{};
+        d.meta = m;
+        if (blinded) {
+            const auto key = tensor_row_key(blinding_key, "ext-base|" +
+                unit_prf_ctx_ext_base(model_digest, m.layer_idx, m.role_id, 0), phys, m.phys_rows, m.phys_cols);
+            const std::vector<UnitFr> rb = unit_derive_base_blinders(
+                key, model_digest, m.layer_idx, m.role_id, m.phys_rows);
+            d.row_commitments = unit_commit_rows_blinded_gpu(
+                ctx.G_col, ctx.H_blind, phys, rb, m.phys_rows, m.phys_cols);
+        } else {
+            d.row_commitments = unit_commit_rows_gpu(ctx.G_col, phys, m.phys_rows, m.phys_cols);
+        }
+        d.validate(m.layer_idx, false);
+        archive.tensors[idx] = std::move(d);
+    };
+
+    UnitBaseCommitTiming timing{};
+    timing.layer_s.resize(L, 0.0);
+
+    // Global embed: W_EMBED (+ W_EMBED_S1 if 2-shard)
+    {
+        const auto t0 = Clock::now();
+        if (!sharded) {
+            auto w_emb = load_or_synth_tensor(
+                tmp_cfg, "embed_tokens.weight-int.bin", 1ULL, V, D, false, false, 4096);
+            commit_slot(0U, *w_emb);
+        } else {
+            const uint V0 = cfg.vocab_shard0_rows();
+            const uint V1 = cfg.vocab_shard1_rows();
+            auto w_s0 = load_or_synth_tensor_row_slice(
+                tmp_cfg, "embed_tokens.weight-int.bin", 1ULL, V, D, 0U, V0, 4096);
+            commit_slot(0U, *w_s0);
+            w_s0.reset();
+            auto w_s1 = load_or_synth_tensor_row_slice(
+                tmp_cfg, "embed_tokens.weight-int.bin", 1ULL, V, D, V0, V1, 4096);
+            commit_slot(1U, *w_s1);
+        }
+        timing.embed_s = std::chrono::duration<double>(Clock::now() - t0).count();
+    }
+
+    // Global head: W_GAMMA_FINAL, W_LM_HEAD (+ W_LM_HEAD_S1 if 2-shard)
+    {
+        const auto t0 = Clock::now();
+        auto w_gf = load_or_synth_tensor(
+            tmp_cfg, "model.norm.weight-int.bin", 2ULL, 1U, D, false, true, 1024);
+        if (!sharded) {
+            commit_slot(1U, *w_gf);
+            w_gf.reset();
+            auto w_lm = load_or_synth_tensor(
+                tmp_cfg, "lm_head.weight-int.bin", 3ULL, V, D, false, false, 1024);
+            commit_slot(2U, *w_lm);
+        } else {
+            const uint V0 = cfg.vocab_shard0_rows();
+            const uint V1 = cfg.vocab_shard1_rows();
+            commit_slot(2U, *w_gf);
+            w_gf.reset();
+            auto w_lm0 = load_or_synth_tensor_row_slice(
+                tmp_cfg, "lm_head.weight-int.bin", 3ULL, V, D, 0U, V0, 1024);
+            commit_slot(3U, *w_lm0);
+            w_lm0.reset();
+            auto w_lm1 = load_or_synth_tensor_row_slice(
+                tmp_cfg, "lm_head.weight-int.bin", 3ULL, V, D, V0, V1, 1024);
+            commit_slot(4U, *w_lm1);
+        }
+        timing.head_s = std::chrono::duration<double>(Clock::now() - t0).count();
+    }
+
+    // Per-layer 0 .. L-1 (9 base matrices per layer, 1 layer resident on GPU at a time)
+    {
+        const auto t_all0 = Clock::now();
+        for (uint l = 0; l < L; ++l) {
+            const auto tl0 = Clock::now();
+            const uint file_layer = cfg.layer_start + l;
+            const std::string p = "layer-" + std::to_string(file_layer) + "-";
+            const std::uint64_t base_tag =
+                100ULL + static_cast<std::uint64_t>(file_layer) * 16ULL;
+            const std::size_t off = g_base + static_cast<std::size_t>(l) * 9U;
+
+            auto wg1 = load_or_synth_tensor(
+                tmp_cfg, p + "input_layernorm.weight-int.bin", base_tag + 0ULL, 1U, D, false, true, 1024);
+            commit_slot(off + 0U, *wg1);
+            wg1.reset();
+
+            auto wg2 = load_or_synth_tensor(
+                tmp_cfg, p + "post_attention_layernorm.weight-int.bin", base_tag + 1ULL, 1U, D, false, true, 1024);
+            commit_slot(off + 1U, *wg2);
+            wg2.reset();
+
+            auto wq = load_or_synth_tensor(
+                tmp_cfg, p + "self_attn.q_proj.weight-int.bin", base_tag + 2ULL, D, D, true, false, 1024);
+            commit_slot(off + 2U, *wq);
+            wq.reset();
+
+            auto wk = load_or_synth_tensor(
+                tmp_cfg, p + "self_attn.k_proj.weight-int.bin", base_tag + 3ULL, D, D, true, false, 1024);
+            commit_slot(off + 3U, *wk);
+            wk.reset();
+
+            auto wv = load_or_synth_tensor(
+                tmp_cfg, p + "self_attn.v_proj.weight-int.bin", base_tag + 4ULL, D, D, true, false, 1024);
+            commit_slot(off + 4U, *wv);
+            wv.reset();
+
+            auto wo = load_or_synth_tensor(
+                tmp_cfg, p + "self_attn.o_proj.weight-int.bin", base_tag + 5ULL, D, D, true, false, 1024);
+            commit_slot(off + 5U, *wo);
+            wo.reset();
+
+            auto wup = load_or_synth_tensor(
+                tmp_cfg, p + "mlp.up_proj.weight-int.bin", base_tag + 6ULL, FF, D, true, false, 1024);
+            commit_slot(off + 6U, *wup);
+            wup.reset();
+
+            auto wgate = load_or_synth_tensor(
+                tmp_cfg, p + "mlp.gate_proj.weight-int.bin", base_tag + 7ULL, FF, D, true, false, 1024);
+            commit_slot(off + 7U, *wgate);
+            wgate.reset();
+
+            auto wdown = load_or_synth_tensor(
+                tmp_cfg, p + "mlp.down_proj.weight-int.bin", base_tag + 8ULL, D, FF, true, false, 1024);
+            commit_slot(off + 8U, *wdown);
+            wdown.reset();
+
+            timing.layer_s[l] = std::chrono::duration<double>(Clock::now() - tl0).count();
+        }
+        timing.layers_s = std::chrono::duration<double>(Clock::now() - t_all0).count();
+    }
+    timing.total_s = std::chrono::duration<double>(Clock::now() - t_total0).count();
+    if (timing_out) *timing_out = timing;
+    archive.validate(false);
+    return archive;
 }
 
 }  // namespace verilora_gpu

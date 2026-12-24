@@ -1372,8 +1372,18 @@ KERNEL void blstrs__g2__G2Affine_multiexp(
 
 // http://www.hyperelliptic.org/EFD/g1p/auto-shortw-jacobian-0.html#doubling-dbl-2009-l
 DEVICE blstrs__g1__G1Affine_jacobian blstrs__g1__G1Affine_double(blstrs__g1__G1Affine_jacobian inp) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200)
+  // Check all Jacobian Z limbs together in the sm_120 batched doubling path.
+  uint any_z = 0U;
+  #pragma unroll
+  for (int i = 0; i < blstrs__fp__Fp_LIMBS; ++i) {
+    any_z |= inp.z.val[i];
+  }
+  if (any_z == 0U) {
+#else
   const blstrs__fp__Fp local_zero = blstrs__fp__Fp_ZERO;
   if(blstrs__fp__Fp_eq(inp.z, local_zero)) {
+#endif
       return inp;
   }
 

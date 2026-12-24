@@ -3,6 +3,7 @@
 #include "safe-generators.cuh"
 #include "unit-ipa-gpu.cuh"
 
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
 
@@ -128,9 +129,17 @@ G1TensorJacobian derive_affine_col_generators_gpu(uint max_cols) {
 
 UnitProverContext::UnitProverContext(uint max_cols)
     : G_col(derive_affine_col_generators_gpu(max_cols)),
+      G_col_mask_cpu(verilora_unit::derive_safe_generators(
+          verilora_unit::kGeneratorSuiteSha256TaiCofactorV1,
+          "hyrax-col",
+          std::min<uint>(max_cols, 128U))),
       U_ipa(verilora_unit::derive_safe_generator(
           verilora_unit::kGeneratorSuiteSha256TaiCofactorV1,
           "hyrax-ipa-u",
+          0ULL)),
+      H_blind(verilora_unit::derive_safe_generator(
+          verilora_unit::kGeneratorSuiteSha256TaiCofactorV1,
+          "hyrax-blind",
           0ULL)),
       pub_exp_vals(upload_i32_public_table(
           verilora_unit::UnitPublicTables::get().exp_table)),

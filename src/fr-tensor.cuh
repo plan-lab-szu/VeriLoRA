@@ -16,6 +16,29 @@ typedef blstrs__scalar__Scalar Fr_t;
 typedef blstrs__g1__G1Affine_affine G1Affine_t;
 typedef blstrs__g1__G1Affine_jacobian G1Jacobian_t;
 
+// Opt in only around single-device, default-stream work. The unit prover
+// repeatedly constructs short-lived scratch tensors of identical sizes.
+// All uses, including reuse, are ordered by that stream. A scope must end
+// before switching devices, resetting the context or leaving the thread.
+class FrTensorScratchScope {
+public:
+    explicit FrTensorScratchScope(bool enabled = true) noexcept;
+    ~FrTensorScratchScope() noexcept;
+    FrTensorScratchScope(const FrTensorScratchScope&) = delete;
+    FrTensorScratchScope& operator=(const FrTensorScratchScope&) = delete;
+private:
+    friend class FrTensor;
+    static thread_local FrTensorScratchScope* current;
+    FrTensorScratchScope* previous;
+    struct Entry { Fr_t* ptr; uint size; };
+    Entry cached[128];
+    uint count = 0;
+    uint elems = 0;
+    Fr_t* acquire(uint size);
+    bool recycle(Fr_t* ptr, uint size) noexcept;
+    void clear() noexcept;
+};
+
 // The BLS12-381 scalar kernels have high register pressure.  A 1024-thread
 // block fails to launch on RTX 6000D (sm_86), and the historical callers do
 // not check cudaDeviceSynchronize(), silently producing zero MLE reductions.

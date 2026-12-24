@@ -14,7 +14,11 @@ using namespace verilora_unit;
 using Clock = std::chrono::steady_clock;
 
 void print_usage(std::ostream& os) {
-    os << "usage: verilora-verify-unit <statement.vlustm> <proof.vluprf> [--no-batch-ipa]\n";
+    os << "usage: verilora-verify-unit <statement.vlustm> <proof.vluprf>"
+       << " [--no-batch-ipa]"
+       << " [--base-commit <c_base.vlubase>]"
+       << " [--dataset-commit <c_data.vludata>]"
+       << " [--audit-bundle <unit_ext.vlubnd>]\n";
 }
 
 // Enforce frozen Section 8.4 single-line stdout verdict format even if input
@@ -38,9 +42,25 @@ int main(int argc, char** argv) {
     try {
         std::string stmt_path;
         std::string proof_path;
+        std::string base_commit_path;
+        std::string dataset_commit_path;
+        std::string audit_bundle_path;
         bool has_stmt = false;
         bool has_proof = false;
         bool has_no_batch = false;
+
+        auto need_value = [&](int& idx, const std::string& flag) -> std::string {
+            if (idx + 1 >= argc) {
+                print_usage(std::cerr);
+                throw UnitProofError("ERR_IO", "missing value after " + flag);
+            }
+            const std::string val = argv[++idx];
+            if (val.empty()) {
+                print_usage(std::cerr);
+                throw UnitProofError("ERR_IO", "empty value for " + flag);
+            }
+            return val;
+        };
 
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -50,6 +70,21 @@ int main(int argc, char** argv) {
                     throw UnitProofError("ERR_IO", "duplicate --no-batch-ipa flag");
                 }
                 has_no_batch = true;
+            } else if (arg == "--base-commit") {
+                if (!base_commit_path.empty()) {
+                    throw UnitProofError("ERR_IO", "duplicate --base-commit flag");
+                }
+                base_commit_path = need_value(i, arg);
+            } else if (arg == "--dataset-commit") {
+                if (!dataset_commit_path.empty()) {
+                    throw UnitProofError("ERR_IO", "duplicate --dataset-commit flag");
+                }
+                dataset_commit_path = need_value(i, arg);
+            } else if (arg == "--audit-bundle") {
+                if (!audit_bundle_path.empty()) {
+                    throw UnitProofError("ERR_IO", "duplicate --audit-bundle flag");
+                }
+                audit_bundle_path = need_value(i, arg);
             } else if (!arg.empty() && arg[0] == '-') {
                 print_usage(std::cerr);
                 throw UnitProofError("ERR_IO", "unknown option: " + arg);
@@ -82,9 +117,28 @@ int main(int argc, char** argv) {
         // full verification and state teardown immediately prior to emitting
         // the Section 8.4 verdict line.
         const auto t_wall0 = Clock::now();
+        UnitExternalVerifyInputs ext{};
+        const UnitExternalVerifyInputs* ext_ptr = nullptr;
+        if (!base_commit_path.empty()) {
+            ext.base_archive = UnitBaseCommitArchive::deserialize_file(
+                base_commit_path, &ext.base_archive_sha256);
+            ext.has_base = true;
+            ext_ptr = &ext;
+        }
+        if (!dataset_commit_path.empty()) {
+            ext.dataset_commit = UnitDatasetCommit::deserialize_file(
+                dataset_commit_path, &ext.dataset_commit_sha256);
+            ext.has_dataset = true;
+            ext_ptr = &ext;
+        }
+        if (!audit_bundle_path.empty()) {
+            ext.audit_bundle = UnitAuditBundle::deserialize_file(audit_bundle_path);
+            ext.has_bundle = true;
+            ext_ptr = &ext;
+        }
         const bool batch_ipa = !has_no_batch;
-        const UnitVerifyResult res =
-            unit_verify_unit_proof_files_auto_suite(stmt_path, proof_path, batch_ipa);
+        const UnitVerifyResult res = unit_verify_unit_proof_files_auto_suite(
+            stmt_path, proof_path, batch_ipa, ext_ptr);
         const double verify_s =
             std::chrono::duration<double>(Clock::now() - t_wall0).count();
 

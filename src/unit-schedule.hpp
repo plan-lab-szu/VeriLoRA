@@ -97,6 +97,12 @@ struct UnitScheduledRecord {
     std::uint32_t emb_T = 0;
     std::uint32_t emb_D = 0;
     std::uint32_t emb_V = 0;
+
+    // Populated for REC_DATASET_ROW_SELECT (0x0E, VLUNIT v1.2 / v1.3 external bindings).
+    std::uint32_t ds_batch_size = 0;
+    std::uint32_t ds_seq_len = 0;
+    std::uint32_t ds_tok_idx_tid = 0;
+    std::uint32_t ds_tgt_idx_tid = 0;
 };
 
 struct UnitSchedule {
@@ -141,7 +147,8 @@ struct UnitS2StageSchedule {
 
 UnitS2StageSchedule build_s2_embed_schedule(const UnitS2Config& cfg,
                                             std::uint32_t& next_tid_inout,
-                                            std::uint32_t& next_seq_inout);
+                                            std::uint32_t& next_seq_inout,
+                                            bool include_dataset_row_select = false);
 
 UnitS2StageSchedule build_s2_layer_schedule(const UnitS2Config& cfg,
                                             std::uint32_t layer_idx,
@@ -154,7 +161,8 @@ UnitS2StageSchedule build_s2_head_ce_schedule(const UnitS2Config& cfg,
                                               std::uint32_t& next_seq_inout);
 
 // Exact deterministic total record count across EMBED + L layers + HEAD_CE.
-std::uint32_t count_s2_unit_records(const UnitS2Config& cfg);
+std::uint32_t count_s2_unit_records(const UnitS2Config& cfg,
+                                    bool include_dataset_row_select = false);
 
 }  // namespace verilora_unit
 

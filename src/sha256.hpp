@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <cstring>
 
 namespace verilora_sha256 {
 
@@ -14,8 +15,8 @@ inline std::uint32_t rotate(std::uint32_t x, unsigned n) {
     return (x >> n) | (x << (32 - n));
 }
 
-inline Digest hash(const std::string& input) {
-    static const std::uint32_t k[64] = {
+struct Constants {
+    std::uint32_t k[64] = {
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
         0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
@@ -33,26 +34,37 @@ inline Digest hash(const std::string& input) {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
         0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
     };
-    std::uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372,
+    std::uint32_t iv[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372,
         0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+};
+
+inline Digest hash(const std::string& input) {
+    static constexpr Constants constants{};
+    std::uint32_t h[8];
+    std::memcpy(h, constants.iv, sizeof(h));
     const std::uint64_t bit_length =
         static_cast<std::uint64_t>(input.size()) * 8;
     const std::size_t blocks = (input.size() / 64) +
         ((input.size() % 64) >= 56 ? 2 : 1);
+    // Materialize only the padded tail. Full blocks never need a per-byte
+    // bounds check, including the 1 MiB chunks in witness binding.
+    const std::size_t full = input.size() / 64;
+    const std::size_t rem = input.size() % 64;
+    std::uint8_t tail[128] = {};
+    if (rem) std::memcpy(tail, input.data() + 64*full, rem);
+    tail[rem] = 0x80;
+    for (unsigned i = 0; i < 8; ++i) {
+        tail[(blocks-full)*64-1-i] = static_cast<std::uint8_t>(bit_length >> (8*i));
+    }
     for (std::size_t block = 0; block < blocks; ++block) {
-        std::uint32_t w[64] = {};
-        for (unsigned i = 0; i < 64; ++i) {
-            const std::size_t offset = block * 64 + i;
-            std::uint8_t byte = 0;
-            if (offset < input.size())
-                byte = static_cast<std::uint8_t>(input[offset]);
-            else if (offset == input.size())
-                byte = 0x80;
-            else if (offset >= blocks * 64 - 8)
-                byte = static_cast<std::uint8_t>(
-                    bit_length >> ((blocks * 64 - 1 - offset) * 8));
-            w[i / 4] |= static_cast<std::uint32_t>(byte) <<
-                (24 - 8 * (i % 4));
+        const auto* data = block < full
+            ? reinterpret_cast<const std::uint8_t*>(input.data()) + block*64
+            : tail + (block-full)*64;
+        std::uint32_t w[64];
+        for (unsigned i = 0; i < 16; ++i) {
+            const auto* p = data + 4*i;
+            w[i] = (std::uint32_t(p[0]) << 24) | (std::uint32_t(p[1]) << 16) |
+                   (std::uint32_t(p[2]) << 8) | p[3];
         }
         for (unsigned i = 16; i < 64; ++i) {
             const std::uint32_t s0 = rotate(w[i - 15], 7) ^
@@ -67,7 +79,7 @@ inline Digest hash(const std::string& input) {
             const std::uint32_t s1 = rotate(e, 6) ^ rotate(e, 11) ^
                 rotate(e, 25);
             const std::uint32_t ch = (e & f) ^ (~e & g);
-            const std::uint32_t t1 = q + s1 + ch + k[i] + w[i];
+            const std::uint32_t t1 = q + s1 + ch + constants.k[i] + w[i];
             const std::uint32_t s0 = rotate(a, 2) ^ rotate(a, 13) ^
                 rotate(a, 22);
             const std::uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
