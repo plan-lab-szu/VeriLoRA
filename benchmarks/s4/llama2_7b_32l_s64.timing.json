@@ -1,0 +1,50 @@
+{
+  "num_layers": 32,
+  "batch_size": 1,
+  "seq_len": 64,
+  "hidden_dim": 4096,
+  "ffn_dim": 11008,
+  "num_heads": 32,
+  "head_dim": 128,
+  "lora_rank": 8,
+  "vocab_size": 32000,
+  "format_version": "1.3",
+  "vocab_sharded2": true,
+  "total_records": 161165,
+  "total_tensors": 105093,
+  "stmt_bytes": 132570855,
+  "proof_bytes": 1644444656,
+  "peak_gpu_alloc_bytes": 11845697536,
+  "statement_sha256": "39d9343270109ce69ef996a92865c37275d303213c1b97e81c328f02290d7bcb",
+  "transcript_digest": "01f69d8c06a47913a94029136274d69199f23b9b7570a7ff0349de0fd0a81f86",
+  "pass1_embed_s": 1.710305,
+  "pass1_fwd_s": 229.976828,
+  "pass1_head_ce_s": 3.056205,
+  "pass1_bwd_s": 240.819714,
+  "pass2_embed_s": 2.028462,
+  "pass2_layers_s": 8759.540027,
+  "pass2_head_ce_s": 26.738119,
+  "total_s": 9300.304818,
+  "by_phase_s": {
+    "embed": 1.519445,
+    "forward": 3717.137634,
+    "loss": 17.876835,
+    "backward": 4249.206784
+  },
+  "by_category_s": {
+    "witness": 91.875404,
+    "sumcheck": 35.601403,
+    "lookup": 243.577012,
+    "commit": 2193.554987,
+    "opening": 5401.919206,
+    "hash": 18.073789,
+    "transfer": 1.138896
+  },
+  "phase_x_category_s": {
+    "embed": {"witness": 0.000284, "sumcheck": 0.043869, "lookup": 0.000000, "commit": 0.706100, "opening": 0.757811, "hash": 0.000263, "transfer": 0.011117},
+    "forward": {"witness": 29.556116, "sumcheck": 21.589847, "lookup": 94.133202, "commit": 1012.630493, "opening": 2551.293560, "hash": 7.552578, "transfer": 0.381838},
+    "loss": {"witness": 1.806420, "sumcheck": 0.183202, "lookup": 0.242048, "commit": 7.611159, "opening": 8.014111, "hash": 0.007279, "transfer": 0.012615},
+    "backward": {"witness": 60.512584, "sumcheck": 13.784485, "lookup": 149.201761, "commit": 1172.607235, "opening": 2841.853724, "hash": 10.513669, "transfer": 0.733325}
+  },
+  "layer_prove_s": [265.169844, 267.490978, 265.345626, 263.846394, 268.996458, 264.055668, 299.070056, 280.603501, 287.555777, 272.315228, 315.312129, 298.785043, 296.045319, 278.790686, 306.161052, 300.317390, 279.811740, 261.732036, 258.680276, 258.555333, 263.272321, 264.563329, 264.138373, 263.709301, 263.921641, 264.966585, 265.182031, 263.131698, 264.473266, 264.504662, 264.612388, 263.643102]
+}
