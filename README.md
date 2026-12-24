@@ -1,5 +1,7 @@
 # VeriLoRA ZK Training
 
+[![English](https://img.shields.io/badge/English-blue)](README.md) [![简体中文](https://img.shields.io/badge/%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-lightgrey)](README.zh-CN.md)
+
 This repository is a CUDA/C++ research prototype (BLS12-381) for VeriLoRA, verifiable LoRA fine-tuning. It completes and upgrades the public code of the NDSS 2026 VeriLoRA paper, *VeriLoRA: Fine-Tuning Large Language Models with Verifiable Security via Zero-Knowledge Proofs*. The code as originally released with the paper is kept under the tag `ndss2026-release`.
 
 The `main` branch provides unit proofs for one micro-batch (from a single layer up to all $L$ layers, cross-entropy loss, and backward to the LoRA gradients `dA`/`dB`), blinded commitments and full zero knowledge (`VLUNIT v1.0–v1.3`), external commitment bindings, a CPU-only standalone verifier, and a numeric specification.
